@@ -29,6 +29,7 @@ from squawk.core import (
     TOOL_PREFLIGHT,
     Coverage,
     Finding,
+    Inventory,
     Profile,
     RunContext,
     RunInterrupted,
@@ -68,6 +69,7 @@ from squawk.stages import (
     Service,
     StageSpec,
     config_path,
+    workflow_assets,
 )
 
 # --------------------------------------------------------------------------- #
@@ -573,8 +575,9 @@ def _run_one_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
         with open(raw_file, "w", encoding="utf-8") as fh:
             fh.write(out)
 
-    if spec.produces == "sbom" and out.strip():
-        ctx.artifacts["sbom"] = raw_file    # syft's stdout IS the SBOM
+    if spec.produces and out.strip():
+        # syft's stdout IS the SBOM; nmap's XML is the port list recon reads.
+        ctx.artifacts[spec.produces] = raw_file
 
     findings = NORMALIZERS[spec.tool](out, base)
     kept = [f for f in findings if not is_contaminated(f.path)]
@@ -952,6 +955,27 @@ def _finding_dict(f: "Finding") -> dict:
             "title": f.title, "path": f.path, "detail": f.detail or {}}
 
 
+def _inventory_dict(inv: "Inventory") -> dict:
+    """An asset Inventory as the plain dict written to a run's assets.json.
+
+    The completeness `state` and the `skipped` list travel with the assets, so
+    a reader of the sealed evidence can tell a tree that held no workflow from
+    one that could not be fully read (I8, I15)."""
+    assets: List[Dict[str, object]] = []
+    for a in inv.assets:
+        rec: Dict[str, object] = {"kind": a.kind, "identity": a.identity,
+                                  "name": a.name}
+        if a.detail:
+            rec["detail"] = a.detail
+        assets.append(rec)
+    return {
+        "state": inv.state,
+        "note": inv.note,
+        "assets": assets,
+        "skipped": [{"name": s.name, "reason": s.reason} for s in inv.skipped],
+    }
+
+
 def _write_evidence(run_dir: str, service: Service, target: str,
                     results: List[StageResult], ledger_rows: List[str],
                     correlations: Optional[List[dict]] = None,
@@ -1047,6 +1071,16 @@ def _write_evidence(run_dir: str, service: Service, target: str,
         with open(os.path.join(run_dir, HISTORY_FILE), "w", encoding="utf-8") as fh:
             json.dump(history_document(rid, entries), fh, indent=2)
 
+    # The inventory of what EXISTS in the scanned tree, written beside the
+    # other evidence BEFORE the digest so the chain covers it (I17). Only a
+    # local target has a tree to inventory; a URL or an image target does not,
+    # and writes no assets.json rather than an empty one that would read as "we
+    # looked and there is nothing here".
+    if os.path.isdir(target) or os.path.isfile(target):
+        inventory = workflow_assets(target)
+        with open(os.path.join(run_dir, "assets.json"), "w", encoding="utf-8") as fh:
+            json.dump(_inventory_dict(inventory), fh, indent=2)
+
     # The digest is written LAST and covers every other file in the run, plus
     # the run that came before it anywhere in the store. Written last because a
     # hash of a file that is still to be written is a hash of nothing, and the
@@ -1083,6 +1117,7 @@ __all__ = [
     '_execute_service_inner',
     '_finding_dict',
     '_heap_set',
+    '_inventory_dict',
     '_ours',
     '_refusal',
     '_run_one_stage',

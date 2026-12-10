@@ -170,7 +170,7 @@ def _finding_block(f: dict, n: int) -> str:
            ]
     # The weakness class and the score, where the scanner gave them: what an
     # engineer looks a finding up by.
-    for label, key in (("CWE", "cwe"), ("CVSS", "cvss")):
+    for label, key in (("CWE", "cwe"), ("CVSS", "cvss"), ("CPE", "cpe")):
         raw = detail.get(key)
         val = (", ".join(str(x) for x in raw if x) if isinstance(raw, (list, tuple))
                else str(raw or "")).strip()

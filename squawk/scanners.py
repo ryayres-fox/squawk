@@ -7,7 +7,16 @@ import re
 from typing import Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-from squawk.core import NO_COVERAGE, Coverage, Finding, _rel, _report, _rows, norm_severity
+from squawk.core import (
+    NO_COVERAGE,
+    Coverage,
+    Finding,
+    _rel,
+    _report,
+    _rows,
+    nmap_report,
+    norm_severity,
+)
 from squawk.probes import AST10
 
 # What a report from each scanner looks like when it is the report we think it
@@ -24,6 +33,9 @@ from squawk.probes import AST10
 # never notice. An empty tuple means the report is a bare JSON list, where an
 # empty list is a legitimate clean answer.
 REPORT_SHAPES: Dict[str, Tuple[str, ...]] = {
+    # XML, not JSON: `report_unreadable` reads it with `nmap_report` before
+    # this table is consulted; the root element is the declared shape.
+    "nmap": ("nmaprun",),
     # JSON Lines: one object per match; no lines at all is a clean run.
     "nuclei": ("template-id", "matched-at", "info"),
     "gitleaks": (),
@@ -77,6 +89,13 @@ def report_unreadable(tool: str, raw: str) -> Optional[str]:
     report from this tool has ever been. Getting that wrong in the strict
     direction would turn a working scan into a false alarm, so it accepts any
     one recognised field."""
+    if tool == "nmap":
+        # XML, not JSON: a report nmap cut off mid-write parses to nothing,
+        # and nothing read must not pass as a clean scan (found in review).
+        if not (raw or "").strip():
+            return None
+        return None if nmap_report(raw) is not None else \
+            "the output is not a complete nmap XML report (%d bytes)" % len(raw)
     markers = REPORT_SHAPES.get(tool)
     if markers is None:
         return None                       # internal stage; the shape is ours
@@ -278,6 +297,25 @@ def _cov_webauth(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     else:
         note = ""
     return Coverage(tested, "authenticated checks", 0, nerr, note)
+
+
+def _cov_nmap(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
+    """The ports nmap scanned, from its own report, and what each turned out
+    to be. A host that did not answer scanned nothing that can be called
+    closed, so it is examined 0 with the reason; no report is unknown."""
+    rep = nmap_report(raw)
+    if rep is None:
+        return Coverage(None, "ports", 0, 0, "")
+    if not rep["up"]:
+        return Coverage(0, "ports", 0, 0, "the host did not answer")
+    if not rep["ports"] and not rep["closed"] and rep["filtered"]:
+        # With -Pn nmap calls every host up; a host that answered on no port
+        # shows as every port filtered. Said as what it is.
+        return Coverage(rep["scanned"], "ports", 0, 0,
+                        "no port answered: all %d filtered (the host may be down or "
+                        "behind a firewall that drops everything)" % rep["filtered"])
+    return Coverage(rep["scanned"], "ports", 0, 0, "%d open, %d closed, %d filtered" % (
+        len(rep["ports"]), rep["closed"], rep["filtered"]))
 
 
 def _cov_nuclei(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
@@ -1185,6 +1223,7 @@ COVERAGE: Dict[str, Callable[..., Coverage]] = {
     "schemathesis": _cov_schemathesis,
     "authz": _cov_authz,
     "webauth": _cov_webauth,
+    "nmap": _cov_nmap,
     "nuclei": _cov_nuclei,
     "zap": _cov_zap,
     "awscli": _cov_asff,
@@ -2108,6 +2147,40 @@ def norm_webauth(raw: str, base: str) -> List[Finding]:
     return out
 
 
+def norm_nmap(raw: str, base: str) -> List[Finding]:
+    """nmap's XML -> one Finding per open port. An open port is not a
+    weakness, so the severity is info; what it is worth is the service and
+    version on it, which the CVE scanners and the reader take from here. The
+    identity is the protocol and port, not the address, so a re-addressed
+    target diffs as the same port; the address is in the evidence."""
+    rep = nmap_report(raw)
+    out: List[Finding] = []
+    for pt in (rep or {}).get("ports") or []:
+        ident = "%s/%d" % (pt["protocol"], pt["port"])
+        what = " ".join(x for x in (pt["product"], pt["version"]) if x)
+        svc = pt["service"] or "unknown"
+        if pt["tunnel"]:
+            svc = "%s/%s" % (pt["tunnel"], svc)
+        title = "%d/%s open %s%s" % (pt["port"], pt["protocol"], svc,
+                                     " — %s" % what if what else "")
+        desc = "Port %d/%s is %s and answers as %s%s%s." % (
+            pt["port"], pt["protocol"], pt["state"], svc,
+            " (%s)" % what if what else "",
+            "; %s" % pt["extrainfo"] if pt["extrainfo"] else "")
+        out.append(Finding("nmap", ident, "info", _title(title), ident, {
+            "description": desc,
+            "evidence": "nmap -sT -sV: %s %s on %s (%s; service %s, confidence %s/10)" % (
+                ident, pt["state"], pt["host"], pt["reason"] or "no reason given",
+                pt["method"] or "unknown", pt["conf"] or "?"),
+            "service": pt["service"], "product": pt["product"], "version": pt["version"],
+            "extrainfo": pt["extrainfo"], "cpe": pt["cpe"], "host": pt["host"],
+            "port": pt["port"], "protocol": pt["protocol"],
+            # The one-port command that confirms it, and later confirms it closed.
+            "reproduce": "nmap -sT -Pn -sV -p %d %s" % (pt["port"], pt["host"]),
+            "rule": ident}))
+    return out
+
+
 def norm_nuclei(raw: str, base: str) -> List[Finding]:
     """nuclei JSON Lines -> Findings, one per template match.
 
@@ -2335,6 +2408,7 @@ NORMALIZERS: Dict[str, Callable[[str, str], List[Finding]]] = {
     "schemathesis": norm_schemathesis,
     "authz": norm_authz,
     "webauth": norm_webauth,
+    "nmap": norm_nmap,
     "nuclei": norm_nuclei,
     "zap": norm_zap,
     "recon": norm_recon,
@@ -2393,6 +2467,7 @@ __all__ = [
     '_cov_cloudstore',
     '_cov_dockle',
     '_cov_gitleaks',
+    '_cov_nmap',
     '_cov_nuclei',
     '_cov_osv_scanner',
     '_cov_recon',
@@ -2447,6 +2522,7 @@ __all__ = [
     'norm_gitleaks',
     'norm_grype',
     'norm_hadolint',
+    'norm_nmap',
     'norm_nuclei',
     'norm_osv_scanner',
     'norm_recon',

@@ -84,6 +84,7 @@ pkg_name() { # logical-name -> package name for this manager, or empty
     apt-get:docker)   echo docker.io ;;
     apt-get:curl)     echo curl ;;
     apt-get:git)      echo git ;;
+    apt-get:nmap)     echo nmap ;;
     apt-get:ca)       echo ca-certificates ;;
     dnf:gitleaks|yum:gitleaks) echo gitleaks ;;
     dnf:pipx|yum:pipx)         echo pipx ;;
@@ -91,28 +92,33 @@ pkg_name() { # logical-name -> package name for this manager, or empty
     dnf:gh|yum:gh)             echo gh ;;
     dnf:curl|yum:curl)         echo curl ;;
     dnf:git|yum:git)           echo git ;;
+    dnf:nmap|yum:nmap)         echo nmap ;;
     dnf:ca|yum:ca)             echo ca-certificates ;;
     apk:pipx)   echo pipx ;;
     apk:docker) echo docker ;;
     apk:gh)     echo github-cli ;;
     apk:curl)   echo curl ;;
     apk:git)    echo git ;;
+    apk:nmap)   echo nmap ;;
     apk:ca)     echo ca-certificates ;;
     pacman:pipx)   echo python-pipx ;;
     pacman:docker) echo docker ;;
     pacman:gh)     echo github-cli ;;
     pacman:curl)   echo curl ;;
     pacman:git)    echo git ;;
+    pacman:nmap)   echo nmap ;;
     pacman:ca)     echo ca-certificates ;;
     zypper:pipx)   echo python3-pipx ;;
     zypper:docker) echo docker ;;
     zypper:gh)     echo gh ;;
     zypper:curl)   echo curl ;;
     zypper:git)    echo git ;;
+    zypper:nmap)   echo nmap ;;
     zypper:ca)     echo ca-certificates ;;
     brew:gitleaks) echo gitleaks ;;
     brew:pipx)     echo pipx ;;
     brew:gh)       echo gh ;;
+    brew:nmap)     echo nmap ;;
     brew:curl)     echo curl ;;
     brew:git)      echo git ;;
     *) echo "" ;;
@@ -220,7 +226,7 @@ if [ "$MODE" = detect ]; then
   # Reports and exits. Worth having on its own: the answer to "what will this
   # do on my machine" should not require running it on your machine.
   echo "Would use:"
-  for logical in curl git gitleaks pipx docker gh; do
+  for logical in curl git gitleaks pipx docker gh nmap; do
     pkg="$(pkg_name "$logical")"
     if have "$logical"; then
       printf '  %-9s present   %s\n' "$logical" "$(ver "$logical")"
@@ -356,11 +362,12 @@ elif [ "$MODE" = update ]; then
   fi
 else
   WANT=()
-  for logical in gitleaks pipx docker; do
+  for logical in gitleaks pipx docker nmap; do
     case "$logical" in
       gitleaks) have gitleaks && continue ;;
       pipx)     have pipx     && continue ;;
       docker)   have docker   && continue ;;
+      nmap)     have nmap     && continue ;;
     esac
     pkg="$(pkg_name "$logical")"
     if [ -n "$pkg" ]; then

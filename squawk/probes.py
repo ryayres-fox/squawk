@@ -44,6 +44,7 @@ from squawk.core import (
     is_contaminated,
     mask_account,
     mask_email,
+    nmap_report,
     redact_identifiers,
     run_cmd,
     tool_path,
@@ -117,13 +118,55 @@ def _http_probe(url: str, timeout: float = 4.0) -> Optional[dict]:
                 body.encode("latin-1", "replace")).hexdigest()[:16])}
 
 
+#: nmap service names that speak HTTP.
+_NMAP_WEB = ("http", "https", "http-alt", "http-proxy", "https-alt", "http-mgmt")
+
+
+def _nmap_web_ports(ctx: "RunContext") -> "Optional[List[Tuple[str, int]]]":
+    """(scheme, port) for each open web port in the nmap report an earlier
+    stage left, or None when there is no report (nmap absent or failed), so
+    recon falls back to its own list. A port nmap saw behind TLS is https."""
+    path = (getattr(ctx, "artifacts", None) or {}).get("ports")
+    if not path:
+        return None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            rep = nmap_report(fh.read())
+    except OSError:
+        return None
+    if rep is None:
+        return None
+    # A port nmap named as web, and any open port it could not name for sure:
+    # -sV that cannot fingerprint a service falls back to the port table (3000
+    # reads "ppp", 5000 "upnp"), and recon used to probe those itself (found
+    # in review). Recon's own ten web ports are probed whatever they are named.
+    own = {port for _s, port in RECON_PORTS}
+    out = []
+    for pt in rep["ports"]:
+        if pt["protocol"] != "tcp" or pt["state"] != "open":
+            continue
+        unsure = pt["method"] != "probed" or pt["service"] in ("", "unknown")
+        if not (pt["service"] in _NMAP_WEB or unsure or pt["port"] in own):
+            continue
+        https = (pt["tunnel"] == "ssl" or pt["service"].startswith("https")
+                 or pt["port"] in (443, 8443))
+        out.append(("https" if https else "http", pt["port"]))
+    return out
+
+
 def recon_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
     """Discover reachable web endpoints on the target host. Returns JSON:
     {"host": ..., "endpoints": [{"url","status","server","title","app"}]}."""
     parsed = urlparse(ctx.target if "://" in ctx.target else "http://" + ctx.target)
     host = parsed.hostname or ctx.target
+    nmap_ports = _nmap_web_ports(ctx)
     if parsed.port:
         candidates = [(parsed.scheme or "http", parsed.port)]
+    elif nmap_ports is not None:
+        # nmap ran first and said which ports are open and speak HTTP; probing
+        # its own ten would re-knock on closed ports and miss a web app on any
+        # other.
+        candidates = nmap_ports
     else:
         candidates = list(RECON_PORTS)
     open_web = [(scheme, port) for scheme, port in candidates
@@ -5053,7 +5096,8 @@ def authz_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
 
     Returns JSON {schema, identities, configured, objects, tested, findings} or,
     with nothing to test, (json, "gap", reason)."""
-    base = (ctx.target or "").rstrip("/")
+    target = ctx.target or ""
+    base = (target if "://" in target or not target else "http://" + target).rstrip("/")
     low = base.lower().split("?")[0]
     schema_url = base if low.endswith((".json", ".yaml", ".yml")) else base + "/openapi.json"
     code, text = _authz_req("GET", schema_url)
@@ -5518,7 +5562,8 @@ def webauth_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
     credentials come from the environment (SQUAWK_WEBAUTH_*), never argv or a
     profile. Returns JSON {login, identities, checks, tested, findings} or, with
     no login configured, (json, "gap", reason)."""
-    cfg = _webauth_config(ctx.target or "")
+    target = ctx.target or ""
+    cfg = _webauth_config(target if "://" in target or not target else "http://" + target)
     if not cfg["login"]:
         return (json.dumps({"login": ""}), "gap",
                 "no login URL — pass --target <url> (login path defaults to /login, "
@@ -5623,6 +5668,7 @@ __all__ = [
     '_AUTHZ_MARKER',
     '_CALLS',
     '_KNOWN_APPS',
+    '_NMAP_WEB',
     '_WEBAUTH_CHECKS',
     '_WEBAUTH_COMMON_SECRETS',
     '_WEBAUTH_HIDDEN_INPUT',
@@ -5705,6 +5751,7 @@ __all__ = [
     '_mask_account_ids',
     '_named_outsiders',
     '_named_targets',
+    '_nmap_web_ports',
     '_only_own_user',
     '_operator_sense',
     '_org_accounts',
