@@ -126,6 +126,7 @@ from squawk.stages import (
     aws_identity,
     aws_identity_readonly,
     cloud_target_ok,
+    complete_url,
     dast_target_live,
     dast_target_ok,
     probes_a_named_port,
@@ -365,6 +366,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         if not target:
             print("Service %r probes a running app; pass --target <url>." % args.run)
             return 2
+        # The run keeps the target as typed: history keys runs by it, and an
+        # earlier run of `10.0.0.5` must still match. The stages that need a
+        # URL complete it themselves; this says what they will use.
+        url, why = complete_url(target)
+        if why:
+            print("Target  : %s, scanned as %s (%s)" % (target, url, why))
         ok, reason = dast_target_ok(target)
         if not ok:
             print("Refusing DAST target: %s" % reason)

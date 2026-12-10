@@ -12,10 +12,13 @@ from squawk.core import (
     OWN_RULES_DIR,
     PROFILE_KEYS,
     Coverage,
+    Inventory,
     RunContext,
+    Skipped,
     _report,
     env,
     is_contaminated,
+    make_asset,
     redact_identifiers,
     run_cmd,
     semgrep_rule_files,
@@ -196,32 +199,200 @@ def stage_hadolint(ctx: RunContext) -> Tuple[List[str], int]:
 _WORKFLOW_SUFFIXES = (".yml", ".yaml")
 
 
-def workflow_files_in(root: str, limit: int = 500) -> List[str]:
+#: The most workflow/action files one scan lists. A tree with more is reported
+#: `truncated` (I12), never silently cut.
+WORKFLOW_FILE_LIMIT = 500
+
+
+def _scan_workflows(
+    root: str, limit: int = WORKFLOW_FILE_LIMIT,
+) -> Tuple[List[str], List[Skipped], bool]:
+    """The one selector for the zizmor stage and the asset inventory, so they
+    cannot disagree about what a workflow is. Returns `(files, skipped,
+    truncated)`:
+
+    - `files`: matched workflow (`.github/workflows/*.yml|.yaml`) and action
+      (`action.yml|.yaml`) paths, sorted, at most `limit`.
+    - `skipped`: directories not read (`unreadable`), dropped by the
+      contamination rule (`contaminated`), or a name-matched path that is not a
+      regular file (`irregular` — a dangling symlink or a named pipe), each as a
+      repo-relative name — so a caller can tell a tree it fully read from one it
+      did not (I8, I15), an action under a `.venv*` dir that CI actually runs is
+      reported not lost, and a scanner is never handed a pipe to block on.
+    - `truncated`: `True` when more than `limit` files matched. One file past
+      the limit is collected to tell `limit` exact from `limit + 1`, then
+      dropped, so `files` is never longer than `limit`.
+
+    A directory read error (a missing root, an unreadable subdirectory, a path
+    that is neither file nor directory) reaches `skipped`, so absence from an
+    unreadable tree is never read as a clean empty tree.
+
+    The walk is an explicit stack over `os.scandir`, not `os.walk`: before
+    Python 3.13 `os.walk` recurses, so a repo carrying a deeply nested tree
+    (well within the path-length limit) raised `RecursionError` on the 3.9 and
+    3.11 floors — and the zizmor stage shares this walk. The order matches
+    `os.walk` top-down: a directory's own files in sorted order, then its
+    subdirectories in sorted order (symlinked directories are listed but not
+    descended, as `os.walk` with `followlinks=False`).
+    """
+    if os.path.isfile(root):
+        files = [root] if root.lower().endswith(_WORKFLOW_SUFFIXES) else []
+        return files, [], False
+    found: List[str] = []
+    skipped: List[Skipped] = []
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError as err:
+            name = getattr(err, "filename", None) or cur
+            skipped.append(Skipped(os.path.relpath(name, root), "unreadable"))
+            continue
+        workflows = (os.path.basename(cur) == "workflows"
+                     and os.path.basename(os.path.dirname(cur)) == ".github")
+        subdirs: List[str] = []
+        for entry in entries:
+            try:
+                is_dir = entry.is_dir()           # follows symlinks, like os.walk
+            except OSError:
+                is_dir = False
+            if is_dir:
+                if entry.name in (".git", "node_modules"):
+                    continue
+                child = os.path.relpath(entry.path, root)
+                if is_contaminated(child):
+                    skipped.append(Skipped(child, "contaminated"))
+                    continue
+                if not entry.is_symlink():        # followlinks=False: don't descend a link
+                    subdirs.append(entry.path)
+                continue
+            low = entry.name.lower()
+            if ((workflows and low.endswith(_WORKFLOW_SUFFIXES))
+                    or low in ("action.yml", "action.yaml")):
+                try:
+                    regular = entry.is_file(follow_symlinks=True)
+                except OSError:
+                    regular = False
+                if not regular:
+                    # A dangling symlink or a named pipe can carry a workflow's
+                    # name. It is not a workflow to read, and handing a pipe to
+                    # a scanner can block it — so it is reported, not counted.
+                    skipped.append(Skipped(os.path.relpath(entry.path, root),
+                                           "irregular"))
+                    continue
+                found.append(entry.path)
+                if len(found) > limit:
+                    found.pop()
+                    return found, skipped, True
+        # Push reversed so the stack pops them in sorted order (pre-order DFS).
+        stack.extend(reversed(subdirs))
+    return found, skipped, False
+
+
+def workflow_files_in(root: str, limit: int = WORKFLOW_FILE_LIMIT) -> List[str]:
     """Every GitHub Actions workflow (`.github/workflows/*.yml` or `.yaml`) and
     action definition (`action.yml` or `action.yaml`) under `root`, sorted,
     skipping `.git`, `node_modules` and the directories whose findings would be
     excluded anyway. A file target is returned as itself when it is YAML.
 
+    The file list only — the thin wrapper the zizmor stage uses. `_scan_workflows`
+    is the same walk; callers that need to know what was skipped or truncated
+    (the asset inventory) read its other two return values instead.
+
     zizmor is handed these by name, not the directory: given a directory it
     leaves out whatever the tree's `.gitignore` lists, so the tree it audits
     could keep a workflow from it."""
-    if os.path.isfile(root):
-        return [root] if root.lower().endswith(_WORKFLOW_SUFFIXES) else []
-    found: List[str] = []
-    for cur, dirs, files in os.walk(root):
-        rel = os.path.relpath(cur, root)
-        dirs[:] = sorted(d for d in dirs if d not in (".git", "node_modules")
-                         and not is_contaminated(os.path.join(rel, d)))
-        workflows = (os.path.basename(cur) == "workflows"
-                     and os.path.basename(os.path.dirname(cur)) == ".github")
-        for name in sorted(files):
-            low = name.lower()
-            if ((workflows and low.endswith(_WORKFLOW_SUFFIXES))
-                    or low in ("action.yml", "action.yaml")):
-                found.append(os.path.join(cur, name))
-                if len(found) >= limit:
-                    return found
-    return found
+    return _scan_workflows(root, limit)[0]
+
+
+def _workflow_kind(name: str) -> str:
+    """An `action.yml`/`action.yaml` is a composite or Docker *action*, invoked
+    by `uses:`, not a workflow GitHub schedules. Classify it as `action` so the
+    inventory does not call every YAML a workflow (Fable finding 9). Everything
+    else `_scan_workflows` matched is a workflow."""
+    base = os.path.basename(name).lower()
+    return "action" if base in ("action.yml", "action.yaml") else "workflow"
+
+
+def _repo_relative_name(path: str) -> str:
+    """A single-file target named relative to its repository root, so it gets
+    the same identity as the directory scan would give it (Fable finding 4).
+
+    The root is the nearest ancestor holding a `.git` (a directory, or a file
+    in a worktree or submodule) or a `.github` directory. A workflow at
+    `<root>/.github/workflows/ci.yml` then resolves to `.github/workflows/ci.yml`
+    whether squawk is pointed at the file or at `<root>`. With no such ancestor
+    the basename is the most that can be known without a repository around it.
+    """
+    path = os.path.abspath(path)
+    cur = os.path.dirname(path)
+    prev = ""
+    while cur and cur != prev:
+        if (os.path.exists(os.path.join(cur, ".git"))
+                or os.path.isdir(os.path.join(cur, ".github"))):
+            return os.path.relpath(path, cur)
+        prev, cur = cur, os.path.dirname(cur)
+    return os.path.basename(path)
+
+
+def _in_root_workflows(name: str) -> bool:
+    """Whether a workflow sits where GitHub actually schedules it: directly in
+    the repository's root `.github/workflows/`. A workflow nested under another
+    path, or in a subdirectory of `.github/workflows`, is listed but never run.
+
+    True only for `.github/workflows/<file>`. This is accurate when the scanned
+    tree is the repository root; a scan rooted inside a subtree cannot know the
+    real root, so it is a statement about the scanned tree, not a promise about
+    the remote.
+    """
+    parts = name.split("/")
+    return len(parts) == 3 and parts[0] == ".github" and parts[1] == "workflows"
+
+
+def workflow_assets(root: str) -> Inventory:
+    """The GitHub Actions workflows and action definitions under `root`, as an
+    `Inventory`: the assets plus how complete the list is. Pure: it reads the
+    tree and writes nothing.
+
+    Shares `_scan_workflows` with the zizmor stage, so the inventory and the
+    scan can never disagree about what a workflow is. Each asset's name is
+    repo-relative, so its identity is portable (I5): the same checkout on
+    another machine, or under a different absolute path, derives the same
+    assets. A workflow is kind `workflow`; an `action.yml`/`action.yaml` is kind
+    `action`. A single-file target is named relative to its repository root (see
+    `_repo_relative_name`), so pointing at the file and scanning the repo give
+    one identity. A workflow carries `detail["runs_on_github"]`: whether it
+    sits in the root `.github/workflows/` GitHub actually schedules.
+
+    The completeness state is the honest part. `truncated` means the file limit
+    was hit and some workflows are not listed (I12). `unknown` means part of the
+    tree could not be read, so an empty or short list proves nothing (I8, I15).
+    `complete` means the tree was read in full. The skipped directories are
+    carried so a reader can see what was not counted and why.
+    """
+    is_file = os.path.isfile(root)
+    files, skipped, truncated = _scan_workflows(root)
+    assets = []
+    for path in files:
+        name = _repo_relative_name(path) if is_file else os.path.relpath(path, root)
+        kind = _workflow_kind(name)
+        detail = {"runs_on_github": _in_root_workflows(name)} if kind == "workflow" else None
+        assets.append(make_asset(kind, name, detail))
+    unreadable = [s.name for s in skipped if s.reason == "unreadable"]
+    if unreadable:
+        state = "unknown"
+        note = "could not read, so this list may be incomplete: %s" % ", ".join(
+            sorted(unreadable))
+    elif truncated:
+        state = "truncated"
+        note = ("stopped at the %d-file limit; more workflows exist than are "
+                "listed" % WORKFLOW_FILE_LIMIT)
+    else:
+        state = "complete"
+        note = ""
+    return Inventory(assets, state, skipped, note)
 
 
 def stage_zizmor(ctx: RunContext) -> Tuple[List[str], int]:
@@ -344,6 +515,7 @@ STAGE_KNOBS: Dict[str, Tuple[str, ...]] = {
     "zap-baseline": ("zap_spider_minutes", "zap_memory_mb"),
     "zap-active": ("zap_active_spider_minutes", "zap_startup_wait", "zap_memory_mb"),
     "schemathesis": ("schemathesis_examples",),
+    "nmap": ("nmap_top_ports",),
 }
 
 
@@ -435,7 +607,7 @@ def stage_schemathesis(ctx: RunContext) -> Tuple[List[str], int]:
     # failures were found, which the runner treats as findings, not an error.
     n = knob(ctx, "schemathesis", "schemathesis_examples")
     report = os.path.basename(ctx.raw_path)
-    return (["schemathesis", "run", schema_url(ctx.target),
+    return (["schemathesis", "run", schema_url(complete_url(ctx.target)[0]),
              "--checks", "all", "-n", n,
              "--report", "json", "--report-json-path", report,
              "--output-sanitize", "true", "--no-color"], 2400)
@@ -456,7 +628,7 @@ def stage_zap_baseline(ctx: RunContext) -> Tuple[List[str], int]:
     # with the run's raw dir mounted as ZAP's working dir for the report.
     args = ["-m", knob(ctx, "zap", "zap_spider_minutes"), "-j", "-I"]
     if tool_path("zap-baseline.py"):
-        return (["zap-baseline.py", "-t", ctx.target, "-J", ctx.raw_path,
+        return (["zap-baseline.py", "-t", complete_url(ctx.target)[0], "-J", ctx.raw_path,
                  *args], 2400)
     raw_dir = os.path.dirname(ctx.raw_path) or "."
     report = os.path.basename(ctx.raw_path)
@@ -464,7 +636,7 @@ def stage_zap_baseline(ctx: RunContext) -> Tuple[List[str], int]:
              "--name", container_name("zap-baseline", ctx),
              *memory_args(ctx, "zap"),
              "-v", "%s:/zap/wrk:rw" % raw_dir, ZAP_IMAGE,
-             "zap-baseline.py", "-t", ctx.target, "-J", report,
+             "zap-baseline.py", "-t", complete_url(ctx.target)[0], "-J", report,
              *args], 2400)
 
 
@@ -478,7 +650,7 @@ def stage_zap_active(ctx: RunContext) -> Tuple[List[str], int]:
     args = ["-m", knob(ctx, "zap", "zap_active_spider_minutes"), "-j",
             "-T", knob(ctx, "zap", "zap_startup_wait"), "-I"]
     if tool_path("zap-full-scan.py"):
-        return (["zap-full-scan.py", "-t", ctx.target, "-J", ctx.raw_path,
+        return (["zap-full-scan.py", "-t", complete_url(ctx.target)[0], "-J", ctx.raw_path,
                  *args], 5400)
     raw_dir = os.path.dirname(ctx.raw_path) or "."
     report = os.path.basename(ctx.raw_path)
@@ -486,7 +658,7 @@ def stage_zap_active(ctx: RunContext) -> Tuple[List[str], int]:
              "--name", container_name("zap-active", ctx),
              *memory_args(ctx, "zap"),
              "-v", "%s:/zap/wrk:rw" % raw_dir, ZAP_IMAGE,
-             "zap-full-scan.py", "-t", ctx.target, "-J", report,
+             "zap-full-scan.py", "-t", complete_url(ctx.target)[0], "-J", report,
              *args], 5400)
 
 
@@ -514,12 +686,49 @@ def stage_nuclei(ctx: RunContext) -> Tuple[List[str], int]:
     # The widening options are also switched off explicitly, so a config file
     # that turned one on is overridden on the command line as well as refused
     # before the stage starts (TOOL_PREFLIGHT).
-    return (["nuclei", "-u", ctx.target, "-tags", NUCLEI_TAGS,
+    return (["nuclei", "-u", complete_url(ctx.target)[0], "-tags", NUCLEI_TAGS,
              "-etags", NUCLEI_EXCLUDED_TAGS, "-severity", NUCLEI_SEVERITY,
              "-code=false", "-esc=false", "-headless=false", "-dast=false",
              "-dashboard=false",
              "-ni", "-duc", "-or", "-nc", "-rl", NUCLEI_RATE,
              "-stats", "-sj", "-jsonl", "-o", ctx.raw_path], 2400)
+
+
+def complete_url(target: str) -> Tuple[str, str]:
+    """A url service's target as a URL, and why it changed ("" when it did not).
+    Given a bare host (`10.0.0.5`, `10.0.0.5:8080`) the stages that need
+    a URL failed after the run had started: ZAP refused it with "Target must
+    start with 'http://' or 'https://'". http:// is assumed and said so; a
+    host that only speaks https is named with https:// by the operator."""
+    t = (target or "").strip()
+    if not t or "://" in t:
+        return t, ""
+    return "http://" + t, "no scheme given; http:// assumed"
+
+
+def stage_nmap(ctx: RunContext) -> Tuple[List[str], int]:
+    # Recon's first stage: which TCP ports are open and what answers on each.
+    # A connect scan (-sT) because it needs no root and completes the
+    # handshake a service expects; -Pn because a lab or VPN target often drops
+    # ping; -sV for the service and version; -n so no DNS lookup leaves the
+    # machine; --reason so each state says why. No scripts (-sC), no OS
+    # detection (root), no UDP. The top 1,000 ports by default; the profile's
+    # nmap_top_ports at 65535 scans every port. The XML report is the raw
+    # evidence and the hand-off to recon's web probe (produces="ports").
+    parsed = urlparse(ctx.target if "://" in ctx.target else "http://" + ctx.target)
+    host = parsed.hostname or ctx.target
+    raw_top = str(knob(ctx, "nmap", "nmap_top_ports") or "").strip()
+    # A profile value nmap would reject, clamped to what it can mean: below 1
+    # is 1, 65535 or more is every port, anything not a number is the default.
+    top = max(1, int(raw_top)) if raw_top.lstrip("-").isdigit() else 1000
+    ports = ["-p-"] if top >= 65535 else ["--top-ports", str(top)]
+    import ipaddress
+    try:
+        six = ["-6"] if ipaddress.ip_address(host).version == 6 else []
+    except ValueError:
+        six = []                    # a hostname; -n means it is not looked up here
+    return (["nmap", "-sT", "-Pn", "-sV", "-n", "--reason", "-T4", *six, *ports,
+             "-oX", ctx.raw_path, host], 7200 if top >= 65535 else 1800)
 
 
 def stage_securityhub(ctx: RunContext) -> Tuple[List[str], int]:
@@ -589,6 +798,7 @@ def stage_webauth(_ctx: RunContext) -> Tuple[List[str], int]:
 
 
 STAGES: Dict[str, StageSpec] = {
+    "nmap": StageSpec("nmap", "services", stage_nmap, writes_report=True, produces="ports"),
     "recon": StageSpec("recon", "discover", stage_recon, internal=recon_probe),
     "authz": StageSpec("authz", "bola", stage_authz, internal=authz_probe),
     "webauth": StageSpec("webauth", "authdast", stage_webauth, internal=webauth_probe),
@@ -744,9 +954,13 @@ SERVICES: Dict[str, Service] = {
         "cannot tell you the host is uncompromised. It checks the conditions "
         "that make a finding trustworthy, not the absence of an intruder."),
     "recon": Service(
-        "recon", "Target recon", "web", "url", ("recon",),
-        "~20s", "Discovery only — finds reachable web apps on the target and "
-        "offers each as a DAST target. Sends no attacks; a private target you "
+        "recon", "Target recon", "web", "url", ("nmap", "recon"),
+        "~1min", "Discovery only. nmap finds the open TCP ports among the 1,000 "
+        "most common (every port with nmap_top_ports = 65535) and the service "
+        "and version on each; then the web ports it found are probed for apps "
+        "to offer as DAST targets. UDP, ports outside the scanned set, nmap's "
+        "scripts and OS detection are not run, so a service on an uncommon "
+        "port is missed at the default. Sends no attacks; a private target you "
         "own is still required."),
     "liveprobe": Service(
         "liveprobe", "Live app probe", "web", "url", ("zap-baseline",),
@@ -868,6 +1082,86 @@ SERVICES: Dict[str, Service] = {
         "region, the run reads as a gap, not clean. Requires SQUAWK_CLOUD_ACK=1, "
         "because it queries a live estate."),
 }
+
+
+#: A plain one-line subtitle shown under each service's themed name on the scan
+#: page, so a reader (and an operator on a box) can tell what a tile does at a
+#: glance without opening its coverage note. Every SERVICES key has one; the
+#: charter test (test_charter.py) fails if one is missing or blank.
+SUBTITLES: Dict[str, str] = {
+    "preflight": "Full source sweep: secrets, SAST, deps, IaC",
+    "contraband": "Secret scan of a git repo",
+    "customs": "Dependency and SBOM vulnerabilities",
+    "compliance": "IaC and config policy checks",
+    "baggage": "Full sweep of a plain directory",
+    "cargo": "Container image vulnerabilities",
+    "skillaudit": "Agent skills and MCP configs (static)",
+    "selfaudit": "Health of the machine running Squawk",
+    "recon": "Find open ports and services (nmap)",
+    "liveprobe": "Passive DAST baseline (ZAP)",
+    "cveprobe": "Known-CVE templates (nuclei)",
+    "apiprobe": "Property-based API testing (Schemathesis)",
+    "authprobe": "Object-level authorization, BOLA (built-in)",
+    "authdast": "Authenticated DAST, logs in first (built-in)",
+    "activeprobe": "Active attack scan (ZAP)",
+    "ai-probe": "LLM prompt-injection red-team (garak)",
+    "cloudinventory": "Inventory one AWS account",
+    "cloudaws": "Read AWS Security Hub findings",
+}
+
+
+#: The scan page groups tiles by what you point them at (their scope), so the
+#: services for one kind of target sit together instead of interleaved. Order is
+#: live-target first (the DAST/HTB workflow), then local, build, cloud. Each
+#: entry: (heading, one-line hint, the scopes it holds).
+SCAN_GROUPS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
+    ("A live target", "A URL or IP you own or are cleared to test — a staging "
+     "app, a lab box. These send traffic to it.", ("url",)),
+    ("This machine", "The host running Squawk, not any target.", ("host",)),
+    ("Source code", "A git repo or a directory of code on disk.", ("repo", "dir")),
+    ("A container image", "A built image in a registry.", ("image",)),
+    ("Cloud (AWS)", "The AWS account your credential chain resolves to.", ("aws",)),
+)
+
+
+def classify_target(target: Optional[str]) -> str:
+    """Which scan-group scope a typed target belongs to, for the scan page's
+    target-first filter. Returns a scope that appears in SCAN_GROUPS ("url",
+    "repo", or "aws") so the page can show only the matching group, or "" when
+    the target is empty or its kind is ambiguous — the page then shows every
+    group rather than risk hiding the right one.
+
+    Host and image targets are not auto-detected: a bare "name:tag" is as much
+    an "ip:port" as it is an image reference, so guessing would mislead. They
+    are reached by clearing the filter. The rules, widest-apart first so each
+    one is unambiguous:
+
+        http:// or https://       -> url    (an explicit live target)
+        a filesystem path (/ ~ .) -> repo   (source code: the repo+dir group)
+        a 12-digit account id     -> aws
+        a bare host or ip[:port]  -> url    (the HTB/DAST case this exists for)
+        anything else             -> ""     (unknown; show every group)
+    """
+    t = (target or "").strip()
+    if not t:
+        return ""
+    if t.lower().startswith(("http://", "https://")):
+        return "url"
+    if t.startswith(("/", "~", "./", "../")):
+        return "repo"
+    if len(t) == 12 and t.isdigit():
+        return "aws"
+    if any(c.isspace() for c in t):
+        return ""
+    host = t.split(":", 1)[0].split("/", 1)[0]
+    try:
+        ipaddress.ip_address(host)
+        return "url"
+    except ValueError:
+        pass
+    if host == "localhost" or ("." in host and not host.endswith(".")):
+        return "url"
+    return ""
 
 
 def cloud_target_ok() -> Tuple[bool, str]:
@@ -1039,7 +1333,14 @@ def probes_a_named_port(service: "Service") -> bool:
     on X, nothing was scanned*. Its stage runs in-process and knows how to say
     that. An external scanner does not: pointed at a closed port it starts up,
     fails to connect, and leaves a run that reads as a scanner gone quiet."""
-    return any(STAGES[key].internal is None for key in service.stages)
+    return any(STAGES[key].internal is None and key not in DISCOVERY_STAGES
+               for key in service.stages)
+
+
+#: External stages whose job is to find out what is listening. nmap in recon
+#: must not be held to the target's own port being open (found in review: a
+#: host with nothing on :80 refused recon).
+DISCOVERY_STAGES: Tuple[str, ...] = ("nmap",)
 
 
 def dast_target_live(url: str, timeout: float = 4.0) -> Tuple[bool, str]:
@@ -1071,6 +1372,7 @@ def dast_target_live(url: str, timeout: float = 4.0) -> Tuple[bool, str]:
 
 
 __all__ = [
+    'DISCOVERY_STAGES',
     'DISPOSITION_SERVICE',
     'DOMAINS',
     'HADOLINT_CONFIG',
@@ -1080,11 +1382,14 @@ __all__ = [
     'NUCLEI_SEVERITY',
     'NUCLEI_TAGS',
     'READ_ONLY_POLICIES',
+    'SCAN_GROUPS',
     'SERVICES',
     'STAGES',
     'STAGE_KNOBS',
+    'SUBTITLES',
     'TRUFFLEHOG_EXCLUDE',
     'TRUFFLEHOG_EXCLUDE_SUFFIX',
+    'WORKFLOW_FILE_LIMIT',
     'WRITE_CAPABLE',
     'ZAP_ACTIVE_SPIDER_MINS',
     'ZAP_IMAGE',
@@ -1097,11 +1402,17 @@ __all__ = [
     'Service',
     'StageSpec',
     '_attached_policies',
+    '_in_root_workflows',
     '_inside_a_repository',
+    '_repo_relative_name',
     '_role_or_user',
+    '_scan_workflows',
+    '_workflow_kind',
     'aws_identity',
     'aws_identity_readonly',
+    'classify_target',
     'cloud_target_ok',
+    'complete_url',
     'config_path',
     'container_name',
     'dast_target_live',
@@ -1120,6 +1431,7 @@ __all__ = [
     'stage_gitleaks',
     'stage_grype',
     'stage_hadolint',
+    'stage_nmap',
     'stage_nuclei',
     'stage_osv_scanner',
     'stage_recon',
@@ -1135,5 +1447,6 @@ __all__ = [
     'stage_zap_active',
     'stage_zap_baseline',
     'stage_zizmor',
+    'workflow_assets',
     'workflow_files_in',
 ]

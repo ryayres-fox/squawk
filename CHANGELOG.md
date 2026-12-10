@@ -25,6 +25,44 @@ joined across layers.
 
 ## Unreleased
 
+## 0.13.0 — 2026-12-10
+
+The first public release since 0.12.0; it includes everything below.
+
+### The scan page starts from a target
+
+- **Point at a target, see only the probes that fit.** The scan launcher drew
+  all five groups and eighteen service tiles at once. A **Point at a target**
+  box now takes a URL, an IP, or a path, classifies it to a scope (a URL or
+  bare IP → a live target, a path → source code, a 12-digit id → AWS), and
+  shows only that group with the value pre-filled. An empty or ambiguous target
+  shows every group with a note, so the filter can never hide the tile you
+  wanted.
+- **Tiles are grouped and labelled.** Each service sits under a heading for
+  what you point it at, with a one-line plain subtitle and its full "not
+  covered" note folded behind a disclosure, so the page is readable rather than
+  a wall.
+
+### Recon finds a target's services with nmap
+
+- **Recon runs nmap first** — a no-root TCP connect scan of the common ports
+  with service and version detection — and takes its web probe's ports from
+  what nmap found. Each open port is a finding with its service, version and
+  CPE names and the one-port command that reproduces it, and the ports scanned
+  are the denominator. A url service given a bare host completes it to
+  `http://` rather than failing mid-run.
+
+### An asset inventory: what exists, kept apart from what was checked
+
+- **A run records the assets in the tree it scanned** — for now, the GitHub
+  Actions workflows and action definitions — as a sealed `assets.json` beside
+  its other evidence, covered by the same tamper-evident digest as everything
+  else. The record carries a completeness state, so a tree that could not be
+  fully read, or one truncated at a limit, is never read as a clean empty tree;
+  a workflow is told from an action, and each workflow is marked by whether it
+  sits in the root `.github/workflows/` that actually runs. A scan of a target
+  that is not a local tree (a URL, an image) records no inventory.
+
 ## 0.12.0 — 2026-11-20
 
 The first public release since 0.10.0; it includes everything below.

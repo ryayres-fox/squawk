@@ -151,7 +151,12 @@ If the daemon itself is down, the script says so and gives you the command:
 
 ## First proof — recon (no scanners required)
 
-Recon is built in (standard library), so it runs before any scanner is installed.
+Recon's web probe is built in (standard library), so it runs before any scanner
+is installed. With nmap installed (`--install` adds it), recon first runs an
+nmap TCP connect scan of the 1,000 most common ports and reports every open
+port with its service and version, then probes only the web ports nmap found.
+Without nmap that stage is a `gap` and the web probe tries its own ten web
+ports.
 
 ```bash
 python3 squawk.py --doctor
@@ -159,7 +164,8 @@ python3 squawk.py --run recon --target http://127.0.0.1:3000
 ```
 
 **Verify:** `--doctor` ends `OK: enough is present to run.` (scanners mostly
-`gap`, `recon` `built-in`). The recon run reports a `recon` stage `ok` with
+`gap`, `recon` `built-in`). The recon run reports an `nmap` stage (`ok` with
+the ports it scanned, or `gap` without nmap) and a `recon` stage `ok` with
 findings and writes an evidence directory; **Findings** in the UI lists the
 discovered apps, each with a **Probe (DAST)** button.
 

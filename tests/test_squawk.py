@@ -2831,6 +2831,121 @@ class TestTargetPicker:
             "the run names this machine, as the CLI does"
 
 
+class TestScanPageIsGrouped:
+    """The scan launcher groups tiles by what you point them at, and each tile
+    is compact: a plain subtitle under the themed name, and the long "not
+    covered" prose folded into a disclosure rather than always-on. Before this
+    rework every one of the 18 tiles sat in one flat grid with its coverage
+    paragraph open, so an operator hitting one target read a wall and the tiles
+    for that target's scope were scattered among the rest."""
+
+    def test_tiles_are_grouped_by_scope_in_a_fixed_order(self, tmp_path):
+        html = squawk.view_scan(str(tmp_path / "ev"), None)
+        order = ["A live target", "This machine", "Source code",
+                 "A container image", "Cloud (AWS)"]
+        at = []
+        for h in order:
+            tag = "<h2 class='ghead'>%s</h2>" % h
+            assert tag in html, "missing group heading %r" % h
+            at.append(html.index(tag))
+        assert at == sorted(at), "group headings are out of order"
+        # a url service sits under A live target, a repo one under Source code,
+        # the host one under This machine — each in its own group, not interleaved
+        assert at[0] < html.index("Target recon") < at[1], \
+            "Target recon is not under A live target"
+        assert at[1] < html.index("Instrument check") < at[2], \
+            "Instrument check is not under This machine"
+        assert at[2] < html.index("Pre-flight check") < at[3], \
+            "Pre-flight check is not under Source code"
+
+    def test_every_tile_shows_its_plain_subtitle(self, tmp_path):
+        import html as htmllib
+
+        from squawk.stages import SERVICES, SUBTITLES
+        page = squawk.view_scan(str(tmp_path / "ev"), None)
+        for key in SERVICES:
+            sub = SUBTITLES[key]
+            assert "<div class='subn'>%s</div>" % htmllib.escape(sub) in page, \
+                "tile %r shows no subtitle" % key
+
+    def test_the_coverage_prose_is_folded_into_a_disclosure(self, tmp_path):
+        html = squawk.view_scan(str(tmp_path / "ev"), None)
+        n = len(squawk.SERVICES)
+        folded = ("<details class='cov'><summary>What it does not cover</summary>"
+                  "<div class='meta nc'>not covered:")
+        assert html.count(folded) == n, \
+            "the not-covered prose is not folded once per tile"
+        # and it is never left always-on outside a disclosure, as it was before
+        assert html.count("not covered:") == n
+        assert "Services are grouped by what you point them at." in html
+
+
+class TestScanPageTargetFilter:
+    """Point at a target and the scan page shows only the probes that fit it.
+    A typed target is classified to a scan-group scope; the page then renders
+    only that group and pre-fills the typed value. An empty or ambiguous target
+    shows every group, so the filter can never hide the right tile. Before this,
+    an operator hitting one HTB box read all five groups and eighteen tiles to
+    find the handful that apply to a live target."""
+
+    def test_classify_target_maps_each_kind_to_its_scope(self):
+        from squawk.stages import classify_target
+        assert classify_target("http://10.129.214.85") == "url"
+        assert classify_target("https://staging.example.com/app") == "url"
+        assert classify_target("10.129.214.85") == "url"
+        assert classify_target("10.129.214.85:8080") == "url"
+        assert classify_target("box.htb") == "url"
+        assert classify_target("localhost") == "url"
+        assert classify_target("/home/ryan/code/app") == "repo"
+        assert classify_target("~/code/app") == "repo"
+        assert classify_target("123456789012") == "aws"
+
+    def test_classify_target_is_empty_when_blank_or_ambiguous(self):
+        from squawk.stages import classify_target
+        assert classify_target("") == ""
+        assert classify_target("   ") == ""
+        assert classify_target(None) == ""
+        assert classify_target("just some words here") == ""
+        # a bare name with no dot could be a host or an image: ambiguous, show all
+        assert classify_target("dc01") == ""
+
+    def test_a_live_target_shows_only_the_live_group(self, tmp_path):
+        html = squawk.view_scan(str(tmp_path / "ev"), None,
+                                target="http://10.129.214.85")
+        assert "<h2 class='ghead'>A live target</h2>" in html
+        for other in ("This machine", "Source code", "A container image",
+                      "Cloud (AWS)"):
+            assert "<h2 class='ghead'>%s</h2>" % other not in html, \
+                "filtering to a live target still showed the %r group" % other
+
+    def test_a_path_shows_only_the_source_group(self, tmp_path):
+        html = squawk.view_scan(str(tmp_path / "ev"), None,
+                                target="/home/ryan/app")
+        assert "<h2 class='ghead'>Source code</h2>" in html
+        assert "<h2 class='ghead'>A live target</h2>" not in html
+
+    def test_the_typed_target_is_prefilled_into_the_tiles(self, tmp_path):
+        url = "http://10.129.214.85"
+        html = squawk.view_scan(str(tmp_path / "ev"), None, target=url)
+        # once in the filter box, and at least once in a live-target tile
+        assert html.count("value='%s'" % url) >= 2, \
+            "the typed target was not pre-filled into the tiles"
+
+    def test_no_target_shows_every_group(self, tmp_path):
+        html = squawk.view_scan(str(tmp_path / "ev"), None)
+        for h in ("A live target", "This machine", "Source code",
+                  "A container image", "Cloud (AWS)"):
+            assert "<h2 class='ghead'>%s</h2>" % h in html
+
+    def test_an_ambiguous_target_shows_every_group_with_a_note(self, tmp_path):
+        html = squawk.view_scan(str(tmp_path / "ev"), None,
+                                target="just some words")
+        for h in ("A live target", "This machine", "Source code",
+                  "A container image", "Cloud (AWS)"):
+            assert "<h2 class='ghead'>%s</h2>" % h in html
+        assert "Could not tell what kind of target" in html
+
+
 class TestOverviewPass:
     """The estate as it stands: vanished targets are demoted and not counted,
     a stale scan says so, a target with two runs shows its trend, and the
@@ -5443,6 +5558,249 @@ class TestNuclei:
                         ".nuclei-ignore excludes 5 tag(s)")
         assert squawk.engine._with_tool_config("ok", {}) == "ok"
 
+
+class TestNmapRecon:
+    """Recon tried ten web ports and nothing else. On a lab box it reported
+    port 80 and missed vsftpd on 21 and OpenSSH on 22, which one nmap scan
+    found. nmap now runs first: every open port is a finding with its service
+    and version, the ports scanned are the denominator, and the web probe
+    takes its ports from what nmap found. The fixture is nmap 7.991's XML from
+    that scan, with the scanned-ports list shortened."""
+
+    XML = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE nmaprun>\n'
+        '<nmaprun scanner="nmap" args="nmap -sT -Pn -sV --top-ports 1000 -n --reason" '
+        'version="7.991">\n'
+        '<scaninfo type="connect" protocol="tcp" numservices="1000" services="1,3-4,6-7"/>\n'
+        '<host><status state="up" reason="user-set" reason_ttl="0"/>\n'
+        '<address addr="10.0.0.9" addrtype="ipv4"/>\n'
+        '<ports><extraports state="closed" count="997">'
+        '<extrareasons reason="conn-refused" count="997" proto="tcp" ports="1,3-4"/>'
+        '</extraports>\n'
+        '<port protocol="tcp" portid="21"><state state="open" reason="syn-ack" reason_ttl="0"/>'
+        '<service name="ftp" product="vsftpd" version="3.0.3" ostype="Unix" '
+        'method="probed" conf="10">'
+        '<cpe>cpe:/a:vsftpd:vsftpd:3.0.3</cpe></service></port>\n'
+        '<port protocol="tcp" portid="22"><state state="open" reason="syn-ack" reason_ttl="0"/>'
+        '<service name="ssh" product="OpenSSH" version="8.2p1 Ubuntu 4ubuntu0.2" '
+        'extrainfo="Ubuntu Linux; protocol 2.0" ostype="Linux" method="probed" conf="10">'
+        '<cpe>cpe:/a:openbsd:openssh:8.2p1</cpe><cpe>cpe:/o:linux:linux_kernel</cpe></service></port>\n'
+        '<port protocol="tcp" portid="80"><state state="open" reason="syn-ack" reason_ttl="0"/>'
+        '<service name="http" product="Gunicorn" method="probed" conf="10">'
+        '<cpe>cpe:/a:gunicorn:gunicorn</cpe></service></port>\n'
+        '</ports></host>\n'
+        '<runstats><finished time="1795370393" elapsed="9.62" exit="success"/>'
+        '<hosts up="1" down="0" total="1"/></runstats></nmaprun>\n')
+
+    def test_every_open_port_is_a_finding_with_its_service_and_version(self):
+        found = {f.identity: f for f in squawk.scanners.norm_nmap(self.XML, "")}
+        assert sorted(found) == ["tcp/21", "tcp/22", "tcp/80"], "a closed port reported?"
+        ftp = found["tcp/21"]
+        assert ftp.scanner == "nmap" and ftp.severity == "info" and ftp.path == "tcp/21"
+        assert "vsftpd 3.0.3" in ftp.title and "ftp" in ftp.title
+        assert ftp.detail["cpe"] == ["cpe:/a:vsftpd:vsftpd:3.0.3"]
+        assert ftp.detail["product"] == "vsftpd" and ftp.detail["version"] == "3.0.3"
+        ssh = found["tcp/22"]
+        assert "OpenSSH 8.2p1 Ubuntu 4ubuntu0.2" in ssh.title
+        assert "Ubuntu Linux; protocol 2.0" in ssh.detail["description"]
+        assert found["tcp/80"].detail["service"] == "http"
+        assert "10.0.0.9" in ftp.detail["evidence"], "the reader needs the address it answered on"
+
+    def test_each_port_can_be_reproduced_and_looked_up(self):
+        """Checked against the rendered pages: an engineer needs the one-port
+        command to confirm it, and the CPE to look the version up."""
+        found = {f.identity: f for f in squawk.scanners.norm_nmap(self.XML, "")}
+        ftp = found["tcp/21"].detail
+        assert ftp["reproduce"] == "nmap -sT -Pn -sV -p 21 10.0.0.9"
+        html = squawk.web._detail_block(ftp)
+        assert "CPE cpe:/a:vsftpd:vsftpd:3.0.3" in html and "nmap -sT -Pn -sV -p 21" in html
+        md = squawk.report._finding_block(found["tcp/22"]._asdict(), 1)
+        assert "| CPE | cpe:/a:openbsd:openssh:8.2p1, cpe:/o:linux:linux_kernel |" in md
+        assert "**How to reproduce**" in md
+
+    def test_sarif_locates_a_port_as_a_tcp_uri(self):
+        man = {"run_id": "r", "service": "recon", "scope": "url",
+               "target": "http://10.0.0.9", "ledger": [
+                   {"tool": "nmap", "mode": "services", "status": "ok", "detail": ""}]}
+        f = squawk.scanners.norm_nmap(self.XML, "")[0]._asdict()
+        doc = squawk.sarif.sarif_document(man, [f])
+        uri = doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"][
+            "artifactLocation"]["uri"]
+        assert uri == "tcp://10.0.0.9:21", uri
+
+    def test_the_ports_scanned_are_the_denominator(self):
+        cov = squawk.scanners._cov_nmap(self.XML)
+        assert cov.examined == 1000 and cov.unit == "ports"
+        assert "3 open, 997 closed" in cov.note
+
+
+    @pytest.mark.parametrize("raw", ["", "not xml", "<nmaprun><host>",
+                                     '<!DOCTYPE x [<!ENTITY a "aaaa">]><nmaprun/>',
+                                     '<!DOCTYPE nmaprun [<!ELEMENT x ANY>]><nmaprun/>'])
+    def test_junk_or_an_entity_is_read_as_nothing(self, raw):
+        assert squawk.scanners.norm_nmap(raw, "") == []
+        assert squawk.scanners._cov_nmap(raw).examined is None
+
+    def test_the_command_is_a_connect_scan_with_versions_and_no_scripts(self, tmp_path):
+        ctx = types.SimpleNamespace(target="http://10.0.0.9:80/app",
+                                    raw_path=str(tmp_path / "nmap.xml"))
+        cmd, timeout = squawk.stages.stage_nmap(ctx)
+        def after(flag):
+            return cmd[cmd.index(flag) + 1]
+        assert cmd[0] == "nmap" and cmd[-1] == "10.0.0.9", "the host, not the URL"
+        for flag in ("-sT", "-Pn", "-sV", "-n", "--reason"):
+            assert flag in cmd, flag
+        assert after("--top-ports") == "1000" and after("-oX") == ctx.raw_path
+        for never in ("-sS", "-sU", "-O", "-A", "-sC", "--script", "--privileged"):
+            assert never not in cmd, never
+        assert timeout > 0
+
+    def test_a_bare_host_and_all_ports_from_the_profile(self, tmp_path, monkeypatch):
+        ctx = types.SimpleNamespace(target="10.0.0.9", raw_path=str(tmp_path / "n.xml"))
+        monkeypatch.setattr(squawk.stages, "knob", lambda c, t, k: "65535")
+        cmd, timeout = squawk.stages.stage_nmap(ctx)
+        assert "-p-" in cmd and "--top-ports" not in cmd and cmd[-1] == "10.0.0.9"
+        assert timeout >= 3600, "every port takes longer than the top thousand"
+
+    def test_recon_runs_nmap_first_and_probes_the_web_ports_it_found(self, tmp_path, monkeypatch):
+        assert squawk.SERVICES["recon"].stages == ("nmap", "recon")
+        assert squawk.stages.STAGES["nmap"].produces == "ports"
+        xml = self.XML.replace('portid="80"><state state="open"', 'portid="80"><state state="open"')
+        xml = xml.replace('</ports>', '<port protocol="tcp" portid="8443"><state state="open" '
+                          'reason="syn-ack"/><service name="http" tunnel="ssl" method="probed"/>'
+                          '</port></ports>')
+        raw = tmp_path / "nmap.xml"
+        raw.write_text(xml)
+        asked = []
+        monkeypatch.setattr(squawk.probes, "_port_open", lambda h, p, timeout=1.0: True)
+        monkeypatch.setattr(squawk.probes, "_http_probe",
+                            lambda url, timeout=4.0: asked.append(url) or None)
+        ctx = types.SimpleNamespace(target="10.0.0.9", artifacts={"ports": str(raw)})
+        squawk.probes.recon_probe(ctx)
+        bases = sorted({u.split("/", 3)[0] + "//" + u.split("/", 3)[2] for u in asked})
+        assert bases == ["http://10.0.0.9:80", "https://10.0.0.9:8443"], bases
+
+    def test_without_nmap_recon_falls_back_to_its_own_ports(self, monkeypatch):
+        asked = []
+        monkeypatch.setattr(squawk.probes, "_port_open",
+                            lambda h, p, timeout=1.0: asked.append(p) or False)
+        squawk.probes.recon_probe(types.SimpleNamespace(target="10.0.0.9", artifacts={}))
+        assert sorted(asked) == sorted(p for _s, p in squawk.probes.RECON_PORTS)
+
+    def test_doctor_and_the_profile_know_nmap(self):
+        assert squawk.SCANNERS["nmap"].binary == "nmap"
+        assert squawk.PROFILE_KEYS["nmap_top_ports"].builtin == 1000
+        assert squawk.stages.STAGE_KNOBS["nmap"] == ("nmap_top_ports",)
+
+    def test_the_installer_installs_nmap(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(squawk.ENTRY_PATH)),
+                                "install-tools.sh"), encoding="utf-8").read()
+        assert "apt-get:nmap)     echo nmap ;;" in src
+        assert "for logical in gitleaks pipx docker nmap; do" in src
+        assert "for logical in curl git gitleaks pipx docker gh nmap; do" in src
+
+    @pytest.mark.parametrize("given,url,note", [
+        ("10.0.0.9", "http://10.0.0.9", True),
+        ("10.0.0.9:8080", "http://10.0.0.9:8080", True),
+        ("https://10.0.0.9", "https://10.0.0.9", False),
+        ("  http://10.0.0.9/app ", "http://10.0.0.9/app", False)])
+    def test_a_bare_host_becomes_a_url_and_says_so(self, given, url, note):
+        got, why = squawk.stages.complete_url(given)
+        assert got == url and bool(why) == note
+
+    def test_run_records_the_target_as_typed_and_the_scanner_gets_a_url(self, tmp_path,
+                                                                         monkeypatch):
+        """ZAP refused a bare IP a second in. The fix must not rename the target:
+        history keys runs by it, so earlier runs of `10.0.0.9` would stop
+        matching (found in review). The run keeps what was typed; each stage
+        that needs a URL completes it."""
+        seen = []
+
+        class Stop(Exception):
+            pass
+
+        def record(service, target, *a, **k):
+            seen.append(target)
+            raise Stop
+        monkeypatch.setattr(squawk.cli, "execute_service", record)
+        monkeypatch.setattr(squawk.cli, "dast_target_live", lambda t: (True, "live"))
+        with pytest.raises(Stop):
+            squawk.cli.main(["run", "activeprobe", "--target", "10.0.0.9",
+                             "--evidence", str(tmp_path)])
+        assert seen == ["10.0.0.9"], seen
+        ctx = types.SimpleNamespace(target="10.0.0.9", raw_path=str(tmp_path / "z.json"),
+                                    profile=None, service="activeprobe", id="r")
+        for build in (squawk.stages.stage_zap_active, squawk.stages.stage_zap_baseline):
+            cmd, _t = build(ctx)
+            assert "http://10.0.0.9" in cmd and "10.0.0.9" not in [c for c in cmd
+                                                                   if c != "http://10.0.0.9"]
+        cmd, _t = squawk.stages.stage_nuclei(types.SimpleNamespace(
+            target="10.0.0.9", raw_path=str(tmp_path / "n.jsonl")))
+        assert cmd[cmd.index("-u") + 1] == "http://10.0.0.9"
+
+    def test_recon_is_never_held_to_the_target_port_being_open(self):
+        """Found in review: nmap made recon count as an outside scanner, so a
+        host with nothing on :80 refused recon, whose job is to find out."""
+        assert not squawk.stages.probes_a_named_port(squawk.SERVICES["recon"])
+        assert squawk.stages.probes_a_named_port(squawk.SERVICES["activeprobe"])
+
+    def test_a_cut_off_report_is_unreadable_not_clean(self):
+        cut = self.XML[: self.XML.index("<port protocol=\"tcp\" portid=\"22\"")]
+        assert squawk.scanners.report_unreadable("nmap", cut)
+        assert squawk.scanners.report_unreadable("nmap", self.XML) is None
+        assert squawk.scanners.report_unreadable("nmap", "") is None, \
+            "emptiness is judged elsewhere"
+
+    def test_a_web_app_nmap_could_not_name_is_still_probed(self, tmp_path, monkeypatch):
+        """-sV that cannot fingerprint a port falls back to the port table:
+        3000 reads 'ppp', 5000 'upnp'. Those were recon's own ports; an
+        unidentified or table-named open port is probed too."""
+        xml = self.XML.replace('</ports>', (
+            '<port protocol="tcp" portid="3000"><state state="open" reason="syn-ack"/>'
+            '<service name="ppp" method="table" conf="3"/></port>'
+            '<port protocol="tcp" portid="7777"><state state="open" reason="syn-ack"/>'
+            '<service name="unknown" method="table" conf="3"/></port>'
+            '<port protocol="tcp" portid="9443"><state state="open" reason="syn-ack"/>'
+            '<service name="unknown" tunnel="ssl" method="probed" conf="10"/></port>'
+            '</ports>'))
+        raw = tmp_path / "nmap.xml"
+        raw.write_text(xml)
+        ports = squawk.probes._nmap_web_ports(types.SimpleNamespace(artifacts={"ports": str(raw)}))
+        assert ports == [("http", 80), ("http", 3000), ("http", 7777), ("https", 9443)], ports
+
+    def test_an_ipv6_target_is_scanned_with_dash_six(self, tmp_path):
+        ctx = types.SimpleNamespace(target="http://[fd00::5]:8080",
+                                    raw_path=str(tmp_path / "n.xml"))
+        cmd, _t = squawk.stages.stage_nmap(ctx)
+        assert "-6" in cmd and cmd[-1] == "fd00::5"
+        man = {"run_id": "r", "service": "recon", "scope": "url",
+               "target": "http://[fd00::5]:8080", "ledger": [
+                   {"tool": "nmap", "mode": "services", "status": "ok", "detail": ""}]}
+        f = squawk.scanners.norm_nmap(self.XML, "")[0]._asdict()
+        uri = squawk.sarif.sarif_document(man, [f])["runs"][0]["results"][0][
+            "locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+        assert uri == "tcp://[fd00::5]:21", uri
+
+    def test_a_host_where_nothing_answered_says_so(self):
+        """With -Pn nmap calls every host up, so 'up 0' never happens; a host
+        that answered on no port shows as every port filtered."""
+        dead = self.XML.split("<ports>")[0] + (
+            '<ports><extraports state="filtered" count="1000">'
+            '<extrareasons reason="no-response" count="1000" proto="tcp" ports="1"/>'
+            '</extraports></ports></host>\n<runstats><hosts up="1" down="0" total="1"/>'
+            '</runstats></nmaprun>\n')
+        cov = squawk.scanners._cov_nmap(dead)
+        assert cov.examined == 1000 and "no port answered" in cov.note
+
+    @pytest.mark.parametrize("value,ports", [("0", ["--top-ports", "1"]),
+                                             ("-5", ["--top-ports", "1"]),
+                                             ("all", ["--top-ports", "1000"]),
+                                             ("70000", ["-p-"])])
+    def test_an_out_of_range_profile_value_is_clamped(self, tmp_path, monkeypatch, value, ports):
+        monkeypatch.setattr(squawk.stages, "knob", lambda c, t, k: value)
+        cmd, _t = squawk.stages.stage_nmap(types.SimpleNamespace(
+            target="10.0.0.9", raw_path=str(tmp_path / "n.xml")))
+        assert all(p in cmd for p in ports), cmd
 
 class TestRetention:
     """Evidence grows without bound and nothing trimmed it. The two rules that
@@ -22377,3 +22735,453 @@ class TestAuthenticatedDastProbe:
             signed_key="S3cr3t-unguessable-9f3c2a-not-in-any-list")
         assert data is not None
         assert [f for f in data["findings"] if f["check"] == "weak-session-key"] == []
+
+
+class TestAsset:
+    """The Asset record and the first derivation (GitHub Actions workflows).
+
+    An asset is a thing that EXISTS in a target, recorded apart from what was
+    checked about it. The record's whole value is that its identity is stable
+    and portable (I5): the same checkout, on another machine or under a
+    different absolute path, must derive the same assets, or every run invents
+    a new inventory and nothing can be compared across runs.
+    """
+
+    def test_asset_is_well_formed(self):
+        from squawk.core import ASSET_KINDS, Asset
+        a = Asset("workflow", "workflow:.github/workflows/ci.yml",
+                  ".github/workflows/ci.yml")
+        assert a.kind in ASSET_KINDS
+        assert a.name == ".github/workflows/ci.yml"
+        assert a.detail is None
+
+    def test_identity_is_stable(self):
+        """The same kind and name give the same key, every call."""
+        from squawk.core import asset_identity
+        one = asset_identity("workflow", ".github/workflows/ci.yml")
+        two = asset_identity("workflow", ".github/workflows/ci.yml")
+        assert one == two == "workflow:.github/workflows/ci.yml"
+
+    @pytest.mark.skipif(os.sep != "/", reason="backslash is a path byte only on POSIX")
+    def test_backslash_names_stay_distinct(self, tmp_path):
+        """A backslash is an ordinary filename byte on Linux, so a directory
+        `a/b` holding `action.yml` and a directory literally named `a\\b`
+        holding `action.yml` are two different files and must get two different
+        identities. Normalising the backslash (the old behaviour) collapsed
+        them into one — an I5 collision, so the review pulled it. (Fable
+        finding 3.)"""
+        from squawk.stages import workflow_assets
+        r = str(tmp_path)
+        os.makedirs(os.path.join(r, "a", "b"))
+        open(os.path.join(r, "a", "b", "action.yml"), "w").write("on: push\n")
+        os.makedirs(os.path.join(r, "a\\b"))
+        open(os.path.join(r, "a\\b", "action.yml"), "w").write("on: push\n")
+        ids = {a.identity for a in workflow_assets(r).assets}
+        assert ids == {"action:a/b/action.yml", "action:a\\b/action.yml"}, ids
+
+    def test_make_asset_rejects_bad_input(self):
+        """The record's claims are enforced, not just asserted (Fable finding 8):
+        a kind outside the closed set, an absolute name, a `..` escape, and an
+        empty name each raise rather than build a mislabelled or unportable
+        asset."""
+        from squawk.core import make_asset
+        for kind, name in (
+            ("wrkflow", "ci.yml"),               # typo'd kind
+            ("workflow", "/home/u/ci.yml"),      # absolute: not portable
+            ("workflow", "a/../../etc/ci.yml"),  # escapes the tree
+            ("workflow", ""),                    # empty
+        ):
+            with pytest.raises(ValueError):
+                make_asset(kind, name)
+
+    def test_make_asset_identity_matches_name_for_every_kind(self):
+        """A built asset's identity always equals asset_identity(kind, name),
+        so the two can never drift, and every declared kind is accepted."""
+        from squawk.core import ASSET_KINDS, asset_identity, make_asset
+        for kind in ASSET_KINDS:
+            a = make_asset(kind, "dir/thing.yml")
+            assert a.identity == asset_identity(kind, "dir/thing.yml")
+            assert a.kind == kind
+
+    def test_identity_does_not_normalise_unicode(self):
+        """Decision, pinned: NFC and NFD spellings of one name are two distinct
+        files on Linux, so they are two assets, not one (Fable finding 10).
+        Normalising would re-introduce finding 3's collision."""
+        import unicodedata
+
+        from squawk.core import asset_identity
+        nfc = asset_identity("workflow", unicodedata.normalize("NFC", "café.yml"))
+        nfd = asset_identity("workflow", unicodedata.normalize("NFD", "café.yml"))
+        assert nfc != nfd
+
+    def test_identity_escapes_control_characters(self):
+        """A filename may hold a newline or an ESC. Left in the identity, a
+        newline would split the key so its tail reads as a second forged
+        identity; so control bytes are percent-encoded and the key is one line
+        (Fable finding 7)."""
+        from squawk.core import asset_identity
+        ident = asset_identity("workflow", "a\nb\x1bc.yml")
+        assert "\n" not in ident and "\x1b" not in ident
+        assert ident == "workflow:a%0Ab%1Bc.yml"
+
+    def test_identity_is_utf8_encodable_for_a_non_utf8_name(self):
+        """A filename byte that is not valid UTF-8 reaches Python as a lone
+        surrogate (surrogateescape). Left in, it raises on a UTF-8 write; the
+        identity percent-encodes it so the key always encodes."""
+        from squawk.core import asset_identity
+        ident = asset_identity("workflow", "bad\udcff.yml")
+        ident.encode("utf-8")  # must not raise
+        assert ident == "workflow:bad%FF.yml"
+
+    def test_identity_escaping_is_injective(self):
+        """`%` is reserved as the escape introducer, so a literal `%0A` in a
+        name cannot collide with an escaped newline — two different names give
+        two different keys."""
+        from squawk.core import asset_identity
+        literal = asset_identity("workflow", "a%0A.yml")   # the characters % 0 A
+        newline = asset_identity("workflow", "a\n.yml")     # a real newline
+        assert literal == "workflow:a%250A.yml"
+        assert newline == "workflow:a%0A.yml"
+        assert literal != newline
+
+    def test_printable_name_is_unchanged(self):
+        """An ordinary name, café.yml included, is left verbatim, so existing
+        identities do not move and stay readable."""
+        from squawk.core import asset_identity
+        assert asset_identity("workflow", "café.yml") == "workflow:café.yml"
+        assert asset_identity("workflow", ".github/workflows/ci.yml") == \
+            "workflow:.github/workflows/ci.yml"
+
+    def _tree(self, root):
+        wf = os.path.join(root, ".github", "workflows")
+        os.makedirs(wf)
+        for name in ("ci.yml", "release.yaml"):
+            pathlib.Path(wf, name).write_text("on: push\n", encoding="utf-8")
+        # An action definition anywhere counts; a plain YAML elsewhere does not.
+        pathlib.Path(root, "action.yml").write_text("name: x\n", encoding="utf-8")
+        pathlib.Path(root, "config.yml").write_text("unrelated: true\n", encoding="utf-8")
+
+    def test_workflow_assets_finds_workflows_and_excludes_noise(self, tmp_path):
+        from squawk.stages import workflow_assets
+        self._tree(str(tmp_path))
+        inv = workflow_assets(str(tmp_path))
+        names = sorted(a.name for a in inv.assets)
+        assert names == [
+            ".github/workflows/ci.yml",
+            ".github/workflows/release.yaml",
+            "action.yml",
+        ]
+        # The unrelated top-level YAML is not picked up at all.
+        assert all("config.yml" not in a.name for a in inv.assets)
+        # A fully-read tree with no read errors is complete.
+        assert inv.state == "complete"
+
+    def test_action_definitions_are_kind_action_not_workflow(self, tmp_path):
+        """An `action.yml`/`action.yaml` is a composite/Docker action invoked by
+        `uses:`, not a workflow GitHub schedules, so it is kind `action` — the
+        inventory does not call every matched YAML a workflow (Fable finding 9).
+        The identity carries the kind, so it also stays distinct from a
+        would-be `workflow:` key for the same path."""
+        from squawk.stages import workflow_assets
+        self._tree(str(tmp_path))
+        kinds = {a.name: a.kind for a in workflow_assets(str(tmp_path)).assets}
+        assert kinds[".github/workflows/ci.yml"] == "workflow"
+        assert kinds[".github/workflows/release.yaml"] == "workflow"
+        assert kinds["action.yml"] == "action"
+        action = next(a for a in workflow_assets(str(tmp_path)).assets
+                      if a.name == "action.yml")
+        assert action.identity == "action:action.yml"
+
+    def test_identity_is_portable_no_absolute_path(self, tmp_path):
+        """The I5 teeth: the absolute scan path must never leak into an
+        identity or a name — if it did, the same repo on another machine would
+        read as an entirely different set of assets."""
+        self._tree(str(tmp_path))
+        from squawk.stages import workflow_assets
+        abs_token = str(tmp_path)
+        for a in workflow_assets(str(tmp_path)).assets:
+            assert abs_token not in a.identity, a
+            assert abs_token not in a.name, a
+            assert not os.path.isabs(a.name), a
+            assert a.identity == "%s:%s" % (a.kind, a.name)
+
+    def test_empty_tree_is_complete_with_no_assets(self, tmp_path):
+        """A fully-read tree with no workflow is `complete` and empty — told
+        apart from a tree that could not be read (that is `unknown`)."""
+        from squawk.stages import workflow_assets
+        inv = workflow_assets(str(tmp_path))
+        assert inv.assets == []
+        assert inv.state == "complete"
+        assert inv.skipped == []
+
+    def test_file_target_matches_the_directory_identity(self, tmp_path):
+        """Fable finding 4: pointing squawk at one workflow file gives the same
+        identity as scanning the repository that holds it, because the file is
+        named relative to its repo root (the nearest `.git`/`.github`
+        ancestor)."""
+        from squawk.stages import workflow_assets
+        repo = tmp_path / "repo"
+        wf = repo / ".github" / "workflows"
+        wf.mkdir(parents=True)
+        f = wf / "ci.yml"
+        f.write_text("on: push\n", encoding="utf-8")
+        via_file = workflow_assets(str(f)).assets
+        via_dir = [a for a in workflow_assets(str(repo)).assets
+                   if a.name.endswith("ci.yml")]
+        assert len(via_file) == 1 and len(via_dir) == 1
+        assert via_file[0].identity == via_dir[0].identity == \
+            "workflow:.github/workflows/ci.yml"
+
+    def test_runs_on_github_marks_only_the_root_workflows(self, tmp_path):
+        """Fable finding 9: a workflow in the root `.github/workflows` is what GitHub
+        schedules; one in a nested `.github/workflows` exists but is never run,
+        so it is listed with `runs_on_github` False. An action carries no such
+        flag."""
+        from squawk.stages import workflow_assets
+        root = tmp_path
+        (root / ".github" / "workflows").mkdir(parents=True)
+        (root / ".github" / "workflows" / "ci.yml").write_text("on: push\n", encoding="utf-8")
+        nested = root / "docs" / "sample" / ".github" / "workflows"
+        nested.mkdir(parents=True)
+        (nested / "never.yml").write_text("on: push\n", encoding="utf-8")
+        (root / "action.yml").write_text("name: x\n", encoding="utf-8")
+        by_name = {a.name: a for a in workflow_assets(str(root)).assets}
+        assert by_name[".github/workflows/ci.yml"].detail == {"runs_on_github": True}
+        assert by_name["docs/sample/.github/workflows/never.yml"].detail == {
+            "runs_on_github": False}
+        assert by_name["action.yml"].kind == "action"
+        assert by_name["action.yml"].detail is None
+
+    def test_a_single_file_target_is_one_asset(self, tmp_path):
+        from squawk.stages import workflow_assets
+        f = tmp_path / "ci.yml"
+        f.write_text("on: push\n", encoding="utf-8")
+        inv = workflow_assets(str(f))
+        assert [a.name for a in inv.assets] == ["ci.yml"]
+        assert inv.assets[0].identity == "workflow:ci.yml"
+        assert inv.state == "complete"
+
+    def test_scan_reports_truncation_at_its_limit(self, tmp_path):
+        """`_scan_workflows` tells `limit` exact from `limit + 1`: one file past
+        the limit flips `truncated`, and the list is never longer than the
+        limit (Fable finding 1). Tested with a small limit so it stays fast."""
+        from squawk.stages import _scan_workflows
+        for i in range(4):
+            d = tmp_path / ("d%d" % i)
+            d.mkdir()
+            (d / "action.yml").write_text("name: x\n", encoding="utf-8")
+        files, _skipped, truncated = _scan_workflows(str(tmp_path), limit=3)
+        assert len(files) == 3 and truncated is True
+        # Remove one so exactly the limit remains.
+        (tmp_path / "d3" / "action.yml").unlink()
+        files, _skipped, truncated = _scan_workflows(str(tmp_path), limit=3)
+        assert len(files) == 3 and truncated is False
+
+    def test_inventory_reports_truncation_not_a_silent_cut(self, tmp_path):
+        """The real limit: more than WORKFLOW_FILE_LIMIT files is `truncated`,
+        the note names the limit (I12), and the list is capped — never a silent
+        cut that reads as 'we saw everything'."""
+        from squawk.stages import WORKFLOW_FILE_LIMIT, workflow_assets
+        for i in range(WORKFLOW_FILE_LIMIT + 1):
+            d = tmp_path / ("a%04d" % i)
+            d.mkdir()
+            (d / "action.yml").write_text("name: x\n", encoding="utf-8")
+        inv = workflow_assets(str(tmp_path))
+        assert inv.state == "truncated"
+        assert str(WORKFLOW_FILE_LIMIT) in inv.note
+        assert len(inv.assets) == WORKFLOW_FILE_LIMIT
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root reads through mode 000")
+    def test_inventory_unknown_when_a_directory_cannot_be_read(self, tmp_path):
+        """'Could not look' is not 'nothing is there' (Fable finding 2, I8/I15):
+        an unreadable workflows directory gives state `unknown` and names the
+        path it could not read, not an empty `complete`."""
+        from squawk.core import SKIP_REASONS
+        from squawk.stages import workflow_assets
+        wf = tmp_path / ".github" / "workflows"
+        wf.mkdir(parents=True)
+        (wf / "ci.yml").write_text("on: push\n", encoding="utf-8")
+        os.chmod(str(wf), 0)
+        try:
+            inv = workflow_assets(str(tmp_path))
+        finally:
+            os.chmod(str(wf), 0o700)  # restore just enough for tmp cleanup
+        assert inv.state == "unknown"
+        assert any(s.reason == "unreadable" for s in inv.skipped)
+        assert all(s.reason in SKIP_REASONS for s in inv.skipped)
+        assert ".github/workflows" in inv.note
+
+    def test_inventory_unknown_for_a_missing_root(self, tmp_path):
+        from squawk.stages import workflow_assets
+        inv = workflow_assets(str(tmp_path / "does-not-exist"))
+        assert inv.state == "unknown"
+        assert inv.assets == []
+
+    def test_contaminated_dir_is_reported_not_silently_dropped(self, tmp_path):
+        """A `.venv*` directory can hold an action CI actually runs. The
+        contamination filter still skips it, but the skip is reported with its
+        reason, so the inventory does not quietly decide it does not exist
+        (Fable finding 6)."""
+        from squawk.stages import workflow_assets
+        root = str(tmp_path)
+        wf = os.path.join(root, ".github", "workflows")
+        os.makedirs(wf)
+        pathlib.Path(wf, "ci.yml").write_text("on: push\n", encoding="utf-8")
+        hidden = os.path.join(root, ".venv-tools", "build")
+        os.makedirs(hidden)
+        pathlib.Path(hidden, "action.yml").write_text("name: runs in ci\n", encoding="utf-8")
+        inv = workflow_assets(root)
+        assert ".github/workflows/ci.yml" in {a.name for a in inv.assets}
+        assert all("venv" not in a.name for a in inv.assets)
+        assert any(s.reason == "contaminated" and "venv" in s.name
+                   for s in inv.skipped), inv.skipped
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX fifo only")
+    def test_non_regular_matches_are_reported_not_scanned(self, tmp_path):
+        """A dangling symlink or a named pipe can carry a workflow's name. It is
+        not a workflow to read, and handing a pipe to zizmor could block it, so
+        it is skipped with reason `irregular` — reported, not counted, and not
+        passed on (Fable finding 9c)."""
+        from squawk.core import SKIP_REASONS
+        from squawk.stages import workflow_assets, workflow_files_in
+        wf = tmp_path / ".github" / "workflows"
+        wf.mkdir(parents=True)
+        (wf / "real.yml").write_text("on: push\n", encoding="utf-8")
+        os.symlink(str(tmp_path / "nowhere"), str(wf / "dangling.yml"))
+        os.mkfifo(str(wf / "pipe.yml"))
+        inv = workflow_assets(str(tmp_path))
+        names = {a.name for a in inv.assets}
+        assert names == {".github/workflows/real.yml"}
+        irregular = {s.name for s in inv.skipped if s.reason == "irregular"}
+        assert irregular == {".github/workflows/dangling.yml",
+                             ".github/workflows/pipe.yml"}, inv.skipped
+        assert all(s.reason in SKIP_REASONS for s in inv.skipped)
+        # A matched non-regular path is not handed to the zizmor stage either.
+        files = workflow_files_in(str(tmp_path))
+        assert all("pipe.yml" not in f and "dangling.yml" not in f for f in files)
+        # Seeing an irregular entry is not the same as failing to read the tree.
+        assert inv.state == "complete"
+
+    def test_scan_order_is_sorted_preorder(self, tmp_path):
+        """The scandir walk keeps os.walk's order — a directory's own files in
+        sorted order, then its subdirectories in sorted order — so the file
+        the zizmor stage receives, and which files survive a truncation, do not
+        shift under the rewrite."""
+        from squawk.stages import workflow_files_in
+        r = str(tmp_path)
+        for rel in ("b/action.yml", "a/action.yml", "a/c/action.yml",
+                    "a/action.yaml", "action.yml"):
+            p = os.path.join(r, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            open(p, "w").write("x\n")
+        got = [os.path.relpath(f, r) for f in workflow_files_in(r)]
+        assert got == [
+            "action.yml",
+            "a/action.yaml",
+            "a/action.yml",
+            "a/c/action.yml",
+            "b/action.yml",
+        ], got
+
+    def test_deep_tree_does_not_recurse(self, tmp_path):
+        """A deeply nested tree fits inside a real repo, and before the scandir
+        rewrite `os.walk` recursed and raised `RecursionError` on the 3.9 and
+        3.11 floors — the zizmor stage included (Fable finding 5). The tree is
+        torn down bottom-up because `shutil.rmtree` would recurse on those
+        versions too."""
+        from squawk.stages import workflow_files_in
+        root = tmp_path / "deep"
+        root.mkdir()
+        cur = root
+        for _ in range(1500):
+            cur = cur / "d"
+            cur.mkdir()
+        (cur / "action.yml").write_text("on: push\n", encoding="utf-8")
+        try:
+            files = workflow_files_in(str(root))
+            assert len(files) == 1 and files[0].endswith("action.yml")
+        finally:
+            (cur / "action.yml").unlink()
+            while True:
+                try:
+                    os.rmdir(str(cur))
+                except OSError:
+                    break
+                if cur == root:
+                    break
+                cur = cur.parent
+
+
+class TestAssetInventoryEvidence:
+    """The asset inventory on disk: a run against a local tree writes a sealed
+    `assets.json` the digest covers (I17); a non-path target writes none."""
+
+    def test_inventory_dict_has_a_stable_shape(self, tmp_path):
+        import squawk.engine as E
+        from squawk.stages import workflow_assets
+        wf = tmp_path / ".github" / "workflows"
+        wf.mkdir(parents=True)
+        (wf / "ci.yml").write_text("on: push\n", encoding="utf-8")
+        (tmp_path / "action.yml").write_text("name: x\n", encoding="utf-8")
+        doc = E._inventory_dict(workflow_assets(str(tmp_path)))
+        assert doc["state"] == "complete"
+        assert doc["note"] == ""
+        assert {(a["kind"], a["name"]) for a in doc["assets"]} == {
+            ("workflow", ".github/workflows/ci.yml"), ("action", "action.yml")}
+        assert all(a["identity"] == "%s:%s" % (a["kind"], a["name"])
+                   for a in doc["assets"])
+        assert doc["skipped"] == []
+
+    def test_a_local_run_writes_a_sealed_assets_json(self, tmp_path, monkeypatch, capsys):
+        """A run against a tree writes assets.json before the seal, so the
+        digest covers it and the run still verifies."""
+        import squawk
+        from squawk.evidence import verify_run
+        monkeypatch.setattr(squawk.engine, "run_cmd",
+                            lambda argv, *a, **k: (0, "", ""))
+        repo = tmp_path / "repo"
+        wf = repo / ".github" / "workflows"
+        wf.mkdir(parents=True)
+        (wf / "ci.yml").write_text("on: push\n", encoding="utf-8")
+        root = tmp_path / "ev"
+        out = squawk.execute_service(squawk.SERVICES["compliance"], str(repo),
+                                     str(root), str(repo))
+        run_dir = out["run_dir"]
+        assets_path = os.path.join(run_dir, "assets.json")
+        assert os.path.isfile(assets_path), "a local run must write assets.json"
+        doc = json.loads(pathlib.Path(assets_path).read_text(encoding="utf-8"))
+        assert doc["state"] == "complete"
+        assert ".github/workflows/ci.yml" in {a["name"] for a in doc["assets"]}
+        # The digest, written after, covers it (I17).
+        digest = json.loads(pathlib.Path(run_dir, "digest.json").read_text(encoding="utf-8"))
+        assert "assets.json" in digest["files"]
+        # And the run verifies: assets.json is neither altered nor an extra.
+        v = verify_run(str(root), out["run_id"], {})
+        assert v["state"] == "ok", v
+        assert "assets.json" not in v["extra"] and "assets.json" not in v["altered"]
+
+    def test_a_non_path_target_writes_no_assets_json(self, tmp_path, monkeypatch, capsys):
+        """An image target has no tree to inventory, so it writes no
+        assets.json rather than an empty one reading as 'nothing is here'."""
+        import squawk
+        monkeypatch.setattr(squawk.engine, "run_cmd",
+                            lambda argv, *a, **k: (0, "", ""))
+        root = tmp_path / "ev"
+        out = squawk.execute_service(squawk.SERVICES["cargo"], "img:1",
+                                     str(root), str(tmp_path))
+        assert not os.path.isfile(os.path.join(out["run_dir"], "assets.json"))
+
+    def test_an_asset_with_a_non_utf8_name_serialises_to_json(self):
+        """The write path _write_evidence uses: a surrogate-named asset must
+        serialise with the engine's default json.dump (ensure_ascii), so a
+        pathological filename can never crash a run's assets.json. Its identity
+        is clean (Fable finding 7)."""
+        import json as _json
+
+        import squawk.engine as E
+        from squawk.core import Inventory, make_asset
+        inv = Inventory([make_asset("workflow", "bad\udcff.yml")], "complete", [], "")
+        doc = E._inventory_dict(inv)
+        _json.dumps(doc)  # engine default ensure_ascii=True — must not raise
+        assert "\udcff" not in doc["assets"][0]["identity"]
+        assert doc["assets"][0]["identity"] == "workflow:bad%FF.yml"

@@ -153,6 +153,128 @@ def norm_severity(value: Optional[str]) -> str:
     return v if v in SEVERITY_ORDER else "unknown"
 
 
+# An asset is a thing that EXISTS in a target, recorded apart from what was
+# CHECKED about it. A finding is a claim; an asset is the subject the claims
+# attach to. Keeping the two separate is what lets a later run say "this
+# workflow exists and nothing has examined it" (unknown, I8) rather than
+# drawing silence as a clean bill. This is the record only; derivation, the
+# per-run inventory, and the operator-supplied tags (environment, criticality,
+# owner) are later chunks.
+#
+# Kinds are closed so the inventory cannot grow a typo'd category that no view
+# counts. The closure is enforced, not just asserted: `make_asset` rejects a
+# kind outside this tuple. Not every kind is derived yet; the first chunk fills
+# `workflow`. Construct an Asset through `make_asset`, never by hand, so the
+# identity always matches the name and the I5 rules below always hold.
+ASSET_KINDS = (
+    "repo", "workflow", "action", "image", "dependency", "pipeline-identity",
+    "runner",
+)
+
+
+class Asset(NamedTuple):
+    kind: str              # one of ASSET_KINDS (enforced by make_asset)
+    identity: str          # stable key (I5): no timestamps, absolute paths or hosts
+    name: str              # human locator, repo-relative where meaningful
+    detail: Optional[dict] = None
+
+
+def asset_identity(kind: str, name: str) -> str:
+    """A stable, portable key for an asset (I5): the same `kind` and `name`
+    give the same key on any machine, next run, from any working directory.
+
+    The rule is enforced here, not merely promised: a name that is empty,
+    absolute, or carries a `..` segment would make the key depend on where the
+    scan ran, so it raises `ValueError` rather than emit a key that does not
+    travel. The name otherwise goes in verbatim — like a role ARN in a
+    finding's identity — because it is already the stable key; slugging it
+    would truncate and could collide two distinct paths into one.
+
+    The name is not normalised. squawk runs on POSIX, where the path separator
+    is `/` and a backslash is an ordinary filename byte: normalising it would
+    merge two distinct files into one key. Unicode is left as written for the
+    same reason — the NFC and NFD spellings of a name are two different files
+    on Linux, so they are two different assets, not one.
+
+    Dangerous bytes are percent-encoded so the key is always one line and
+    writable. A filename may legally hold a newline, an ESC, or (through
+    `surrogateescape`) a byte that is not valid UTF-8; left in, a newline would
+    split the key across two lines so the tail reads as a second forged
+    identity, and a lone surrogate would raise on a UTF-8 write. Control bytes
+    (`< 0x20`, `0x7f`), surrogate-escaped bytes, and `%` itself encode to
+    `%XX`. `%` must encode too, or a literal `%0A` in a name would collide with
+    an escaped newline — the encoding has to be injective. A printable name,
+    `café.yml` included, is unchanged, so ordinary identities do not move.
+    """
+    n = str(name)
+    if not n or os.path.isabs(n) or ".." in n.split("/"):
+        raise ValueError(
+            "asset name must be a non-empty repo-relative path, got %r" % (name,))
+    return "%s:%s" % (kind, "".join(_escape_identity_char(ch) for ch in n))
+
+
+def _escape_identity_char(ch: str) -> str:
+    """One character of an asset name, safe for the identity key (see
+    `asset_identity`). Injective: `%` is reserved as the escape introducer, so
+    the mapping can never make two distinct names collide."""
+    o = ord(ch)
+    if ch == "%":
+        return "%25"
+    if o < 0x20 or o == 0x7f:               # a control byte (newline, ESC, …)
+        return "%%%02X" % o
+    if 0xd800 <= o <= 0xdfff:               # a non-UTF-8 byte via surrogateescape
+        return "%%%02X" % (o & 0xff)
+    return ch
+
+
+def make_asset(kind: str, name: str, detail: Optional[dict] = None) -> Asset:
+    """Build an `Asset`, deriving its identity so the two never disagree.
+
+    This is the only supported way to make an Asset. It raises `ValueError` on
+    a kind outside `ASSET_KINDS` (so a typo cannot create a category no view
+    counts) and, through `asset_identity`, on a name that is not a portable
+    repo-relative path.
+    """
+    if kind not in ASSET_KINDS:
+        raise ValueError(
+            "asset kind %r is not one of: %s" % (kind, ", ".join(ASSET_KINDS)))
+    return Asset(kind, asset_identity(kind, name), name, detail)
+
+
+# An inventory is a list of assets plus how complete that list is. The
+# completeness is the honest part: a reader must be able to tell "this tree
+# holds no workflow" from "we could not finish reading it" and from "we stopped
+# at a limit" (I1, I8, I12, I15). The state lives here, on the inventory, never
+# on an Asset — an Asset is one thing that exists; completeness is a property of
+# the search that found them.
+#:   complete  — the tree was read in full; absence is real absence.
+#:   truncated — a limit was hit; some assets exist that are not listed.
+#:   unknown   — part of the tree could not be read; absence proves nothing.
+COMPLETENESS = ("complete", "truncated", "unknown")
+
+#: Why a path is listed as skipped rather than counted. Closed, so the
+#: vocabulary cannot grow a category a reader does not know to look for.
+#:   unreadable   — the directory could not be read (permissions, a bad path).
+#:   contaminated — filtered by the contamination rule; it may still hold a real
+#:                  workflow, so it is reported, not silently dropped.
+#:   irregular    — a path whose name matched but which is not a regular file
+#:                  (a dangling symlink, a named pipe): not a workflow to read,
+#:                  and not something to hand a scanner, but seen, so reported.
+SKIP_REASONS = ("unreadable", "contaminated", "irregular")
+
+
+class Skipped(NamedTuple):
+    name: str              # repo-relative path that was not counted
+    reason: str            # one of SKIP_REASONS
+
+
+class Inventory(NamedTuple):
+    assets: List["Asset"]
+    state: str             # one of COMPLETENESS
+    skipped: List["Skipped"]   # what was not counted, and why
+    note: str              # names the limit or the unread paths (I12); "" when complete
+
+
 # Where a finding lives decides what question it answers. `assert` in a test is
 # what a test is made of; the same line in shipped code is bandit's B101. A real
 # first run of this repository reported 2435 findings, 2355 of them in test
@@ -723,6 +845,9 @@ SCANNERS: Dict[str, Scanner] = {
                             "OpenAPI schema (Schemathesis): generated requests "
                             "to every operation, checking conformance, "
                             "unhandled 5xx errors, and schema validity"),
+    "nmap": Scanner("nmap", "nmap", "recon", ("--version",), False,
+                    "the target's open TCP ports and the service and version "
+                    "on each (a TCP connect scan: no root, no scripts)"),
     "nuclei": Scanner("nuclei", "nuclei", "dast", ("-version",), True,
                       "known CVEs, misconfigurations and exposures a public "
                       "template can prove on a RUNNING app (ProjectDiscovery "
@@ -824,7 +949,7 @@ SUPPORTING = {
 
 DB_STALE_DAYS = 7          # vulnerability data is published daily
 STALE_SCAN_DAYS = 7        # the overview's own words: a week with no scan is a gap
-__version__ = "0.12.0"
+__version__ = "0.13.0"
 PID_FILENAME = "squawk.pid"      # under the evidence root; who is serving, where
 SERVE_LOG = "squawk-serve.log"   # stdout/stderr of a background (--daemon) server
 ABORT_SWEEP_AGE = 3 * 3600       # an unfinished run older than this is recorded aborted
@@ -1391,6 +1516,62 @@ TOOL_PREFLIGHT: Dict[str, Callable[[], str]] = {
 }
 
 
+def nmap_report(raw: str) -> Optional[dict]:
+    """nmap's XML report read into what Squawk uses, or None when it is not
+    one. {"scanned": N or None, "up": hosts up, "closed": n, "filtered": n,
+    "ports": [{"host", "port", "protocol", "state", "reason", "service",
+    "product", "version", "extrainfo", "tunnel", "cpe": [...], "conf"}]}.
+
+    The report comes from nmap on this machine, but it is still read with
+    care: a document that declares an entity is refused, never expanded."""
+    import xml.etree.ElementTree as ET
+    text = raw or ""
+    # Entity expansion and external entities need a DTD in the document;
+    # nmap writes a bare `<!DOCTYPE nmaprun>`. Any entity, or a DOCTYPE with
+    # an internal subset, is refused before the parser sees it.
+    if "<nmaprun" not in text or "<!ENTITY" in text or re.search(r"<!DOCTYPE[^>]*\[", text):
+        return None
+    try:
+        root = ET.fromstring(text.encode("utf-8"))  # noqa: S314 - entities refused above
+    except ET.ParseError:
+        return None
+    if root.tag != "nmaprun":
+        return None
+    info = root.find("scaninfo")
+    scanned: Optional[int] = None
+    if info is not None and str(info.get("numservices") or "").isdigit():
+        scanned = int(str(info.get("numservices")))
+    hosts = root.find("runstats/hosts")
+    up = int(str(hosts.get("up") or 0)) if hosts is not None else 0
+    out: dict = {"scanned": scanned, "up": up, "closed": 0, "filtered": 0, "ports": []}
+    for host in root.findall("host"):
+        addr = next((a.get("addr") for a in host.findall("address")
+                     if a.get("addrtype") in ("ipv4", "ipv6")), "") or ""
+        for extra in host.findall("ports/extraports"):
+            state = str(extra.get("state") or "")
+            if state in ("closed", "filtered"):
+                out[state] += int(str(extra.get("count") or 0))
+        for port in host.findall("ports/port"):
+            st = port.find("state")
+            svc = port.find("service")
+            sv = svc if svc is not None else ET.Element("service")
+            state = str(st.get("state") if st is not None else "")
+            if state in ("closed", "filtered"):
+                out[state] += 1
+                continue
+            out["ports"].append({
+                "host": addr, "port": int(str(port.get("portid") or 0)),
+                "protocol": str(port.get("protocol") or "tcp"), "state": state,
+                "reason": str(st.get("reason") if st is not None else ""),
+                "service": str(sv.get("name") or ""), "product": str(sv.get("product") or ""),
+                "version": str(sv.get("version") or ""),
+                "extrainfo": str(sv.get("extrainfo") or ""),
+                "tunnel": str(sv.get("tunnel") or ""),
+                "method": str(sv.get("method") or ""), "conf": str(sv.get("conf") or ""),
+                "cpe": [str(c.text) for c in sv.findall("cpe") if c.text]})
+    return out
+
+
 def env_set_aside(cmd: List[str]) -> List[str]:
     """The variables in this environment that `cmd`'s scanner would read and
     Squawk withholds from it."""
@@ -1585,6 +1766,10 @@ PROFILE_KEYS: Dict[str, Knob] = {
         None, "seconds",
         "how long a stage may run before it is killed and recorded as timed "
         "out; each stage has its own built-in"),
+    "nmap_top_ports": Knob(
+        1000, "ports",
+        "--top-ports on recon's nmap scan: how many of the most common TCP "
+        "ports; 65535 scans every port (-p-), which takes minutes, not seconds"),
     "zap_spider_minutes": Knob(
         5, "minutes",
         "-m on the live probe: the traditional and AJAX spider budget"),
@@ -2397,8 +2582,10 @@ __all__ = [
     'ABORT_SWEEP_AGE',
     'ACCEPT_MAX_DAYS',
     'APP_DIR',
+    'ASSET_KINDS',
     'BASE_TITLE',
     'CHILD_GRACE_SECONDS',
+    'COMPLETENESS',
     'CONTAMINATION_DIRS',
     'DB_DATE_FLOOR_YEAR',
     'DB_STALE_DAYS',
@@ -2443,6 +2630,7 @@ __all__ = [
     'SECRET_SHAPES',
     'SERVE_LOG',
     'SEVERITY_ORDER',
+    'SKIP_REASONS',
     'STALE_SCAN_DAYS',
     'STOP_REQUESTED',
     'SUPPORTING',
@@ -2459,8 +2647,10 @@ __all__ = [
     '_CHILDREN',
     '_CHILDREN_LOCK',
     '_EMAIL',
+    'Asset',
     'Coverage',
     'Finding',
+    'Inventory',
     'Knob',
     'Profile',
     'ProfileError',
@@ -2468,12 +2658,14 @@ __all__ = [
     'RunInterrupted',
     'Scanner',
     'Setting',
+    'Skipped',
     'StageResult',
     '__version__',
     '_age_days',
     '_bracket_depth',
     '_container_alive',
     '_db_never_built',
+    '_escape_identity_char',
     '_grype_refusal',
     '_is_aws',
     '_kill_group',
@@ -2494,6 +2686,7 @@ __all__ = [
     'app_sources',
     'append_chained',
     'as_text',
+    'asset_identity',
     'aws_child_env',
     'child_env',
     'container_of',
@@ -2510,9 +2703,11 @@ __all__ = [
     'last_line_sha256',
     'line_sha256',
     'load_profile',
+    'make_asset',
     'mask_account',
     'mask_email',
     'mask_key_id',
+    'nmap_report',
     'norm_severity',
     'note_problems',
     'nuclei_config_narrowing',
