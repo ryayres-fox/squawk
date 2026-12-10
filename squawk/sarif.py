@@ -19,7 +19,9 @@ Nothing here reaches back into a scanner's raw output: it reads the manifest
 and the normalised findings, which are the two things already scrubbed of
 matched credentials.
 """
+import re
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 from squawk.core import __version__, mask_account, redact_identifiers
 
@@ -77,6 +79,13 @@ def _located(man: Dict[str, Any], finding: Dict[str, Any]) -> Dict[str, Any]:
     target = str(man.get("target") or "")
     if man.get("scope") == "url" and path.startswith("/") and "://" in target:
         return dict(finding, path=target.rstrip("/") + path)
+    # An open port (`tcp/21`, from nmap) is a place on a host, not a file.
+    port = re.fullmatch(r"(tcp|udp)/(\d+)", path)
+    if man.get("scope") == "url" and port:
+        host = urlparse(target if "://" in target else "http://" + target).hostname or target
+        if ":" in host:
+            host = "[%s]" % host        # an IPv6 literal, bracketed as in a URL
+        return dict(finding, path="%s://%s:%s" % (port.group(1), host, port.group(2)))
     return finding
 
 

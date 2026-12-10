@@ -2753,6 +2753,30 @@ class TestTheReadmeCountsTheServices:
         assert len(re.findall(r"the (\w+) services", readme)) >= 2
 
 
+class TestEveryServiceIsPlacedOnTheScanPage:
+    """The scan page shows a plain subtitle under each themed service name and
+    groups the tiles by scope. A new service with no subtitle renders a blank
+    line, and one whose scope is in no group never appears. Both are the kind
+    of drift a registry addition causes and nobody notices; these fail until it
+    is fixed, the same shape as the service count above."""
+
+    def test_every_service_has_a_nonempty_subtitle(self):
+        from squawk.stages import SERVICES, SUBTITLES
+        missing = sorted(k for k in SERVICES if not SUBTITLES.get(k, "").strip())
+        assert not missing, "services with no scan-page subtitle: %s" % missing
+        orphan = sorted(k for k in SUBTITLES if k not in SERVICES)
+        assert not orphan, "subtitles for services that do not exist: %s" % orphan
+
+    def test_every_service_scope_belongs_to_exactly_one_group(self):
+        from squawk.stages import SCAN_GROUPS, SERVICES
+        grouped = [sc for _h, _hint, scopes in SCAN_GROUPS for sc in scopes]
+        assert len(grouped) == len(set(grouped)), \
+            "a scope is listed in two scan groups: %s" % sorted(grouped)
+        covered = set(grouped)
+        orphan = sorted({s.scope for s in SERVICES.values()} - covered)
+        assert not orphan, "service scopes in no scan group: %s" % orphan
+
+
 class TestTheDesignDocumentDescribesTheCodeThatExists:
     """`CORRELATION-DESIGN.md` listed three rules under "Rules proven against
     the planted target". Two of them are in `CORRELATIONS`; the third,

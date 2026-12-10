@@ -164,10 +164,13 @@ from squawk.runtime import (
 )
 from squawk.scanners import _real_evidence, rule_of
 from squawk.stages import (
+    SCAN_GROUPS,
     SERVICES,
     STAGES,
+    SUBTITLES,
     aws_identity,
     aws_identity_readonly,
+    classify_target,
     cloud_target_ok,
     dast_target_live,
     dast_target_ok,
@@ -515,7 +518,24 @@ a.stat:hover{border-color:var(--accent);text-decoration:none}
 a.stat .k{color:var(--accent)}
 .svc form{display:flex;gap:.4rem;margin-top:auto;padding-top:.5rem;flex-wrap:wrap;
  align-items:center}
-.svc .meta.nc{flex:1}
+.svc .subn{font-size:.82rem;color:var(--soft);margin:-.15rem 0 .05rem}
+.svc details.cov{margin:0}
+.svc details.cov summary{cursor:pointer;font-size:.72rem;color:var(--faint);
+ list-style:disclosure-closed inside}
+.svc details.cov[open] summary{list-style:disclosure-open inside}
+.svc details.cov summary:hover{color:var(--accent)}
+.svc details.cov .meta.nc{margin-top:.35rem}
+.svcgroup{margin:0 0 1.9rem}
+.ghead{font-size:1.08rem;margin:0 0 .15rem}
+.ghint{color:var(--faint);font-size:.82rem;margin:0 0 .85rem;max-width:72ch}
+.tfilter{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;margin:0 0 .55rem;max-width:72ch}
+.tfilter label{font-size:.82rem;color:var(--soft);font-weight:600}
+.tfilter input[type=text]{flex:1;min-width:14rem;padding:.42rem .6rem;
+ border:1px solid var(--line-2);border-radius:9px;background:var(--panel-2);
+ color:inherit;font-size:.9rem}
+.tfilter .clear{font-size:.82rem;color:var(--accent)}
+.tnote{font-size:.84rem;color:var(--soft);margin:0 0 1.1rem;max-width:72ch}
+.tnote.warn{color:var(--faint)}
 .svc form select,.svc form input[type=text],.svc .fixed{flex:1;min-width:0}
 .svc .fixed{background:var(--panel-2);border:1px solid var(--line-2);border-radius:9px;
  padding:.5rem .7rem;font-size:.85rem;color:var(--soft);white-space:nowrap;overflow:hidden;
@@ -1516,14 +1536,26 @@ def _posted_target(form: Dict[str, List[str]]) -> str:
     return picked
 
 
-def view_scan(root: str, repo: Optional[str], browse: Optional[str] = None) -> str:
+def view_scan(root: str, repo: Optional[str], browse: Optional[str] = None,
+              target: Optional[str] = None) -> str:
     """The scan launcher: each tile is the picker. A tile lists the targets it
     knows for its scope (recent runs, git checkouts under the scan roots, the
     roots themselves) and 'Other path' for one it does not; nothing has to be
     typed to run against something already known. A directory browser, kept
-    folded, finds one none of the tiles lists. It never leaves the scan roots."""
+    folded, finds one none of the tiles lists. It never leaves the scan roots.
+
+    `target` drives the target-first filter: a typed target is classified to a
+    scan-group scope, and when it maps to one the page shows only that group and
+    pre-fills the typed value into its tiles — point at an HTB box and you see
+    just the live-target probes, not all eighteen tiles. An empty or ambiguous
+    target shows every group, so the filter can never hide the right tile."""
     from urllib.parse import quote
     roots = scan_roots()
+    tfilter = (target or "").strip()
+    tscope = classify_target(tfilter)
+    shown_scopes = next((set(sc) for _h, _n, sc in SCAN_GROUPS if tscope in sc),
+                        set()) if tscope else set()
+    fillable = {"url", "repo", "dir", "image"}
     recent = recent_targets(root)
     repos = discover_repos(roots)
     cur = browse or (roots[0] if roots else "")
@@ -1566,7 +1598,7 @@ def view_scan(root: str, repo: Optional[str], browse: Optional[str] = None) -> s
 
     placeholders = {"repo": "/path/to/git/checkout", "dir": "/path/to/directory",
                     "image": "registry/image:tag", "url": "http://192.168.56.x/"}
-    cards = []
+    cards: Dict[str, List[str]] = {}
     for s in SERVICES.values():
         # A probe built into Squawk has no binary to be missing; listing it as
         # a gap told the reader the self-audit could not run when it always can.
@@ -1580,7 +1612,6 @@ def view_scan(root: str, repo: Optional[str], browse: Optional[str] = None) -> s
         gap_note = ("<div class='meta' style='color:var(--high)'>missing: %s — "
                     "recorded as coverage gaps, never as a pass</div>"
                     % E(", ".join(gaps)) if gaps else "")
-        subject = ""
         if s.scope == "host":
             # The subject is this machine, named the way the CLI names it.
             # Nothing typed could change that, so nothing is asked for. It sits
@@ -1603,20 +1634,26 @@ def view_scan(root: str, repo: Optional[str], browse: Optional[str] = None) -> s
                        "is read.'>the account your AWS credential chain resolves "
                        "to</div>")
         else:
-            default = (repo or "") if s.scope == "repo" else ""
+            if tfilter and s.scope in shown_scopes and s.scope in fillable:
+                default = tfilter
+            else:
+                default = (repo or "") if s.scope == "repo" else ""
             control = _target_select(
                 s.scope, _target_options(s.scope, recent, repos, roots),
                 default, placeholders.get(s.scope, ""), s.label)
-        cards.append(
+        cards.setdefault(s.scope, []).append(
             "<div class='svc'><div class='row'><span class='name'>%s</span>"
             "<span class='meta'>%s · %s</span></div>"
-            "<div class='tools'>%s</div>"
-            "<div class='meta nc'>not covered: %s</div>%s%s"
+            "<div class='subn'>%s</div>"
+            "<div class='tools'>%s</div>%s"
+            "<details class='cov'><summary>What it does not cover</summary>"
+            "<div class='meta nc'>not covered: %s</div></details>"
             "<form method='post' action='/run'>"
             "<input type='hidden' name='service' value='%s'>%s"
             "<button class='btn'>Run</button></form></div>"
-            % (E(s.label), E(s.scope), E(s.rough_time), tools, E(s.not_covered),
-               gap_note, subject, E(s.key), control))
+            % (E(s.label), E(s.scope), E(s.rough_time),
+               E(SUBTITLES.get(s.key, "")), tools, gap_note,
+               E(s.not_covered), E(s.key), control))
     js = ("<script>"
           "function syncOther(s){var o=s.parentNode.querySelector("
           "'input[name=target_other]');if(!o)return;"
@@ -1643,12 +1680,43 @@ def view_scan(root: str, repo: Optional[str], browse: Optional[str] = None) -> s
           "el.style.outline='2px solid var(--accent)';"
           "setTimeout(function(){el.style.outline=''},900)})});"
           "</script>")
+    groups = []
+    for heading, hint, scopes in SCAN_GROUPS:
+        if tscope and tscope not in scopes:
+            continue
+        group_cards = [c for sc in scopes for c in cards.get(sc, [])]
+        if not group_cards:
+            continue
+        groups.append(
+            "<section class='svcgroup'><h2 class='ghead'>%s</h2>"
+            "<p class='ghint'>%s</p><div class='grid cols-auto'>%s</div></section>"
+            % (E(heading), E(hint), "".join(group_cards)))
+    filt = (
+        "<form class='tfilter' method='get' action='/scan'>"
+        "<label for='tfld'>Point at a target</label>"
+        "<input id='tfld' type='text' name='target' value='%s' autocomplete='off' "
+        "placeholder='http://10.129.x.x  &middot;  an IP  &middot;  /path/to/repo'>"
+        "<button class='btn'>Show matching</button>%s</form>"
+        % (E(tfilter),
+           " <a class='clear' href='/scan'>Show all</a>" if tfilter else ""))
+    if tfilter and tscope:
+        head = next(h for h, _n, sc in SCAN_GROUPS if tscope in sc)
+        status = ("<p class='tnote'>Showing <b>%s</b> for <span class='mono'>%s</span>."
+                  "</p>" % (E(head), E(tfilter)))
+    elif tfilter:
+        status = ("<p class='tnote warn'>Could not tell what kind of target that is, "
+                  "so every group is shown. A URL or IP filters to the live-target "
+                  "probes; a path to the source-code ones.</p>")
+    else:
+        status = ""
+    show_picker = (not tscope) or bool(shown_scopes & {"repo", "dir"})
     return (
-        "<h1>Run a scan</h1><p class='sub'>Each service states its scope, its "
-        "tools, and what it does <i>not</i> cover — that text is part of the "
-        "result, not decoration. Pick a target from the tile's list; type one "
-        "only if it is not there yet.</p>%s"
-        "<div class='grid cols-auto'>%s</div>%s" % (picker, "".join(cards), js))
+        "<h1>Run a scan</h1><p class='sub'>Services are grouped by what you point "
+        "them at. Point at a target to see just the probes that fit it, or scroll "
+        "the groups below. Each tile names its tools and rough time; open <i>What "
+        "it does not cover</i> for the gaps that text records.</p>%s%s"
+        "%s%s%s" % (filt, status, picker if show_picker else "",
+                    "".join(groups), js))
 
 def _run_stage_raw(man: dict, tool: str) -> Optional[dict]:
     """A stage's own raw output for a run, read back by the path its ledger row
@@ -2018,7 +2086,7 @@ def _detail_block(det: dict) -> str:
                     "<div class='%s' style='font-size:.85rem;max-width:96ch'>%s"
                     "</div></div>" % (label, cls, body))
     chips = []
-    for label, k in (("CWE", "cwe"), ("CVSS", "cvss"), ("WASC", "wasc"),
+    for label, k in (("CWE", "cwe"), ("CVSS", "cvss"), ("CPE", "cpe"), ("WASC", "wasc"),
                      ("confidence", "confidence"), ("risk", "risk"),
                      ("fixed in", "fixed_in"), ("package", "package"),
                      ("installed", "installed"), ("rule", "rule")):
@@ -6034,7 +6102,8 @@ def make_handler(evidence_root: str, repo: Optional[str]):
             elif path in ("/scan", "/kiosk"):
                 self._send(page("Run a scan",
                                 view_scan(evidence_root, repo,
-                                          qs.get("browse", [None])[0]),
+                                          qs.get("browse", [None])[0],
+                                          qs.get("target", [None])[0]),
                                 "scan", ctx))
             elif path == "/estate":
                 self._send(page("Estate",
