@@ -25,6 +25,53 @@ joined across layers.
 
 ## Unreleased
 
+## 0.14.0 — 2026-12-15
+
+Two more things the asset inventory records about a GitHub Actions workflow:
+the cloud/CI identity it can obtain, and whether it runs on a self-hosted
+runner. Both are inventoried as what EXISTS, kept apart from any finding about
+whether they are safe.
+
+### A workflow's identity: tokens and roles
+
+- **A workflow that can obtain cloud credentials is a `pipeline-identity`.**
+  Two capabilities are read: a workflow that mints an OpenID Connect token —
+  `id-token: write` under `permissions:`, or `permissions: write-all` — and one
+  that assumes a cloud role through a credential action
+  (`aws-actions/configure-aws-credentials`, `azure/login`,
+  `google-github-actions/auth`). Either makes the workflow a
+  `pipeline-identity` asset at its path, carrying how the identity is granted
+  and whether the workflow is one GitHub actually schedules. The common
+  OIDC→cloud workflow — both an `id-token: write` permission and a
+  `configure-aws-credentials` step — reads as the one identity it is.
+
+### A workflow's runner
+
+- **A job that `runs-on: self-hosted` is a `runner`.** A self-hosted runner is
+  infrastructure the operator owns and a known attack surface when a public or
+  fork-triggered workflow reaches it, so it is inventoried as its own asset. A
+  GitHub-hosted runner is matched by its published name, not a prefix, so a
+  custom label such as `ubuntu-gpu` is never assumed hosted.
+
+### Honest to the byte, with no YAML parser
+
+- **Three states, never a false clean.** squawk carries no YAML parser (it must
+  run on a bare machine's Python), so these are targeted text scans — and a
+  text scan can be fooled. Each reports three states: the grant is **declared**,
+  it is genuinely **absent**, or the file holds a construct the scan cannot
+  read (an anchor, a tag, a flow-style job, an expression, a runner label it
+  does not know) and is **unresolved**. A capability the scan cannot rule out is
+  never reported as absent: the file is listed `unresolved` and the inventory
+  reads `unknown`, so a grant hidden in an unusual spelling cannot pass as a
+  clean bill. A `runs-on: ${{ matrix.os }}` is resolved against the job's
+  literal matrix so the common build matrix is not left `unknown`.
+- **What examined means, stated.** zizmor examines these assets — the grant's
+  placement and breadth, and that a self-hosted runner is used — and each
+  asset's row says what that did and did not cover: what trusts a token, and
+  how a runner is scoped, live off the tree and are not checked. When zizmor
+  flags a self-hosted runner the text scan did not list, the inventory says so
+  rather than read clean.
+
 ## 0.13.0 — 2026-12-10
 
 The first public release since 0.12.0; it includes everything below.

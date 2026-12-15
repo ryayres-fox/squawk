@@ -3,6 +3,7 @@
 import ipaddress
 import json
 import os
+import re
 import socket
 from typing import Callable, Dict, List, NamedTuple, Optional, Tuple, Union
 from urllib.parse import urlparse
@@ -203,6 +204,594 @@ _WORKFLOW_SUFFIXES = (".yml", ".yaml")
 #: `truncated` (I12), never silently cut.
 WORKFLOW_FILE_LIMIT = 500
 
+#: The most bytes of a workflow/action file read into memory for the identity
+#: scan. A real workflow is kilobytes; a GitHub-hosted one cannot exceed the
+#: push limit. A regular file larger than this is NOT read (the read is bounded
+#: at this many bytes plus one, so memory never tracks the file's size), is
+#: listed `skipped` with reason `too-large`, and makes the inventory `unknown`
+#: and names the limit (I12) rather than aborting the run that writes the
+#: evidence. 5 MiB is far above any real workflow and far below a memory risk.
+WORKFLOW_READ_LIMIT = 5 * 1024 * 1024
+
+
+# A workflow that grants the OpenID Connect token -- a short-lived credential a
+# cloud or identity provider will exchange for real access (an AWS role, a
+# registry push) -- is an identity-bearing asset in its own right, a
+# `pipeline-identity`, separate from any zizmor finding about whether the grant
+# is too broad. The grant is `id-token: write` under a `permissions:` mapping,
+# or `permissions: write-all` (which grants every permission, id-token
+# included), at the workflow or a job.
+#
+# `_oidc_grant` reports this in THREE states, never a bool (a bool conflates "no
+# grant" with "cannot tell", so a form it does not understand reads as absent --
+# a silent false clean, the §21-O trap). It is a targeted text scan, NOT a YAML
+# parse: squawk carries no YAML parser (I13, stdlib only). It resolves the
+# common block, job-level, inline-map and value-on-the-next-line spellings, and
+# `write-all`; it scopes the match to a `permissions:` mapping (so `id-token`
+# under `env:`/`with:`, in a `run:` block scalar, in a comment or in a quoted
+# string is not a grant); and it returns `unresolved` -- never `none` -- for a
+# permissions construct it cannot read: an anchor, alias or tag, a block scalar
+# as the value, an explicit `?`/`:` key, a backslash escape in a quoted scalar,
+# or tab indentation. An `unresolved` file is listed `skipped` so the inventory
+# reads `unknown`, not a clean absence. A token granted through a reusable
+# workflow it calls is still out of scope and unseen -- a named follow-up.
+_OIDC_SPLIT_RE = re.compile(r"\r\n|\r|\n")
+# A block-scalar header: `|` or `>` as the value, after a `key:` or a bare `- `
+# sequence marker, with an optional indent digit and chomp (`+`/`-`) in either
+# order (`|2+`, `|+2`). The more-indented lines that follow are literal text.
+_BLOCK_INDICATOR_RE = re.compile(
+    r"(?::\s*|^\s*-\s+)[|>][0-9]*[+-]?[0-9]*\s*$")
+
+
+def _strip_yaml_comment(line: str) -> str:
+    """Drop a trailing YAML comment -- a `#` at line start or after whitespace
+    that is not inside a quote. The lines this scan reads carry simple values,
+    so this stays conservative rather than parsing the whole grammar."""
+    out = []
+    in_s = in_d = False
+    prev_ws = True  # start of line counts as preceded by whitespace
+    for ch in line:
+        if ch == "'" and not in_d:
+            in_s = not in_s
+        elif ch == '"' and not in_s:
+            in_d = not in_d
+        if ch == "#" and not in_s and not in_d and prev_ws:
+            break
+        out.append(ch)
+        prev_ws = ch in " \t"
+    return "".join(out)
+
+
+def _ends_block_scalar(content: str) -> bool:
+    """Whether a `key:` value is a block-scalar indicator (`|`, `>`, with an
+    optional chomping/indent marker) -- so the more-indented lines that follow
+    are literal text, not YAML to scan."""
+    return bool(_BLOCK_INDICATOR_RE.search(content))
+
+
+def _perm_line_unresolvable(content: str) -> bool:
+    """A permissions-context line the text scan cannot safely resolve: an
+    explicit `?`/`:` key, an anchor/alias/tag (`&`, `*`, `!`), or a backslash
+    escape in a quoted scalar. Within a `permissions:` mapping none of these
+    appear in an ordinary grant, so their presence means the scan must say
+    `unresolved`, not guess."""
+    s = content.lstrip()
+    if s.startswith("? ") or s == "?" or s.startswith(": ") or s == ":":
+        return True
+    return "&" in content or "*" in content or "!" in content or "\\" in content
+
+
+def _split_yaml_kv(content: str) -> Tuple[str, Optional[str]]:
+    """`(key, value)` at the first top-level `:` (outside quotes and flow
+    `{}`/`[]`), value `None` when there is no such colon."""
+    in_s = in_d = False
+    depth = 0
+    for i, ch in enumerate(content):
+        if ch == "'" and not in_d:
+            in_s = not in_s
+        elif ch == '"' and not in_s:
+            in_d = not in_d
+        elif not in_s and not in_d:
+            if ch in "[{":
+                depth += 1
+            elif ch in "]}":
+                depth -= 1
+            elif ch == ":" and depth == 0 and content[i + 1:i + 2] in ("", " ", "\t"):
+                return content[:i].strip(), content[i + 1:].strip()
+    return content.strip(), None
+
+
+def _unquote_yaml_key(key: str) -> str:
+    k = key.strip()
+    if len(k) >= 2 and k[0] == k[-1] and k[0] in "'\"":
+        return k[1:-1]
+    return k
+
+
+def _inline_permissions_grant(value: str) -> Optional[str]:
+    """A flow map `{...}` as the `permissions:` value: `"declared"` when it
+    grants `id-token: write`, else `None`."""
+    inner = value.strip()
+    if inner.startswith("{"):
+        inner = inner[1:]
+    if inner.endswith("}"):
+        inner = inner[:-1]
+    for part in inner.split(","):
+        key, val = _split_yaml_kv(part.strip())
+        if val is not None and _unquote_yaml_key(key) == "id-token" \
+                and val.strip() == "write":
+            return "declared"
+    return None
+
+
+def _quote_span(s: str, state: Optional[str]) -> Optional[str]:
+    """The open-quote state at the end of `s`, given the state at its start:
+    `None`, `'"'` or `"'"`. A `\\` escapes the next char inside a double quote;
+    `''` is an escaped quote inside a single quote. Used to carry a quoted
+    scalar that spans lines, so its inner text is not scanned as YAML."""
+    i, n = 0, len(s)
+    while i < n:
+        c = s[i]
+        if state is None:
+            if c in "\"'":
+                state = c
+        elif state == '"':
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                state = None
+        elif state == "'":
+            if c == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 1
+                else:
+                    state = None
+        i += 1
+    return state
+
+
+def _yaml_logical_lines(text: str) -> Optional[List[Tuple[int, str]]]:
+    """The `(indent, content)` lines an identity scan reads: blank lines gone,
+    trailing comments stripped, block-scalar bodies dropped, and the inner lines
+    of a multi-line quoted scalar dropped, so a `run:` or `description:` block,
+    or a quoted value that spans lines, never leaks `id-token: write`/`uses:`/
+    `runs-on:` into the scan. `None` when a line is indented with a tab —
+    invalid YAML indentation the scan will not guess at, so the caller reports
+    `unresolved`.
+
+    Shared by every detector (`_oidc_grant`, `_cloud_cred_use`, `_runner_use`)
+    so they strip comments and skip block scalars and multi-line quotes the same
+    way, by construction."""
+    logical: List[Tuple[int, str]] = []
+    skip_indent: Optional[int] = None
+    quote: Optional[str] = None
+    for raw in _OIDC_SPLIT_RE.split(text):
+        if quote is not None:
+            # Inside a multi-line quoted scalar: this line is string content.
+            quote = _quote_span(raw, quote)
+            continue
+        if raw.strip() == "":
+            continue
+        indent_ws = raw[:len(raw) - len(raw.lstrip(" \t"))]
+        if "\t" in indent_ws:
+            return None
+        indent = len(indent_ws)
+        if skip_indent is not None:
+            if indent > skip_indent:
+                continue
+            skip_indent = None
+        content = _strip_yaml_comment(raw).rstrip()
+        if content.strip() == "":
+            continue
+        logical.append((indent, content))
+        if _ends_block_scalar(content):
+            skip_indent = indent
+        else:
+            quote = _quote_span(content, None)   # an unclosed quote carries on
+    return logical
+
+
+def _oidc_grant(data: bytes) -> Tuple[str, str]:
+    """Whether a workflow's bytes grant the OIDC token, in three states.
+
+    Returns `(state, how)`:
+      - `("declared", "id-token:write")` or `("declared", "write-all")` -- a
+        grant the scan resolved.
+      - `("unresolved", <reason>)` -- a `permissions:` construct the scan cannot
+        read (see `_perm_line_unresolvable` and the module comment). A grant may
+        be present; the scan will not call it absent.
+      - `("none", "")` -- no grant the scan is confident of.
+
+    Operates on bytes decoded leniently, so a file that is not valid UTF-8 is
+    still scanned and never raises. CR, LF and CRLF line endings are all read.
+    """
+    logical = _yaml_logical_lines(data.decode("utf-8", "replace"))
+    if logical is None:
+        return ("unresolved", "tab-indent")
+    # Find a grant under a permissions mapping.
+    in_perm = False
+    perm_indent = -1
+    pending = None            # indent of an `id-token:` awaiting a next-line value
+    for indent, content in logical:
+        if pending is not None:
+            if indent > pending:
+                v = content.strip()
+                if v == "write":
+                    return ("declared", "id-token:write")
+                if v[:1] in ("|", ">") or _perm_line_unresolvable(content):
+                    return ("unresolved", "id-token-value")
+            pending = None
+        if in_perm and indent <= perm_indent:
+            in_perm = False
+        key, val = _split_yaml_kv(content)
+        name = _unquote_yaml_key(key)
+        if name == "permissions" and val is not None:
+            if _perm_line_unresolvable(content):
+                return ("unresolved", "permissions")
+            v = val.strip()
+            if v == "":
+                in_perm, perm_indent = True, indent
+            elif v == "write-all":
+                return ("declared", "write-all")
+            elif v.startswith("{"):
+                inline = _inline_permissions_grant(v)
+                if inline:
+                    return (inline, "id-token:write")
+                in_perm = False
+            else:
+                in_perm = False       # read-all, {}, a scalar: not a grant
+            continue
+        if in_perm and indent > perm_indent:
+            if _perm_line_unresolvable(content):
+                return ("unresolved", "permissions-entry")
+            if name == "id-token":
+                v = (val or "").strip()
+                if v == "write":
+                    return ("declared", "id-token:write")
+                if v[:1] in ("|", ">"):
+                    return ("unresolved", "id-token-value")
+                if v == "":
+                    pending = indent
+    return ("none", "")
+
+
+# A step that `uses:` one of these actions exchanges credentials for real cloud
+# access -- it assumes a role (via OIDC or static keys). That is an identity
+# capability in its own right, beside the `id-token: write` grant, so a workflow
+# with one is a `pipeline-identity`. Keyed by the action's `owner/repo` (lower
+# case; the ref after `@` and any subpath do not matter to identity), valued by
+# the short label shown to the operator. The first slice names the three
+# role-assumption actions; others (`amazon-ecr-login`, a reusable workflow or a
+# local `./` action that assumes a role inside it) are an unresolved limit named
+# on the page, never a silent clean.
+_CLOUD_CRED_ACTIONS = {
+    "aws-actions/configure-aws-credentials": "configure-aws-credentials",
+    "azure/login": "azure/login",
+    "google-github-actions/auth": "google-github-actions/auth",
+}
+
+
+def _cloud_cred_use(data: bytes) -> Tuple[str, str]:
+    """Whether a workflow `uses:` a known cloud-credential action, three-state.
+
+    Returns `(state, how)`:
+      - `("declared", <label>)` -- a step uses one of `_CLOUD_CRED_ACTIONS`.
+      - `("unresolved", "dynamic-uses")` -- a `uses:` whose action NAME is a
+        `${{ }}` expression (it could be a credential action; the scan cannot
+        tell) and no step resolved to a known one. Never called `none`.
+      - `("none", "")` -- no `uses:` resolves to a known credential action.
+
+    A targeted text scan, not a YAML parse (I13). A local `./` action or a
+    reusable workflow is not read into, so a credential action buried in one is
+    unseen -- a stated limit, like the OIDC detector's reusable-workflow limit.
+    A `uses:` nested under a step's `with:` is a step INPUT named `uses`, not a
+    step action, so it is skipped.
+    """
+    logical = _yaml_logical_lines(data.decode("utf-8", "replace"))
+    if logical is None:
+        return ("unresolved", "tab-indent")
+    saw_dynamic = False
+    with_indent: Optional[int] = None
+    for indent, content in logical:
+        if with_indent is not None and indent <= with_indent:
+            with_indent = None            # left the `with:` block
+        # A step is a sequence item, so `uses:` usually arrives as `- uses: ...`
+        # (and `- - ` in a nested sequence). Strip the indentation and the dash
+        # markers so the key reads `uses`, not `- uses`.
+        bare = content.lstrip()
+        while bare[:2] == "- ":
+            bare = bare[2:].lstrip(" ")
+        key, val = _split_yaml_kv(bare)
+        keyname = _unquote_yaml_key(key)
+        if keyname == "with" and (val is None or val.strip() == ""):
+            with_indent = indent          # a `uses` under here is an input
+            continue
+        if with_indent is not None:
+            continue                       # inside `with:`: not a step action
+        if val is None or keyname != "uses":
+            continue
+        ref = _unquote_yaml_key(val.strip())
+        name_part = ref.split("@", 1)[0]
+        if "${{" in name_part:
+            saw_dynamic = True      # the action name itself is dynamic
+            continue
+        owner_repo = "/".join(name_part.split("/")[:2]).lower()
+        label = _CLOUD_CRED_ACTIONS.get(owner_repo)
+        if label:
+            return ("declared", label)
+    return ("unresolved", "dynamic-uses") if saw_dynamic else ("none", "")
+
+
+# A job that `runs-on:` a self-hosted runner runs on infrastructure the operator
+# owns -- a `runner` asset, distinct from a workflow or a pipeline-identity, and
+# a known attack surface when a public or fork-triggered workflow reaches it.
+# GitHub adds the `self-hosted` label to every self-hosted runner, so a
+# `runs-on:` that names it is the one reliable, repo-visible signal.
+#
+# A GitHub-HOSTED label is one of GitHub's published names, matched by a tight
+# pattern, NOT a prefix: a custom label like `ubuntu-gpu` that only starts like a
+# hosted one is a custom label (it may BE a self-hosted runner), so it is
+# `unresolved`, never assumed hosted (I8). The pattern is `<os>-<version>` with
+# the published size/arch suffixes, from GitHub's runner documentation as of
+# 2026-12-14; take the current names from the docs when this is next touched.
+_HOSTED_RUNNER_RE = re.compile(
+    r"^(?:ubuntu|windows|macos)-(?:latest|\d+(?:\.\d+)?)"
+    r"(?:-(?:arm|large|xlarge))?$")
+
+
+def _runner_label_class(label: str) -> str:
+    """One `runs-on` label as `self-hosted`, `hosted`, or `unknown`."""
+    low = _unquote_yaml_key(label.strip()).lower()
+    if low == "self-hosted":
+        return "self-hosted"
+    if _HOSTED_RUNNER_RE.match(low):
+        return "hosted"
+    return "unknown"
+
+
+def _classify_labels(labels: List[str]) -> str:
+    """A set of labels as `declared` (any is self-hosted), `hosted` (every one is
+    a known hosted name) or `doubt` (an unknown label, or none)."""
+    classes = {_runner_label_class(x) for x in labels if x.strip()}
+    if "self-hosted" in classes:
+        return "declared"
+    if classes and "unknown" not in classes:
+        return "hosted"
+    return "doubt"
+
+
+def _flow_labels(value: str) -> Optional[List[str]]:
+    """Labels from a one-line flow list `[a, b]`, or `None` when it is not a
+    complete flow list on this line (no closing `]` -- it wraps, unreadable)."""
+    v = value.strip()
+    if not v.startswith("["):
+        return None
+    if "]" not in v:
+        return None
+    return [x for x in v[1:v.index("]")].split(",") if x.strip()]
+
+
+def _group_self_hosted(labels_value: str) -> str:
+    """A runner-group mapping's `labels:` value, classified like a label set."""
+    flow = _flow_labels(labels_value)
+    if flow is not None:
+        return _classify_labels(flow)
+    if labels_value.strip():
+        return _classify_labels([labels_value])
+    return "doubt"
+
+
+#: A `runs-on:` value that is exactly a `${{ matrix.<key> }}` expression. The
+#: key's literal values are looked up in the job's `strategy.matrix`, so the
+#: common OS matrix resolves instead of making the whole inventory `unknown`.
+_MATRIX_EXPR_RE = re.compile(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}$")
+
+
+def _literal_list(val: Optional[str], indent: int,
+                  logical: List[Tuple[int, str]], nxt: int) -> Optional[List[str]]:
+    """A matrix key's value as a list of LITERAL labels, or `None` when it is not
+    a literal list the scan can resolve (a scalar, an unclosed flow list, or any
+    item that is itself a `${{ }}` expression)."""
+    v = (val or "").strip()
+    if v.startswith("["):
+        flow = _flow_labels(v)
+        if flow is None:
+            return None
+        return None if any("${{" in x for x in flow) else flow
+    if v == "":
+        items: List[str] = []
+        j, n = nxt, len(logical)
+        while j < n:
+            jin, inner = logical[j][0], logical[j][1].lstrip()
+            if inner[:2] != "- " or jin < indent:
+                break
+            items.append(inner[2:].strip())
+            j += 1
+        if not items or any("${{" in x for x in items):
+            return None
+        return items
+    return None
+
+
+def _runner_use(data: bytes) -> Tuple[str, str]:
+    """Whether a workflow runs on a self-hosted runner, three-state.
+
+    Returns `(state, how)`:
+      - `("declared", "self-hosted")` -- a job's `runs-on:` names the
+        `self-hosted` label (scalar, flow or block list, group mapping, on the
+        key's line or the next, or a `${{ matrix.K }}` whose job matrix lists
+        it).
+      - `("none", "")` -- a job's `runs-on:` was read and every label is a
+        published GitHub-hosted name, with nothing left in doubt.
+      - `("unresolved", <reason>)` -- otherwise: a custom label, a `${{ }}`
+        expression that is not a resolvable matrix key, a wrapped or next-line
+        flow list, an anchor/tag/explicit key, a flow-style or JSON job, a
+        `runs-on` under `env:`/`with:`, a job with only a reusable-workflow
+        `uses:`, or a file that is not readable UTF-8. `none` requires a hosted
+        runner actually read, so a self-hosted job the scan cannot see is never
+        called absent (§21-O, I8).
+
+    A targeted text scan, not a YAML parse (I13). `declared` wins over
+    `unresolved`, which wins over `none`: one self-hosted job makes the workflow
+    a runner whatever the others say, and one doubt keeps it from reading clean.
+    `runs-on:` is matched only as a direct key of a job (grandparent `jobs:`), so
+    an input or variable named `runs-on` elsewhere is not a job runner. A
+    `runs-on: ${{ matrix.K }}` is resolved against the SAME job's
+    `strategy.matrix` (the direct list, a block list, or `include:` entries) when
+    those are literal; a matrix the scan cannot read is doubt, not clean.
+    """
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff") or b"\x00" in data[:400]:
+        return ("unresolved", "unreadable")      # UTF-16/32 or binary, not UTF-8
+    logical = _yaml_logical_lines(data.decode("utf-8", "replace"))
+    if logical is None:
+        return ("unresolved", "tab-indent")
+    stack: List[Tuple[int, str, bool]] = []      # (indent, keyname, is_jobid)
+    matrices: Dict[str, Dict[str, List[str]]] = {}   # job -> key -> [labels]
+    pending: List[Tuple[str, str]] = []              # (job, matrix key) from runs-on
+    saw_jobs = saw_sh = saw_hosted = saw_doubt = False
+    n = len(logical)
+    i = 0
+    while i < n:
+        indent, content = logical[i]
+        i += 1
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        stripped = content.lstrip()
+        body = stripped
+        while body[:2] == "- ":
+            body = body[2:].lstrip(" ")
+        key, val = _split_yaml_kv(body)
+        keyname = _unquote_yaml_key(key)
+        parent = stack[-1][1] if stack else None
+        job = next((kn for (_in, kn, jid) in reversed(stack) if jid), "")
+        job_level = bool(stack) and stack[-1][2]
+        if keyname == "jobs":
+            saw_jobs = True
+        if keyname == "runs-on" and job_level and not stripped.startswith("- "):
+            m = _MATRIX_EXPR_RE.fullmatch(_unquote_yaml_key((val or "").strip()))
+            if m:
+                pending.append((job, m.group(1)))   # resolve against the matrix
+            else:
+                cls = _classify_runs_on(val, indent, logical, i)
+                if cls == "declared":
+                    saw_sh = True
+                elif cls == "hosted":
+                    saw_hosted = True
+                else:
+                    saw_doubt = True
+        elif "runs-on" in content:
+            # `runs-on` text that is not a clean job-level key: a flow-style or
+            # JSON job, an anchored or explicit key, or one under env:/with:.
+            saw_doubt = True
+        # Collect a job's matrix: a key directly under `matrix:`, or a `key: val`
+        # inside a `matrix.include:` list entry.
+        if job and parent == "matrix" and keyname \
+                and keyname != "include":
+            lits = _literal_list(val, indent, logical, i)
+            if lits is not None:
+                matrices.setdefault(job, {}).setdefault(keyname, []).extend(lits)
+        elif job and parent == "include" and keyname \
+                and val is not None:
+            iv = val.strip()
+            if iv and "${{" not in iv and not iv.startswith(("[", "{")):
+                matrices.setdefault(job, {}).setdefault(keyname, []).append(iv)
+        if val is None or val.strip() == "":
+            is_jobid = bool(stack) and stack[-1][1] == "jobs"
+            stack.append((indent, keyname, is_jobid))
+    # Resolve the deferred matrix expressions now every matrix is collected (the
+    # matrix may be written after the `runs-on:` that refers to it).
+    for job, mkey in pending:
+        labels = matrices.get(job, {}).get(mkey)
+        if not labels:
+            saw_doubt = True                     # key not a literal list we read
+            continue
+        cls = _classify_labels(labels)
+        if cls == "declared":
+            saw_sh = True
+        elif cls == "hosted":
+            saw_hosted = True
+        else:
+            saw_doubt = True
+    if saw_sh:
+        return ("declared", "self-hosted")
+    if saw_doubt:
+        return ("unresolved", "runs-on")
+    if saw_hosted:
+        return ("none", "")
+    if saw_jobs:
+        return ("unresolved", "runs-on")         # jobs, but no runs-on was read
+    return ("none", "")                           # nothing to classify
+
+
+def _classify_runs_on(val: Optional[str], indent: int,
+                      logical: List[Tuple[int, str]], nxt: int) -> str:
+    """Classify a job's `runs-on:` value as `declared`/`hosted`/`doubt`. `val` is
+    what followed the colon; `logical[nxt:]` are the lines after it, for a value
+    carried onto following lines (a block list at the key's indent or deeper, a
+    scalar, or a runner-group mapping)."""
+    v = (val or "").strip()
+    if v == "":
+        items: List[str] = []
+        group_labels: Optional[str] = None
+        j, n = nxt, len(logical)
+        while j < n:
+            jin, jcon = logical[j]
+            inner = jcon.lstrip()
+            if inner[:2] == "- ":
+                if jin < indent:
+                    break                         # dedented past the key
+                items.append(inner[2:].strip())
+                j += 1
+                continue
+            if jin <= indent:
+                break                             # a sibling key ends the block
+            ik, iv = _split_yaml_kv(inner)
+            ikey = _unquote_yaml_key(ik)
+            if ikey == "labels":
+                group_labels = (iv or "").strip()
+                if group_labels == "":            # labels: on its own block list
+                    k = j + 1
+                    while k < n and logical[k][0] > jin:
+                        li = logical[k][1].lstrip()
+                        if li[:2] == "- ":
+                            items.append(li[2:].strip())
+                        k += 1
+            elif ikey == "group":
+                pass                              # a group name is not a label
+            elif iv is None and inner.startswith("["):
+                return "doubt"                    # a flow list on the next line
+            elif iv is None:
+                items.append(inner)               # a bare scalar value
+            j += 1
+        if group_labels is not None and not items:
+            return _group_self_hosted(group_labels)
+        return _classify_labels(items) if items else "doubt"
+    if "${{" in v:
+        return "doubt"
+    if v.startswith("{"):
+        if "labels:" in v:
+            return _group_self_hosted(v[1:v.rindex("}")].split("labels:", 1)[-1])
+        return "doubt"
+    if v.startswith("["):
+        flow = _flow_labels(v)
+        return _classify_labels(flow) if flow is not None else "doubt"
+    if _perm_line_unresolvable(v):               # an anchor, alias or tag on the value
+        return "doubt"
+    return _classify_labels([v])
+
+
+def _under_root(path: str, root: str) -> bool:
+    """Whether `path`'s real target sits inside `root` (both resolved), so a
+    symlink is followed only while it stays in the scanned tree. On any error
+    telling — a broken link, paths that do not compare — the answer is `False`,
+    so the path is treated as outside and reported, never silently read."""
+    try:
+        real = os.path.realpath(path)
+        root_real = os.path.realpath(root)
+        return os.path.commonpath([real, root_real]) == root_real
+    except (OSError, ValueError):
+        return False
+
 
 def _scan_workflows(
     root: str, limit: int = WORKFLOW_FILE_LIMIT,
@@ -215,7 +804,9 @@ def _scan_workflows(
       (`action.yml|.yaml`) paths, sorted, at most `limit`.
     - `skipped`: directories not read (`unreadable`), dropped by the
       contamination rule (`contaminated`), or a name-matched path that is not a
-      regular file (`irregular` — a dangling symlink or a named pipe), each as a
+      regular file OR is a symlink pointing OUT of the scanned tree (`irregular`
+      — a dangling symlink, a named pipe, or a link that would read a file
+      squawk never scanned and attribute it to this tree), each as a
       repo-relative name — so a caller can tell a tree it fully read from one it
       did not (I8, I15), an action under a `.venv*` dir that CI actually runs is
       reported not lost, and a scanner is never handed a pipe to block on.
@@ -279,6 +870,14 @@ def _scan_workflows(
                     # A dangling symlink or a named pipe can carry a workflow's
                     # name. It is not a workflow to read, and handing a pipe to
                     # a scanner can block it — so it is reported, not counted.
+                    skipped.append(Skipped(os.path.relpath(entry.path, root),
+                                           "irregular"))
+                    continue
+                if entry.is_symlink() and not _under_root(entry.path, root):
+                    # A workflow name that is a symlink to a file OUTSIDE the
+                    # scanned tree would read content squawk never scanned and
+                    # attribute it to this tree's identity (and hand it to
+                    # zizmor). It is reported `irregular`, not followed out.
                     skipped.append(Skipped(os.path.relpath(entry.path, root),
                                            "irregular"))
                     continue
@@ -366,11 +965,26 @@ def workflow_assets(root: str) -> Inventory:
     one identity. A workflow carries `detail["runs_on_github"]`: whether it
     sits in the root `.github/workflows/` GitHub actually schedules.
 
+    Each workflow is also read for the OIDC-token grant it declares. A grant the
+    scan resolves (`id-token: write` under `permissions:`, or
+    `permissions: write-all`) yields a second asset of kind `pipeline-identity`
+    at the same repo-relative name (identity `pipeline-identity:<name>`, distinct
+    from the file's own `workflow` identity) carrying `detail["oidc"] = True`,
+    `granted_by` and `runs_on_github`. A composite action cannot grant
+    permissions, so it gets no identity. This is a targeted text scan in three
+    states, not a YAML parse (I13): `_oidc_grant` documents exactly what it
+    resolves, and a `permissions:` construct it cannot read is listed `skipped`
+    `unresolved` so the list reads `unknown`, never a clean absence.
+
     The completeness state is the honest part. `truncated` means the file limit
     was hit and some workflows are not listed (I12). `unknown` means part of the
-    tree could not be read, so an empty or short list proves nothing (I8, I15).
-    `complete` means the tree was read in full. The skipped directories are
-    carried so a reader can see what was not counted and why.
+    tree could not be read, so an empty or short list proves nothing (I8, I15),
+    and that includes a matched file whose CONTENT could not be read, or a
+    workflow whose grant could not be resolved: its own asset still stands, but
+    a `pipeline-identity` asset it might carry could have
+    been missed, so the list reads `unknown`, not `complete`. `complete` means
+    the tree was read in full. The skipped entries are carried so a reader can
+    see what was not counted and why.
     """
     is_file = os.path.isfile(root)
     files, skipped, truncated = _scan_workflows(root)
@@ -380,18 +994,89 @@ def workflow_assets(root: str) -> Inventory:
         kind = _workflow_kind(name)
         detail = {"runs_on_github": _in_root_workflows(name)} if kind == "workflow" else None
         assets.append(make_asset(kind, name, detail))
+        # Read the file to inventory the identity capabilities it declares. The
+        # read is bounded (WORKFLOW_READ_LIMIT) so a pathological multi-gigabyte
+        # file at a workflow's name can never balloon memory in the step that
+        # writes the evidence. A content-read failure, or a file over the limit,
+        # is recorded like an unreadable directory: the file's own asset stands,
+        # but the list is no longer provably complete.
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read(WORKFLOW_READ_LIMIT + 1)
+        except OSError:
+            skipped.append(Skipped(name, "unreadable"))
+            continue
+        if len(data) > WORKFLOW_READ_LIMIT:
+            skipped.append(Skipped(name, "too-large"))
+            continue
+        # Composite actions cannot grant permissions, assume roles or pick a
+        # runner, so only a workflow carries these. Three independent capability
+        # scans run over its bytes: the OIDC-token grant and a cloud-credential
+        # `uses:` action feed a `pipeline-identity`; a `runs-on: self-hosted`
+        # job feeds a `runner`. A DECLARED scan yields its asset; if no scan on
+        # the file declared anything but one was UNRESOLVED, the file is listed
+        # `unresolved` so the inventory reads `unknown`, never a silent absence.
+        if kind == "workflow":
+            oidc_state, oidc_how = _oidc_grant(data)
+            cred_state, cred_how = _cloud_cred_use(data)
+            runner_state, runner_how = _runner_use(data)
+            pid: Dict[str, object] = {"runs_on_github": _in_root_workflows(name)}
+            if oidc_state == "declared":
+                pid["oidc"] = True
+                pid["granted_by"] = oidc_how
+            if cred_state == "declared":
+                pid["assumes_role"] = True
+                pid["role_via"] = cred_how
+            if oidc_state == "declared" or cred_state == "declared":
+                assets.append(make_asset("pipeline-identity", name, pid))
+            if runner_state == "declared":
+                assets.append(make_asset(
+                    "runner", name,
+                    {"self_hosted": True,
+                     "runs_on_github": _in_root_workflows(name)}))
+            # A file is `unresolved` if ANY scan could not resolve it, even when
+            # another scan declared an asset: a declared identity must not hide
+            # an unresolved runner (and the reverse), or a whole asset goes
+            # missing under a `complete` banner (§21-C). Each unresolved scan is
+            # named with its own reason, not one fixed sentence.
+            doubt = []
+            if oidc_state == "unresolved":
+                doubt.append("oidc: %s" % oidc_how)
+            if cred_state == "unresolved":
+                doubt.append("uses: %s" % cred_how)
+            if runner_state == "unresolved":
+                doubt.append("runner: %s" % runner_how)
+            if doubt:
+                skipped.append(Skipped(name, "unresolved", "; ".join(doubt)))
     unreadable = [s.name for s in skipped if s.reason == "unreadable"]
+    too_large = [s.name for s in skipped if s.reason == "too-large"]
+    unresolved = [s for s in skipped if s.reason == "unresolved"]
+    # Every incompleteness fact is carried, not just the first. `unknown` and
+    # `truncated` can hold at once -- a tree over the file limit with an
+    # unreadable file in it -- and the note names BOTH, so a `truncated` dropped
+    # by an `unknown` can never hide the 500-file cut (I12).
+    bits = []
     if unreadable:
+        bits.append("could not read: %s" % ", ".join(sorted(unreadable)))
+    if too_large:
+        bits.append("over the %d-byte read limit, not scanned for identity: "
+                    "%s" % (WORKFLOW_READ_LIMIT, ", ".join(sorted(too_large))))
+    if unresolved:
+        # Name each file with the scan that could not resolve it, so a runner
+        # problem is never recorded as a permissions one.
+        parts = ", ".join("%s (%s)" % (s.name, s.detail) if s.detail else s.name
+                          for s in sorted(unresolved, key=lambda s: s.name))
+        bits.append("a grant or runner the scan could not resolve: %s" % parts)
+    if truncated:
+        bits.append("stopped at the %d-file limit; more workflows exist than "
+                    "are listed" % WORKFLOW_FILE_LIMIT)
+    if unreadable or too_large or unresolved:
         state = "unknown"
-        note = "could not read, so this list may be incomplete: %s" % ", ".join(
-            sorted(unreadable))
     elif truncated:
         state = "truncated"
-        note = ("stopped at the %d-file limit; more workflows exist than are "
-                "listed" % WORKFLOW_FILE_LIMIT)
     else:
         state = "complete"
-        note = ""
+    note = ("%s — this list may be incomplete" % "; ".join(bits)) if bits else ""
     return Inventory(assets, state, skipped, note)
 
 
@@ -1390,24 +2075,48 @@ __all__ = [
     'TRUFFLEHOG_EXCLUDE',
     'TRUFFLEHOG_EXCLUDE_SUFFIX',
     'WORKFLOW_FILE_LIMIT',
+    'WORKFLOW_READ_LIMIT',
     'WRITE_CAPABLE',
     'ZAP_ACTIVE_SPIDER_MINS',
     'ZAP_IMAGE',
     'ZAP_JVM_PROPS',
     'ZAP_SPIDER_MINS',
     'ZAP_STARTUP_WAIT',
+    '_BLOCK_INDICATOR_RE',
+    '_CLOUD_CRED_ACTIONS',
+    '_HOSTED_RUNNER_RE',
+    '_MATRIX_EXPR_RE',
     '_NOT_A_DOCKERFILE',
+    '_OIDC_SPLIT_RE',
     '_SCHEMA_SUFFIXES',
     '_WORKFLOW_SUFFIXES',
     'Service',
     'StageSpec',
     '_attached_policies',
+    '_classify_labels',
+    '_classify_runs_on',
+    '_cloud_cred_use',
+    '_ends_block_scalar',
+    '_flow_labels',
+    '_group_self_hosted',
     '_in_root_workflows',
+    '_inline_permissions_grant',
     '_inside_a_repository',
+    '_literal_list',
+    '_oidc_grant',
+    '_perm_line_unresolvable',
+    '_quote_span',
     '_repo_relative_name',
     '_role_or_user',
+    '_runner_label_class',
+    '_runner_use',
     '_scan_workflows',
+    '_split_yaml_kv',
+    '_strip_yaml_comment',
+    '_under_root',
+    '_unquote_yaml_key',
     '_workflow_kind',
+    '_yaml_logical_lines',
     'aws_identity',
     'aws_identity_readonly',
     'classify_target',

@@ -140,12 +140,13 @@ def _cov_zizmor(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     each input it audited and a `failed to parse input` warning for each it
     could not (zizmor 1.31.1). Its JSON names neither. With no log line at all
     the count the stage handed it stands (engine._apply_coverage)."""
-    done = len(re.findall(r"\bcompleted \S", stderr or ""))
+    paths = tuple(re.findall(r"\bcompleted (\S+)", stderr or ""))
     failed = len(re.findall(r"failed to parse input", stderr or ""))
-    if not done and not failed:
+    if not paths and not failed:
         return NO_COVERAGE
-    return Coverage(done, "workflow files", 0, failed,
-                    "no workflow could be parsed" if not done else "")
+    return Coverage(len(paths), "workflow files", 0, failed,
+                    "no workflow could be parsed" if not paths else "",
+                    paths)
 
 
 def _cov_bandit(raw: str, stdout: str = "", stderr: str = "") -> Coverage:

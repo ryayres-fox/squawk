@@ -133,6 +133,8 @@ class StageResult(NamedTuple):
     excluded: int          # findings dropped by the contamination filter
     coverage: "Optional[Coverage]" = None   # what the scanner examined
     ran: Optional[dict] = None              # the command, its timeout and where each came from
+    # the scanner produced a recognised document (parsed), not empty/garbage
+    document_ok: bool = False
 
 
 def norm_severity(value: Optional[str]) -> str:
@@ -260,12 +262,24 @@ COMPLETENESS = ("complete", "truncated", "unknown")
 #:   irregular    — a path whose name matched but which is not a regular file
 #:                  (a dangling symlink, a named pipe): not a workflow to read,
 #:                  and not something to hand a scanner, but seen, so reported.
-SKIP_REASONS = ("unreadable", "contaminated", "irregular")
+#:   too-large    — a regular file whose size is over the content-read limit, so
+#:                  it was not read into memory for the identity scan (I12): seen
+#:                  and listed, its identity capabilities unknown.
+#:   unresolved   — a workflow whose `permissions:` the identity text scan could
+#:                  not read (an anchor, alias, tag, block scalar, explicit key
+#:                  or escaped scalar): a grant may be present, so it is listed
+#:                  unresolved, never called absent (I8, §21-O).
+SKIP_REASONS = ("unreadable", "contaminated", "irregular", "too-large",
+                "unresolved")
 
 
 class Skipped(NamedTuple):
     name: str              # repo-relative path that was not counted
     reason: str            # one of SKIP_REASONS
+    # which scan could not resolve it, and why -- e.g. "runner: runs-on",
+    # "oidc: permissions-entry", "uses: dynamic-uses". Only `unresolved` carries
+    # it, so the record names the actual cause instead of one fixed sentence.
+    detail: str = ""
 
 
 class Inventory(NamedTuple):
@@ -949,7 +963,7 @@ SUPPORTING = {
 
 DB_STALE_DAYS = 7          # vulnerability data is published daily
 STALE_SCAN_DAYS = 7        # the overview's own words: a week with no scan is a gap
-__version__ = "0.13.0"
+__version__ = "0.14.0"
 PID_FILENAME = "squawk.pid"      # under the evidence root; who is serving, where
 SERVE_LOG = "squawk-serve.log"   # stdout/stderr of a background (--daemon) server
 ABORT_SWEEP_AGE = 3 * 3600       # an unfinished run older than this is recorded aborted
@@ -1681,6 +1695,11 @@ class Coverage(NamedTuple):
     skipped: int                 # units it declined to read
     errors: int                  # the tool's own error channel, count
     note: str = ""               # a short human phrase, e.g. "empty ruleset"
+    # The exact inputs the scanner reported examining, when it names them (zizmor
+    # logs a `completed <path>` line per input). Used only in memory, to join an
+    # asset to whether it was examined; these are the scanner's own paths, which
+    # may be absolute, so they are never written to the sealed evidence (I5).
+    paths: Tuple[str, ...] = ()
 
 
 NO_COVERAGE = Coverage(None, "", 0, 0, "tool publishes no coverage")

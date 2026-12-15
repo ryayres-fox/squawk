@@ -661,50 +661,84 @@ def save_verify(root: str, report: dict) -> str:
 
 
 def record_aborted_run(run_dir: str, reason: str) -> bool:
-    """Write the manifest of a run that never finished: aborted, with the
-    service and target it was for (from started.json), an empty ledger so it
-    reads as incomplete everywhere, and the reason. O_EXCL, so a run finishing
-    at the same moment is never clobbered. True if a manifest was written."""
-    if os.path.exists(os.path.join(run_dir, MANIFEST_FILE)):
-        return False
+    """Record a run that never finished as aborted, and seal it, so it reads as
+    incomplete everywhere and stays verifiable. True if it recorded one.
+
+    What makes a run *finished* is its digest, not its manifest. Two unfinished
+    shapes are recorded here:
+
+    - **No manifest** (started and crashed before writing one): a fresh aborted
+      manifest is written from started.json, with an empty ledger, O_EXCL so a
+      run finishing at the same instant is never clobbered.
+    - **A manifest but no digest** (the evidence write crashed after the
+      manifest and before the seal — e.g. an inventory step that ran the process
+      out of memory): the existing manifest is marked aborted IN PLACE, keeping
+      the ledger of what ran before the crash, then sealed. Without this the run
+      sat unsealed yet read as finished with every stage `ok`.
+
+    A digest already present means the run finished (a real scan, or a run
+    already recorded aborted): it is left untouched.
+    """
+    name = os.path.basename(run_dir.rstrip(os.sep))
+    manifest_path = os.path.join(run_dir, MANIFEST_FILE)
     if os.path.exists(os.path.join(run_dir, DIGEST_FILE)):
         # A digest means the run finished and was sealed. A manifest missing
         # beside it is evidence that was removed, which is `verify`'s to name;
         # writing an "aborted" manifest over it would paper over the removal,
         # and the digest is 0400 so the write would fail and take the server
         # down with it. Both happened before this line existed.
-        LOG.warning("run %s has a digest but no manifest: not a run to record "
-                    "as aborted; `squawk verify` will name what is missing",
-                    os.path.basename(run_dir.rstrip(os.sep)))
+        if not os.path.exists(manifest_path):
+            LOG.warning("run %s has a digest but no manifest: not a run to "
+                        "record as aborted; `squawk verify` will name what is "
+                        "missing", name)
         return False
-    started_path = os.path.join(run_dir, STARTED_FILE)
-    if not os.path.exists(started_path):
-        return False                       # not a run this tool started
-    try:
-        with open(started_path, encoding="utf-8") as fh:
-            st = json.load(fh)
-    except (OSError, ValueError):
-        st = {}
-    name = os.path.basename(run_dir.rstrip(os.sep))
-    man = {"schema_version": SCHEMA_VERSION,
-           "run_id": name, "service": st.get("service", ""),
-           "service_label": st.get("service_label", "aborted run"),
-           # as_text, not `.get(k, "")`: a started.json holding a null gets
-           # that null copied into the manifest, where it outlives the run and
-           # breaks whatever renders it later.
-           "scope": as_text(st.get("scope")), "target": as_text(st.get("target")),
-           "not_covered": as_text(st.get("not_covered")),
-           "counts": {"total": 0, "excluded": 0}, "severities": {}, "ledger": [],
-           "aborted": True, "aborted_reason": reason,
-           "aborted_at": time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
-           "started_at": st.get("started_at", "")}
-    try:
-        fd = os.open(os.path.join(run_dir, "manifest.json"),
-                     os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except OSError:
-        return False
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(man, fh, indent=2, sort_keys=True)
+    if os.path.exists(manifest_path):
+        # A manifest with no digest: the run wrote its manifest and crashed
+        # before sealing. Mark it aborted in place, keeping its ledger, then
+        # seal it below. The file is still 0600 (seal_run makes a run read-only
+        # only at the end), so the rewrite succeeds.
+        try:
+            with open(manifest_path, encoding="utf-8") as fh:
+                man = json.load(fh)
+        except (OSError, ValueError):
+            man = {}
+        man["aborted"] = True
+        man["aborted_reason"] = reason
+        man["aborted_at"] = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        try:
+            with open(manifest_path, "w", encoding="utf-8") as fh:
+                json.dump(man, fh, indent=2, sort_keys=True)
+        except OSError:
+            return False
+    else:
+        started_path = os.path.join(run_dir, STARTED_FILE)
+        if not os.path.exists(started_path):
+            return False                   # not a run this tool started
+        try:
+            with open(started_path, encoding="utf-8") as fh:
+                st = json.load(fh)
+        except (OSError, ValueError):
+            st = {}
+        man = {"schema_version": SCHEMA_VERSION,
+               "run_id": name, "service": st.get("service", ""),
+               "service_label": st.get("service_label", "aborted run"),
+               # as_text, not `.get(k, "")`: a started.json holding a null gets
+               # that null copied into the manifest, where it outlives the run
+               # and breaks whatever renders it later.
+               "scope": as_text(st.get("scope")),
+               "target": as_text(st.get("target")),
+               "not_covered": as_text(st.get("not_covered")),
+               "counts": {"total": 0, "excluded": 0}, "severities": {},
+               "ledger": [], "aborted": True, "aborted_reason": reason,
+               "aborted_at": time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
+               "started_at": st.get("started_at", "")}
+        try:
+            fd = os.open(manifest_path,
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except OSError:
+            return False
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(man, fh, indent=2, sort_keys=True)
     for fname, obj in (("findings.json", []), ("identities.json", {})):
         fpath = os.path.join(run_dir, fname)
         if not os.path.exists(fpath):

@@ -4635,10 +4635,15 @@ def _run_score(man: dict) -> int:
 
 
 def _run_incomplete(man: dict) -> bool:
-    """True if this run could not fully look — a stage gapped or errored, a
-    stage ran and examined nothing, or there is no ledger at all. A run with no
-    record of what ran has no evidence it looked at anything, and must not be
-    drawn as clean. Such a run's low score is a floor, not a reading."""
+    """True if this run could not fully look — it was aborted, a stage gapped
+    or errored, a stage ran and examined nothing, or there is no ledger at all.
+    A run with no record of what ran has no evidence it looked at anything, and
+    must not be drawn as clean. Such a run's low score is a floor, not a
+    reading."""
+    if man.get("aborted"):
+        # An aborted run did not finish, whatever its ledger shows of the stages
+        # that ran before the crash: it cannot be read as a clean, full look.
+        return True
     if not man.get("ledger"):
         return True
     for row in man.get("ledger", []):

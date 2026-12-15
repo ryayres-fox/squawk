@@ -583,6 +583,14 @@ def _run_one_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
     kept = [f for f in findings if not is_contaminated(f.path)]
     excluded = len(findings) - len(kept)
 
+    # Whether the scanner produced a RECOGNISED document (output that parses to
+    # its report shape), not empty output or garbage. The asset-examined join
+    # uses this so a zizmor that printed NOTHING (exit 0, empty stdout) cannot
+    # mark every workflow and identity `examined` through the per-kind fallback
+    # (a clean result is a document, silence is not; §21-O).
+    document_ok = bool(out and out.strip()) and \
+        report_unreadable(spec.tool, out) is None
+
     # non-zero exit with no parseable output is an error; a non-zero exit that
     # still produced findings is normal for scanners that signal via exit code.
     #
@@ -676,7 +684,7 @@ def _run_one_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
     if status == "gap":
         LOG.warning("GAP %s %s", spec.tool, detail)
     return StageResult(spec.tool, spec.mode, status, detail, rel_raw, kept,
-                       excluded, cov, ran)
+                       excluded, cov, ran, document_ok)
 
 
 def _with_tool_config(detail: str, ran: dict) -> str:
@@ -955,25 +963,139 @@ def _finding_dict(f: "Finding") -> dict:
             "title": f.title, "path": f.path, "detail": f.detail or {}}
 
 
-def _inventory_dict(inv: "Inventory") -> dict:
+#: Which stage examines which asset kind. A workflow and an action definition
+#: are both read by zizmor, as is the `pipeline-identity` it carries -- zizmor
+#: audits the OIDC/permissions surface, and the identity asset shares its file's
+#: repo-relative name, so the per-name join already marks it examined when
+#: zizmor read that file; this entry extends the per-kind fallback to it too.
+#: The check state on the join (below) is `examined` only when that stage ran
+#: and produced a readable result in the same run.
+_ASSET_EXAMINERS = {"workflow": "zizmor", "action": "zizmor",
+                    "pipeline-identity": "zizmor", "runner": "zizmor"}
+
+#: zizmor audits that concern the identity surface -- the grant's placement and
+#: breadth. A finding from one of these belongs to the `pipeline-identity` asset
+#: at that path (when one exists); every other finding stays on the workflow, so
+#: a finding is counted on exactly one row, never both.
+_IDENTITY_FINDING_RULES = frozenset({"excessive-permissions",
+                                      "undocumented-permissions"})
+
+#: zizmor's audit of the self-hosted runner, routed to the `runner` row the same
+#: way (when one exists at the path), so the runner's one real finding this run
+#: is not stranded on the workflow row.
+_RUNNER_FINDING_RULES = frozenset({"self-hosted-runner"})
+
+#: What `examined` covers for a `pipeline-identity`, written beside the row so it
+#: cannot read as "the identity was audited and is clean". zizmor checks where
+#: the grant is declared and whether it is too broad; what TRUSTS the token --
+#: the cloud trust policy and the subject claim -- lives off the tree, unseen.
+_IDENTITY_EXAMINED_NOTE = ("grant placement and breadth, by zizmor; what trusts "
+                           "the token is not in this tree")
+
+#: What `examined` covers for a `runner`: zizmor flags that a self-hosted runner
+#: is used, not how it is scoped or isolated (which is set on the runner, off
+#: the tree). So `examined` on a runner is not "the runner was vetted".
+_RUNNER_EXAMINED_NOTE = ("that a self-hosted runner is used, by zizmor; how the "
+                         "runner is scoped or isolated is not in this tree")
+
+
+def _inventory_dict(inv: "Inventory",
+                    examined_kinds: "frozenset[str]" = frozenset(),
+                    examined_names: "frozenset[str]" = frozenset(),
+                    findings_by_path: "Optional[Dict[str, List[Tuple[str, str]]]]"
+                    = None,
+                    runner_cross_check: "Tuple[str, ...]" = ()) -> dict:
     """An asset Inventory as the plain dict written to a run's assets.json.
 
     The completeness `state` and the `skipped` list travel with the assets, so
     a reader of the sealed evidence can tell a tree that held no workflow from
-    one that could not be fully read (I8, I15)."""
+    one that could not be fully read (I8, I15).
+
+    Each asset also carries `checked`: `examined` when this run looked at it,
+    `unknown` otherwise — so a run with no workflow scanner lists the workflows
+    and says plainly it did not check them, rather than leaving a reader to
+    assume. An asset is examined when its name is in `examined_names` (the exact
+    files the examining stage reported reading), or, for an examiner that ran
+    and produced a recognised document but published no path list, when its kind
+    is in `examined_kinds`. A workflow zizmor was handed but FAILED TO PARSE, or
+    a zizmor that printed nothing, is in neither, so it reads `unknown` — it was
+    not actually read (I8, I15). An examined `pipeline-identity` also carries
+    `examined_note`, saying what that examination did and did not cover: zizmor
+    checks the grant, not what the token can reach. This state is of the JOIN
+    between what exists and what this run looked at, so it lives here on the
+    written record, never on the `Asset` itself.
+
+    An asset with findings at its path also carries a `findings` object — the
+    `count` and the `worst` severity (most severe by `SEVERITY_ORDER`). A
+    finding is placed on ONE row: a permission/identity audit
+    (`_IDENTITY_FINDING_RULES`) belongs to the `pipeline-identity` at that path
+    when one exists, every other finding to the workflow, so the rows' counts
+    sum to the run's finding count and never double it. A path with no identity
+    asset keeps all of its findings on the workflow. An asset with none carries
+    no `findings` key (an empty column is not shown)."""
+    fbp = findings_by_path or {}
+    identity_names = {a.name for a in inv.assets if a.kind == "pipeline-identity"}
+    runner_names = {a.name for a in inv.assets if a.kind == "runner"}
     assets: List[Dict[str, object]] = []
     for a in inv.assets:
-        rec: Dict[str, object] = {"kind": a.kind, "identity": a.identity,
-                                  "name": a.name}
+        # Examined only for a kind an examiner covers. zizmor examines the
+        # workflow, the action, the identity grant AND the self-hosted runner
+        # (its `self-hosted-runner` audit), so a `runner` at a path zizmor
+        # completed reads `examined` — but see its `examined_note`: zizmor flags
+        # that a self-hosted runner is used, not how it is scoped.
+        examined = a.kind in _ASSET_EXAMINERS and (
+            a.name in examined_names or a.kind in examined_kinds)
+        rec: Dict[str, object] = {
+            "kind": a.kind, "identity": a.identity, "name": a.name,
+            "checked": "examined" if examined else "unknown"}
+        here = fbp.get(a.name) or []
+        if a.kind == "pipeline-identity":
+            mine = [s for (s, rule) in here if rule in _IDENTITY_FINDING_RULES]
+        elif a.kind == "runner":
+            mine = [s for (s, rule) in here if rule in _RUNNER_FINDING_RULES]
+        elif a.kind in ("workflow", "action"):
+            # The file row carries every finding a sibling identity or runner at
+            # this path does NOT claim, so each finding is counted exactly once.
+            mine = [s for (s, rule) in here
+                    if not (rule in _IDENTITY_FINDING_RULES
+                            and a.name in identity_names)
+                    and not (rule in _RUNNER_FINDING_RULES
+                             and a.name in runner_names)]
+        else:
+            mine = [s for (s, _rule) in here]
+        if mine:
+            rec["findings"] = {"count": len(mine),
+                               "worst": min(mine, key=SEVERITY_ORDER.index)}
+        if examined and a.kind == "pipeline-identity":
+            rec["examined_note"] = _IDENTITY_EXAMINED_NOTE
+        if examined and a.kind == "runner":
+            rec["examined_note"] = _RUNNER_EXAMINED_NOTE
         if a.detail:
             rec["detail"] = a.detail
         assets.append(rec)
-    return {
-        "state": inv.state,
-        "note": inv.note,
-        "assets": assets,
-        "skipped": [{"name": s.name, "reason": s.reason} for s in inv.skipped],
-    }
+    skipped = [
+        dict({"name": s.name, "reason": s.reason},
+             **({"detail": s.detail} if s.detail else {}))
+        for s in inv.skipped]
+    state = inv.state
+    note = inv.note
+    if runner_cross_check:
+        # zizmor's `self-hosted-runner` audit fired on a path the text scan did
+        # NOT list as a runner: the scan missed a self-hosted runner that a real
+        # parser saw. The list cannot read `complete` — name the path and go
+        # `unknown` (§21-O, I8). zizmor cross-checks the scan; it does not own
+        # the inventory (it adds no runner asset of its own).
+        for path in runner_cross_check:
+            skipped.append({"name": path, "reason": "unresolved",
+                            "detail": "runner: zizmor flagged a self-hosted "
+                                      "runner the scan did not list"})
+        state = "unknown"
+        extra = ("zizmor flagged a self-hosted runner not in the list: %s"
+                 % ", ".join(sorted(runner_cross_check)))
+        tail = " — this list may be incomplete"
+        core = note[:-len(tail)] if note.endswith(tail) else note
+        note = "%s%s" % ("; ".join(p for p in (core, extra) if p), tail)
+    return {"state": state, "note": note, "assets": assets, "skipped": skipped}
 
 
 def _write_evidence(run_dir: str, service: Service, target: str,
@@ -1077,9 +1199,85 @@ def _write_evidence(run_dir: str, service: Service, target: str,
     # and writes no assets.json rather than an empty one that would read as "we
     # looked and there is nothing here".
     if os.path.isdir(target) or os.path.isfile(target):
-        inventory = workflow_assets(target)
+        try:
+            inventory = workflow_assets(target)
+            # The join: an asset kind is `examined` when its stage ran and
+            # produced a readable result in this run. A service with no workflow
+            # scanner leaves every workflow `unknown` — exists, not checked
+            # (I8). Per file where the examiner names what it read (zizmor logs
+            # a `completed <path>` line per input), per kind otherwise. A
+            # workflow zizmor failed to parse is handed but not completed, so it
+            # is in neither set and reads `unknown` — honestly not examined (I8).
+            ok_by_tool = {r.tool: r for r in results if r.status == "ok"}
+            tgt = os.path.abspath(target)
+            examined_names: set = set()
+            examined_kinds: set = set()
+            on_dir = os.path.isdir(target)
+            for kind, tool in _ASSET_EXAMINERS.items():
+                res = ok_by_tool.get(tool)
+                if res is None:
+                    continue                   # examiner did not run ok -> unknown
+                paths = res.coverage.paths if res.coverage else ()
+                if paths and on_dir:
+                    examined_names.update(os.path.relpath(p, tgt) for p in paths)
+                elif res.document_ok:
+                    # Produced a recognised document but named no paths: per
+                    # kind. Gated on a real document so an examiner that printed
+                    # NOTHING does not mark the kind examined (§21-O).
+                    examined_kinds.add(kind)
+            # What is wrong with each asset: every finding, grouped by the
+            # repo-relative path it sits in, each carrying its severity and the
+            # rule that raised it, so `_inventory_dict` can place an identity's
+            # permission findings on its own row and count each finding once.
+            findings_by_path: Dict[str, List[Tuple[str, str]]] = {}
+            for r in results:
+                for f in r.findings:
+                    rule = str((f.detail or {}).get("rule") or "")
+                    findings_by_path.setdefault(f.path, []).append(
+                        (f.severity, rule))
+            # Cross-check: a path where zizmor's `self-hosted-runner` audit fired
+            # but the text scan listed no `runner` asset. A real parser saw a
+            # self-hosted runner the scan missed, so the list is not complete —
+            # name the path and go `unknown` (the text scan is the asset source;
+            # zizmor guards it). Only when zizmor actually ran.
+            runner_paths = {a.name for a in inventory.assets if a.kind == "runner"}
+            flagged = {p for p, sevs in findings_by_path.items()
+                       if any(rule in _RUNNER_FINDING_RULES for _s, rule in sevs)}
+            cross = tuple(sorted(flagged - runner_paths))
+            inv_doc = _inventory_dict(inventory, frozenset(examined_kinds),
+                                      frozenset(examined_names), findings_by_path,
+                                      runner_cross_check=cross)
+        except Exception as exc:  # the seal must outrank the inventory
+            # Inventorying the tree must never stop the run from sealing (I17).
+            # An asset source that raises — a read that runs the process out of
+            # memory, anything — leaves an honest `unknown` assets.json that the
+            # digest still covers, rather than aborting AFTER the manifest and
+            # BEFORE the seal, which left the run unsealed yet reading as
+            # finished with every stage `ok`.
+            LOG.warning("run %s: inventory failed, recording unknown: %s: %s",
+                        os.path.basename(run_dir), type(exc).__name__, exc)
+            inv_doc = {"state": "unknown",
+                       "note": "the inventory could not be built (%s); absence "
+                               "here proves nothing" % type(exc).__name__,
+                       "assets": [], "skipped": []}
         with open(os.path.join(run_dir, "assets.json"), "w", encoding="utf-8") as fh:
-            json.dump(_inventory_dict(inventory), fh, indent=2)
+            json.dump(inv_doc, fh, indent=2)
+        # The inventory verdict on the run's own log, with a stable token, so a
+        # content-read failure or an `unknown` state is not confined to
+        # assets.json and the page — a run that could not fully inventory the
+        # tree says so where the run is read (I12). The count is per kind, and
+        # every skipped path is named with its reason.
+        kind_counts: Dict[str, int] = {}
+        for a in inv_doc.get("assets", []):
+            kind_counts[a["kind"]] = kind_counts.get(a["kind"], 0) + 1
+        counts = ", ".join("%d %s" % (n, k)
+                           for k, n in sorted(kind_counts.items())) or "0 assets"
+        skips = inv_doc.get("skipped", [])
+        skip_txt = ("; skipped: %s" % ", ".join(
+            "%s (%s)" % (s.get("name"), s.get("reason")) for s in skips)) if skips else ""
+        level = logging.WARNING if inv_doc.get("state") == "unknown" else logging.INFO
+        LOG.log(level, "INVENTORY run=%s state=%s %s%s",
+                os.path.basename(run_dir), inv_doc.get("state"), counts, skip_txt)
 
     # The digest is written LAST and covers every other file in the run, plus
     # the run that came before it anywhere in the store. Written last because a
@@ -1106,9 +1304,14 @@ __all__ = [
     'ARTIFACT_LABEL',
     'ARTIFACT_TOOLS',
     'STOP_SLACK_SECONDS',
+    '_ASSET_EXAMINERS',
+    '_IDENTITY_EXAMINED_NOTE',
+    '_IDENTITY_FINDING_RULES',
     '_OWN_CONFIG',
     '_OWN_CONFIG_FIX',
     '_REFUSAL',
+    '_RUNNER_EXAMINED_NOTE',
+    '_RUNNER_FINDING_RULES',
     '_UNRECOGNISED',
     '_apply_coverage',
     '_as_int',
