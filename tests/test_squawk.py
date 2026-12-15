@@ -23428,6 +23428,105 @@ class TestAsset:
         for label, data in cred_none.items():
             assert _cloud_cred_use(data)[0] == "none", label
 
+    # The apostrophe spellings below are the ones that hid three identity
+    # workflows in a real public repository from the 0.14.0 scan: each one
+    # opened a "quote" that never closed, the rest of the file went unread, and
+    # every detector answered `none`.
+    _APOSTROPHE_LINES = (
+        b"        description: The build's name\n",
+        b"        description: Top-level label for what's being built/tested.\n",
+        b"      - name: Check release assets against GitHub's size cap\n"
+        b"        run: echo\n",
+    )
+
+    def test_an_apostrophe_in_a_plain_scalar_does_not_hide_the_file(self):
+        """A `'` inside a plain scalar is a character, not the start of a quoted
+        string. Before the fix each spelling below swallowed the rest of the
+        workflow, so a grant, a credential action and a self-hosted runner
+        after it all read `none`, a false clean."""
+        from squawk.stages import _cloud_cred_use, _oidc_grant, _runner_use
+        head = (b"on:\n  workflow_call:\n    inputs:\n      build_name:\n")
+        for line in self._APOSTROPHE_LINES:
+            data = (head + line
+                    + b"jobs:\n  up:\n    runs-on: [self-hosted, linux]\n"
+                    + b"    permissions:\n      id-token: write\n"
+                    + b"    steps:\n"
+                    + b"      - uses: aws-actions/configure-aws-credentials@v4\n")
+            assert _oidc_grant(data) == ("declared", "id-token:write"), line
+            assert _cloud_cred_use(data) == (
+                "declared", "configure-aws-credentials"), line
+            assert _runner_use(data) == ("declared", "self-hosted"), line
+
+    def test_an_apostrophe_does_not_drop_lines_from_the_middle(self):
+        """A plain-scalar `'` early and another `'` later made a false "quoted
+        string" between them, and the grant inside that span was never read.
+        The workflow was still listed (through its credential action), so this
+        one hid the `id-token: write` detail rather than the whole asset."""
+        from squawk.stages import _oidc_grant
+        data = (b"on: push\n"
+                b"env:\n  LABEL: what's built\n"
+                b"permissions:\n  id-token: write\n"
+                b"jobs:\n  t:\n"
+                b"    # Don't run on forks\n"
+                b"    runs-on: ubuntu-latest\n"
+                b"    steps:\n      - run: echo\n")
+        assert _oidc_grant(data) == ("declared", "id-token:write")
+
+    def test_an_unclosed_quote_is_unresolved_not_none(self, tmp_path):
+        """A quoted scalar still open at the end of the file means the lines
+        after it were never read. Every detector says `unresolved`, and the
+        inventory reads `unknown` with the file skipped, never a clean `none`
+        (I8). This is the guard if the quote rule is ever wrong again."""
+        from squawk.stages import _cloud_cred_use, _oidc_grant, _runner_use, workflow_assets
+        data = (b"on: push\nenv:\n  NOTE: 'opened and never closed\n"
+                b"jobs:\n  d:\n    runs-on: self-hosted\n"
+                b"    permissions:\n      id-token: write\n"
+                b"    steps:\n      - uses: azure/login@v2\n")
+        for detect in (_oidc_grant, _cloud_cred_use, _runner_use):
+            assert detect(data) == ("unresolved", "unclosed-quote"), detect
+        wf = tmp_path / ".github" / "workflows"
+        wf.mkdir(parents=True)
+        (wf / "open.yml").write_bytes(data)
+        inv = workflow_assets(str(tmp_path))
+        assert inv.state == "unknown"
+        assert any(s.reason == "unresolved" and s.name.endswith("open.yml")
+                   for s in inv.skipped), inv.skipped
+        assert all(a.kind != "pipeline-identity" for a in inv.assets)
+
+    def test_quote_rule_opens_only_where_a_scalar_starts(self):
+        """The one line walk that strips comments and carries quotes. A real
+        quoted scalar (after `key: `, `- `, `[`, `{` or `,`, with `''` and `\\"`
+        escapes) still opens and closes; an apostrophe inside a plain scalar
+        never opens one; a `#` after it still starts a comment."""
+        from squawk.stages import _quote_span, _strip_yaml_comment
+        opens = {
+            "value": "key: 'spans",
+            "double": 'key: "spans',
+            "sequence item": "- 'spans",
+            "flow list item": "k: [a, 'spans",
+            "flow map value": "k: {a: 'spans",
+            "line start": "'spans",
+        }
+        for label, line in opens.items():
+            assert _quote_span(line, None) is not None, label
+        closed = {
+            "plain apostrophe": "description: The build's name",
+            "two apostrophes": "x: it's what's here",
+            "escaped single": "k: 'it''s fine'",
+            "escaped double": 'k: "a \\" b"',
+            "flow": "k: [a, 'b, c', d]",
+            "after a closed quote": "if: a == 'x' && b's",
+            "apostrophe in a comment": "k: v  # it's a note",
+        }
+        for label, line in closed.items():
+            assert _quote_span(line, None) is None, label
+        # carried state: a continuation line closes the open quote
+        assert _quote_span("  rest of it' # it's", "'") is None
+        assert _strip_yaml_comment(
+            "name: the build's name  # it's a 'note'") == "name: the build's name  "
+        assert _strip_yaml_comment("k: '# not a comment' # one") == (
+            "k: '# not a comment' ")
+
     def test_cloud_cred_use_ignores_a_with_input_named_uses(self):
         """A `uses:` nested under a step's `with:` is
         an input named `uses`, not a step action, so it does not forge a

@@ -25,6 +25,21 @@ joined across layers.
 
 ## Unreleased
 
+## 0.14.1 — 2026-12-15
+
+A fix release for a false clean in the workflow scan.
+
+### Fixed
+
+- **An apostrophe inside a plain value no longer hides the rest of a
+  workflow.** A `'` in `description: The build's name` was read as the start of
+  a quoted string that never closed. Every line after it went unread, and a
+  workflow that grants `id-token: write`, uses a cloud-credential action or runs
+  on a self-hosted runner was reported `none`: a false clean. A quote now opens
+  only where a YAML scalar can start. A quoted string still open at the end of
+  the file makes the workflow `unresolved` (`unclosed-quote`) and the inventory
+  `unknown`, never a clean `none`.
+
 ## 0.14.0 — 2026-12-15
 
 Two more things the asset inventory records about a GitHub Actions workflow:

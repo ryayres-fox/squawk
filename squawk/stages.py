@@ -232,7 +232,8 @@ WORKFLOW_READ_LIMIT = 5 * 1024 * 1024
 # string is not a grant); and it returns `unresolved` -- never `none` -- for a
 # permissions construct it cannot read: an anchor, alias or tag, a block scalar
 # as the value, an explicit `?`/`:` key, a backslash escape in a quoted scalar,
-# or tab indentation. An `unresolved` file is listed `skipped` so the inventory
+# tab indentation, or a quoted scalar still open at the end of the file (the
+# lines after it were never read). An `unresolved` file is listed `skipped` so the inventory
 # reads `unknown`, not a clean absence. A token granted through a reusable
 # workflow it calls is still out of scope and unseen -- a named follow-up.
 _OIDC_SPLIT_RE = re.compile(r"\r\n|\r|\n")
@@ -243,23 +244,74 @@ _BLOCK_INDICATOR_RE = re.compile(
     r"(?::\s*|^\s*-\s+)[|>][0-9]*[+-]?[0-9]*\s*$")
 
 
+def _scan_yaml_line(s: str, state: Optional[str]) -> Tuple[int, Optional[str]]:
+    """Walk one physical line and return `(end, state)`: `end` is where a
+    trailing comment starts (`len(s)` when there is none) and `state` is the
+    open-quote state at the end of the line (`None`, `'"'` or `"'"`), given the
+    state at its start.
+
+    A quote opens a quoted scalar only where a scalar can START: at the start of
+    the content, after a `- `, `? ` or `: ` indicator, after `key: `, or after
+    `[`, `{` or `,` inside a flow collection. Anywhere else it is a character of
+    a plain scalar: `description: The build's name` holds an apostrophe, not the
+    start of a string that runs to the end of the file. Reading it as a quote
+    once swallowed every line after it, so the detectors saw nothing and said
+    `none` (a false clean on real workflows). A `\\` escapes the next char in a
+    double quote; `''` is an escaped quote in a single quote. A `#` at the start
+    or after whitespace, outside a quote, starts a comment.
+
+    The comment strip and the quote carry share this one walk, so they cannot
+    disagree about where a string is."""
+    i, n = 0, len(s)
+    at_start = state is None     # a scalar may start here
+    depth = 0                    # flow `[`/`{` nesting
+    prev_ws = True               # line start counts as after whitespace
+    while i < n:
+        c = s[i]
+        follow = s[i + 1:i + 2]
+        if state == '"':
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                state = None
+        elif state == "'":
+            if c == "'" and follow == "'":
+                i += 1
+            elif c == "'":
+                state = None
+        elif c in " \t":
+            prev_ws = True
+            i += 1
+            continue
+        elif c == "#" and prev_ws:
+            return i, state
+        elif at_start and c in "'\"":
+            state = c
+            at_start = False
+        elif at_start and c in "-?:" and follow in ("", " ", "\t"):
+            pass                 # an indicator: a scalar may still start
+        elif c in "[{" and (at_start or depth):
+            depth += 1
+            at_start = True
+        elif depth and c in "]}":
+            depth -= 1
+            at_start = False
+        elif depth and c == ",":
+            at_start = True
+        elif c == ":" and (depth or follow in ("", " ", "\t")):
+            at_start = True      # `key: ` -- the value may be quoted
+        else:
+            at_start = False     # inside a plain scalar: a quote is literal
+        prev_ws = False
+        i += 1
+    return n, state
+
+
 def _strip_yaml_comment(line: str) -> str:
-    """Drop a trailing YAML comment -- a `#` at line start or after whitespace
-    that is not inside a quote. The lines this scan reads carry simple values,
-    so this stays conservative rather than parsing the whole grammar."""
-    out = []
-    in_s = in_d = False
-    prev_ws = True  # start of line counts as preceded by whitespace
-    for ch in line:
-        if ch == "'" and not in_d:
-            in_s = not in_s
-        elif ch == '"' and not in_s:
-            in_d = not in_d
-        if ch == "#" and not in_s and not in_d and prev_ws:
-            break
-        out.append(ch)
-        prev_ws = ch in " \t"
-    return "".join(out)
+    """Drop a trailing YAML comment (see `_scan_yaml_line` for where one
+    starts). The lines this scan reads carry simple values, so this stays
+    conservative rather than parsing the whole grammar."""
+    return line[:_scan_yaml_line(line, None)[0]]
 
 
 def _ends_block_scalar(content: str) -> bool:
@@ -326,38 +378,26 @@ def _inline_permissions_grant(value: str) -> Optional[str]:
 
 def _quote_span(s: str, state: Optional[str]) -> Optional[str]:
     """The open-quote state at the end of `s`, given the state at its start:
-    `None`, `'"'` or `"'"`. A `\\` escapes the next char inside a double quote;
-    `''` is an escaped quote inside a single quote. Used to carry a quoted
+    `None`, `'"'` or `"'"` (see `_scan_yaml_line`). Used to carry a quoted
     scalar that spans lines, so its inner text is not scanned as YAML."""
-    i, n = 0, len(s)
-    while i < n:
-        c = s[i]
-        if state is None:
-            if c in "\"'":
-                state = c
-        elif state == '"':
-            if c == "\\":
-                i += 1
-            elif c == '"':
-                state = None
-        elif state == "'":
-            if c == "'":
-                if i + 1 < n and s[i + 1] == "'":
-                    i += 1
-                else:
-                    state = None
-        i += 1
-    return state
+    return _scan_yaml_line(s, state)[1]
 
 
-def _yaml_logical_lines(text: str) -> Optional[List[Tuple[int, str]]]:
+def _yaml_logical_lines(
+        text: str) -> Tuple[Optional[List[Tuple[int, str]]], str]:
     """The `(indent, content)` lines an identity scan reads: blank lines gone,
     trailing comments stripped, block-scalar bodies dropped, and the inner lines
     of a multi-line quoted scalar dropped, so a `run:` or `description:` block,
     or a quoted value that spans lines, never leaks `id-token: write`/`uses:`/
-    `runs-on:` into the scan. `None` when a line is indented with a tab —
-    invalid YAML indentation the scan will not guess at, so the caller reports
-    `unresolved`.
+    `runs-on:` into the scan.
+
+    Returns `(lines, "")`, or `(None, reason)` when the scan will not guess and
+    the caller must report `unresolved`:
+      - `"tab-indent"` -- a line indented with a tab (invalid YAML indentation);
+      - `"unclosed-quote"` -- a quoted scalar still open at the end of the file.
+        Either the file is not valid YAML or the scan misread a quote; in both
+        cases the lines after it were dropped unread, so `none` would be a
+        false clean.
 
     Shared by every detector (`_oidc_grant`, `_cloud_cred_use`, `_runner_use`)
     so they strip comments and skip block scalars and multi-line quotes the same
@@ -374,7 +414,7 @@ def _yaml_logical_lines(text: str) -> Optional[List[Tuple[int, str]]]:
             continue
         indent_ws = raw[:len(raw) - len(raw.lstrip(" \t"))]
         if "\t" in indent_ws:
-            return None
+            return None, "tab-indent"
         indent = len(indent_ws)
         if skip_indent is not None:
             if indent > skip_indent:
@@ -388,7 +428,9 @@ def _yaml_logical_lines(text: str) -> Optional[List[Tuple[int, str]]]:
             skip_indent = indent
         else:
             quote = _quote_span(content, None)   # an unclosed quote carries on
-    return logical
+    if quote is not None:
+        return None, "unclosed-quote"
+    return logical, ""
 
 
 def _oidc_grant(data: bytes) -> Tuple[str, str]:
@@ -405,9 +447,9 @@ def _oidc_grant(data: bytes) -> Tuple[str, str]:
     Operates on bytes decoded leniently, so a file that is not valid UTF-8 is
     still scanned and never raises. CR, LF and CRLF line endings are all read.
     """
-    logical = _yaml_logical_lines(data.decode("utf-8", "replace"))
+    logical, why = _yaml_logical_lines(data.decode("utf-8", "replace"))
     if logical is None:
-        return ("unresolved", "tab-indent")
+        return ("unresolved", why)
     # Find a grant under a permissions mapping.
     in_perm = False
     perm_indent = -1
@@ -487,9 +529,9 @@ def _cloud_cred_use(data: bytes) -> Tuple[str, str]:
     A `uses:` nested under a step's `with:` is a step INPUT named `uses`, not a
     step action, so it is skipped.
     """
-    logical = _yaml_logical_lines(data.decode("utf-8", "replace"))
+    logical, why = _yaml_logical_lines(data.decode("utf-8", "replace"))
     if logical is None:
-        return ("unresolved", "tab-indent")
+        return ("unresolved", why)
     saw_dynamic = False
     with_indent: Optional[int] = None
     for indent, content in logical:
@@ -642,9 +684,9 @@ def _runner_use(data: bytes) -> Tuple[str, str]:
     """
     if data[:2] in (b"\xff\xfe", b"\xfe\xff") or b"\x00" in data[:400]:
         return ("unresolved", "unreadable")      # UTF-16/32 or binary, not UTF-8
-    logical = _yaml_logical_lines(data.decode("utf-8", "replace"))
+    logical, why = _yaml_logical_lines(data.decode("utf-8", "replace"))
     if logical is None:
-        return ("unresolved", "tab-indent")
+        return ("unresolved", why)
     stack: List[Tuple[int, str, bool]] = []      # (indent, keyname, is_jobid)
     matrices: Dict[str, Dict[str, List[str]]] = {}   # job -> key -> [labels]
     pending: List[Tuple[str, str]] = []              # (job, matrix key) from runs-on
@@ -2111,6 +2153,7 @@ __all__ = [
     '_runner_label_class',
     '_runner_use',
     '_scan_workflows',
+    '_scan_yaml_line',
     '_split_yaml_kv',
     '_strip_yaml_comment',
     '_under_root',
