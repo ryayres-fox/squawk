@@ -25,7 +25,7 @@ import shutil
 import socket
 import tempfile
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from squawk.core import (
     DISPOSITIONS_FILE,
@@ -35,13 +35,13 @@ from squawk.core import (
     load_profile,
     mask_account,
     redact_identifiers,
-    run_cmd,
     running_as_root,
     tool_path,
 )
 from squawk.engagements import engagement_for, load_engagements
 from squawk.evidence import list_runs, load_findings
 from squawk.feeds import EPSS_HOT, cve_of, exploitability, load_feeds
+from squawk.proc import run_cmd
 from squawk.stages import DISPOSITION_SERVICE
 
 __all__ = [
@@ -56,7 +56,6 @@ __all__ = [
     'REMEDIATION_BASIS',
     'REMEDIATION_RULE',
     'REMEDIATION_SOURCES',
-    'REMEDIATION_STATES',
     'RETEST_HOWTO',
     'RETEST_IMAGE',
     'RETEST_REPO',
@@ -65,28 +64,8 @@ __all__ = [
     'SHARE_FORMATS',
     'SHARE_JS',
     'SHARE_PREAMBLE',
-    '_CLOSED',
-    '_FORMULA_START',
-    '_VULN_ID',
+    'TRACKING_STATES',
     'Redactor',
-    '_abilities_of',
-    '_cell',
-    '_coverage_line',
-    '_day',
-    '_deadlines_markdown',
-    '_due_markdown',
-    '_finding_block',
-    '_image_rows',
-    '_image_summary',
-    '_newest_per_image',
-    '_sections',
-    '_sev_line',
-    '_severity_table',
-    '_short',
-    '_sla_summary',
-    '_summarised',
-    '_when',
-    '_where',
     'decision_for',
     'distinct_findings',
     'due_window',
@@ -98,6 +77,7 @@ __all__ = [
     'report_markdown',
     'retest_for',
     'runs_for_session',
+    'script_json',
     'sessions_of',
     'share_csv',
     'share_file_name',
@@ -111,6 +91,23 @@ __all__ = [
 
 #: The scanner name `write_note` stamps on a finding a person recorded.
 MANUAL_SCANNER = "operator"
+
+
+# What JSON may not carry into an HTML <script> block as written. `</script>`
+# ends the block wherever it appears, even inside a string, so a scanned file
+# named `x</script><img onerror=...>` ran as script on the triage page. `<!--`
+# changes how the block is parsed, `&` and `>` are escaped with `<` for the
+# same reason, and U+2028/U+2029 end a line in older JavaScript. Each becomes
+# its \u escape, which JSON.parse and a script read as the same character.
+_SCRIPT_UNSAFE = {"<": "\\u003c", ">": "\\u003e", "&": "\\u0026",
+                  "\u2028": "\\u2028", "\u2029": "\\u2029"}
+
+
+def script_json(value: object, **dumps_kw: Any) -> str:
+    """`value` as JSON that is safe inside an HTML <script> block: no `<`,
+    `>`, `&` or line separator appears raw, whatever the strings hold."""
+    text = json.dumps(value, **dumps_kw)
+    return "".join(_SCRIPT_UNSAFE.get(ch, ch) for ch in text)
 
 
 def runs_for_session(root: str, session: str) -> List[dict]:
@@ -222,6 +219,67 @@ def _finding_block(f: dict, n: int) -> str:
     return "\n".join(out)
 
 
+def _stopped_runs(runs: List[dict], clean=lambda v: str(v or "")) -> List[dict]:
+    """The runs in this engagement that were stopped before they finished:
+    what ran, on what, when it stopped and why."""
+    return [{"run": str(m.get("run_id") or ""),
+             "service": clean(m.get("service_label") or m.get("service") or "?"),
+             "target": clean(m.get("target")),
+             "at": _when(str(m.get("aborted_at") or "")),
+             "reason": clean(m.get("aborted_reason") or "no reason recorded")}
+            for m in runs if m.get("aborted")]
+
+
+def _stopped_lines(stopped: List[dict]) -> List[str]:
+    """'Stopped before it finished', one line per stopped run, or nothing.
+
+    A stopped run used to drop out of the report without a word, so a target
+    whose active scan was started and stopped read as never attacked (fixed
+    2026-12-17). Its findings, if any, are not in the report; that is
+    the point of saying it stopped."""
+    if not stopped:
+        return []
+    out = ["## Stopped before it finished", "",
+           "These runs were stopped part way. They sent traffic to their target, "
+           "but what they would have found is not in this report, so their "
+           "targets were not fully tested by them.", ""]
+    out += ["- `%s` — %s on `%s`, stopped %s: %s" % (
+        x["run"], x["service"], mask_account(x["target"]), x["at"], x["reason"])
+        for x in stopped]
+    return [*out, ""]
+
+
+def _coverage_sections(runs: List[dict]) -> List[str]:
+    """What stopped part way, what no service looked at, and what each tool
+    read: the sections that make the report more than a list of findings."""
+    lines: List[str] = _stopped_lines(_stopped_runs(runs))
+    lines += [
+        "## What was not covered", "",
+        "Read this before the findings. Each service states what it does not "
+        "look at; a finding absent from this report may be absent because "
+        "nothing looked for it.", "",
+    ]
+    seen_nc = []
+    for man in runs:
+        nc = str(man.get("not_covered") or "").strip()
+        if nc and nc not in seen_nc:
+            seen_nc.append(nc)
+            lines += ["- **%s** — %s" % (man.get("service_label")
+                                         or man.get("service") or "?", nc)]
+    if not seen_nc:
+        lines.append("- _No service in this session declared a coverage limit._")
+    lines.append("")
+
+    lines += ["## What ran, and what it read", "",
+              "| Tool | Mode | Status | Detail |", "|---|---|---|---|"]
+    for man in runs:
+        for row in man.get("ledger") or []:
+            lines.append(_coverage_line(row))
+    lines.append("")
+
+    return lines
+
+
 def report_markdown(root: str, session: str,
                     verify: Optional[dict] = None) -> Tuple[str, int]:
     """The engagement as markdown, and the number of findings in it."""
@@ -276,29 +334,7 @@ def report_markdown(root: str, session: str,
     lines.append("")
 
     # The section that makes this a report rather than a list.
-    lines += [
-        "## What was not covered", "",
-        "Read this before the findings. Each service states what it does not "
-        "look at; a finding absent from this report may be absent because "
-        "nothing looked for it.", "",
-    ]
-    seen_nc = []
-    for man in runs:
-        nc = str(man.get("not_covered") or "").strip()
-        if nc and nc not in seen_nc:
-            seen_nc.append(nc)
-            lines += ["- **%s** — %s" % (man.get("service_label")
-                                         or man.get("service") or "?", nc)]
-    if not seen_nc:
-        lines.append("- _No service in this session declared a coverage limit._")
-    lines.append("")
-
-    lines += ["## What ran, and what it read", "",
-              "| Tool | Mode | Status | Detail |", "|---|---|---|---|"]
-    for man in runs:
-        for row in man.get("ledger") or []:
-            lines.append(_coverage_line(row))
-    lines.append("")
+    lines += _coverage_sections(runs)
 
     if verify:
         lines += [
@@ -655,8 +691,8 @@ REMEDIATION_BASIS = (
 
 #: The states a finding can be in, open ones first. `decided` and `fixed`
 #: close it; the rest are counted against its due date.
-REMEDIATION_STATES = ("overdue", "open", "in progress", "risk accepted",
-                      "false positive", "fixed late", "fixed")
+TRACKING_STATES = ("overdue", "open", "in progress", "risk accepted",
+                   "false positive", "fixed late", "fixed")
 _CLOSED = ("risk accepted", "false positive", "fixed late", "fixed")
 
 
@@ -819,7 +855,7 @@ def _sla_summary(items: List[dict], policy: Dict[str, Tuple[int, str]], today: s
             continue
         waiting = [x["due"] for x in mine if x["due"] and x["status"] not in _CLOSED]
         days = policy[sev][0] if sev in REMEDIATION_DAYS else None
-        count = {st: sum(1 for x in mine if x["status"] == st) for st in REMEDIATION_STATES}
+        count = {st: sum(1 for x in mine if x["status"] == st) for st in TRACKING_STATES}
         window = ("%d days" % days if days else
                   "none" if sev == "info" else "none until rated")
         rows.append({"severity": sev, "window": window,
@@ -845,6 +881,29 @@ def _sla_summary(items: List[dict], policy: Dict[str, Tuple[int, str]], today: s
         "rule": REMEDIATION_RULE % policy["accept_max_days"][0],
         "unreadable": unreadable,
     }
+
+
+def _ran_rows(runs: List[dict], clean) -> Tuple[List[List[str]], List[dict]]:
+    """For the share copy: each service's coverage limit once, and one row
+    per run with what each tool examined. A stopped run's row says so."""
+    not_covered: List[List[str]] = []
+    ran = []
+    for man in runs:
+        nc = clean(man.get("not_covered") or "").strip()
+        label = clean(man.get("service_label") or man.get("service") or "?")
+        if nc and [label, nc] not in not_covered:
+            not_covered.append([label, nc])
+        tools = []
+        for row in man.get("ledger") or []:
+            cov = row.get("coverage") or {}
+            seen = ("%s %s" % (cov.get("examined"), cov.get("unit") or "")).strip() \
+                if cov.get("examined") is not None else ""
+            tools.append([clean(row.get("tool")), clean(row.get("status")), clean(seen)])
+        ran.append({"run": man.get("run_id"), "service": label,
+                    "target": clean(man.get("target")), "tools": tools,
+                    "stopped": (clean(man.get("aborted_reason") or "no reason recorded")
+                                if man.get("aborted") else "")})
+    return not_covered, ran
 
 
 def share_model(root: str, session: str,
@@ -964,21 +1023,7 @@ def share_model(root: str, session: str,
         abilities.append({"ability": ability, "verdict": verdict,
                           "findings": [{"id": x["id"], "title": x["title"]} for x in who]})
 
-    not_covered: List[List[str]] = []
-    ran = []
-    for man in runs:
-        nc = clean(man.get("not_covered") or "").strip()
-        label = clean(man.get("service_label") or man.get("service") or "?")
-        if nc and [label, nc] not in not_covered:
-            not_covered.append([label, nc])
-        tools = []
-        for row in man.get("ledger") or []:
-            cov = row.get("coverage") or {}
-            seen = ("%s %s" % (cov.get("examined"), cov.get("unit") or "")).strip() \
-                if cov.get("examined") is not None else ""
-            tools.append([clean(row.get("tool")), clean(row.get("status")), clean(seen)])
-        ran.append({"run": man.get("run_id"), "service": label,
-                    "target": clean(man.get("target")), "tools": tools})
+    not_covered, ran = _ran_rows(runs, clean)
     scanner_rows = []
     for f in scanner:
         kev = bool(exploitability(cve_of(f), feeds).get("kev"))
@@ -1009,6 +1054,7 @@ def share_model(root: str, session: str,
         "disagreements": [clean(d.get("note") or "") for m in runs
                           for d in m.get("differential") or []],
         "not_covered": not_covered, "ran": ran,
+        "stopped": _stopped_runs(runs, clean),
         "_image_rows": image_rows, "_keys": keys,
     }
 
@@ -1073,6 +1119,26 @@ def _deadlines_markdown(sla: dict) -> List[str]:
     if sla["unreadable"]:
         out += ["**Not applied:** the decisions in run(s) %s could not be read. `squawk "
                 "verify` says why." % ", ".join("`%s`" % x for x in sla["unreadable"]), ""]
+    return out
+
+
+def _coverage_markdown(model: dict, v: dict) -> List[str]:
+    """The share copy's closing sections: what stopped part way, what was not
+    covered, what ran, and the integrity line."""
+    out = ["", *_stopped_lines(model.get("stopped") or [])]
+    out += ["## What was not covered", ""]
+    out += ["- **%s:** %s" % (a, b) for a, b in model["not_covered"]] or ["- _Nothing declared._"]
+    out += ["", "## What ran", "", "| Run | Service | Target | Tools |", "|---|---|---|---|"]
+    out += ["| `%s` | %s | `%s` | %s |" % (x["run"], x["service"], x["target"], (
+        "**stopped**: %s" % x["stopped"] if x.get("stopped") else "; ".join(
+            "%s %s%s" % (t, st, " (%s)" % seen if seen else "") for t, st, seen in x["tools"])))
+            for x in model["ran"]]
+    out += ["", "## Evidence integrity", "",
+            "`%s` — %s" % (v.get("status", "not run"), v.get("summary", "")), "",
+            "Every run is a sealed directory whose digest covers each file in it, attached "
+            "evidence included, and each run records the digest of the one before it. This "
+            "shows the evidence has not changed since it was written; it does not prove who "
+            "wrote it.", ""]
     return out
 
 
@@ -1170,18 +1236,7 @@ def share_markdown(model: dict, verify: Optional[dict] = None) -> str:
     out += ["## Where the tools disagreed", ""]
     out += ["- %s" % d for d in model["disagreements"]] or [
         "- No disagreement between overlapping tools was recorded."]
-    out += ["", "## What was not covered", ""]
-    out += ["- **%s:** %s" % (a, b) for a, b in model["not_covered"]] or ["- _Nothing declared._"]
-    out += ["", "## What ran", "", "| Run | Service | Target | Tools |", "|---|---|---|---|"]
-    out += ["| `%s` | %s | `%s` | %s |" % (x["run"], x["service"], x["target"], "; ".join(
-        "%s %s%s" % (t, st, " (%s)" % seen if seen else "") for t, st, seen in x["tools"]))
-            for x in model["ran"]]
-    out += ["", "## Evidence integrity", "",
-            "`%s` — %s" % (v.get("status", "not run"), v.get("summary", "")), "",
-            "Every run is a sealed directory whose digest covers each file in it, attached "
-            "evidence included, and each run records the digest of the one before it. This "
-            "shows the evidence has not changed since it was written; it does not prove who "
-            "wrote it.", ""]
+    out += _coverage_markdown(model, v)
     return "\n".join(out)
 
 
@@ -1341,6 +1396,10 @@ Container images are summarised above.</p></div>
 <section class="eng"><div class="head"><h2>Where the tools disagreed</h2></div>
 <ul id="disagree"></ul>
 </section>
+<section id="stoppedsec" hidden><div class="head"><h2>Stopped before it finished</h2></div>
+<p>These runs were stopped part way. They sent traffic to their target, but what they would
+have found is not in this report, so their targets were not fully tested by them.</p>
+<ul id="stopped"></ul></section>
 <section><div class="head"><h2>What was not covered</h2></div><ul id="nc"></ul></section>
 <section class="eng"><div class="head"><h2>What ran</h2></div><details>
 <summary>Every run in the session, with what each tool examined</summary>
@@ -1613,10 +1672,16 @@ SHARE_JS = r"""
   } else {
     $("nc").append(el("li", {text: "Nothing declared."}));
   }
+  (M.stopped || []).forEach(function (x) {
+    $("stopped").append(el("li", {}, [el("code", {text: x.run}), " " + DASH + " " + x.service +
+      " on " + x.target + ", stopped " + x.at + ": " + x.reason]));
+    $("stoppedsec").hidden = false;
+  });
   M.ran.forEach(function (r) {
-    var cells = r.tools.map(function (t) {
-      return el("div", {text: t[0] + " " + t[1] + (t[2] ? " (" + t[2] + ")" : "")});
-    });
+    var cells = r.stopped ? [el("div", {text: "stopped: " + r.stopped})] :
+      r.tools.map(function (t) {
+        return el("div", {text: t[0] + " " + t[1] + (t[2] ? " (" + t[2] + ")" : "")});
+      });
     $("ran").append(row([tdCode(r.run), td(r.service), tdCode(r.target),
                          el("td", {}, cells)]));
   });
@@ -1642,11 +1707,10 @@ def share_html(model: dict, verify: Optional[dict] = None,
     # Keys starting with "_" are for the CSV (each image advisory as a row):
     # the page summarises them, and embedding them would add a row per package.
     shown = {k: v for k, v in model.items() if not k.startswith("_")}
-    data = json.dumps({"model": shown, "verify": verify or {},
-                       "preamble": SHARE_PREAMBLE, "audience": audience,
-                       "retest": RETEST_HOWTO.replace("**", "").replace("`", "")},
-                      separators=(",", ":"))
-    data = data.replace("</", "<\\/").replace("<!--", "<\\!--")
+    data = script_json({"model": shown, "verify": verify or {},
+                        "preamble": SHARE_PREAMBLE, "audience": audience,
+                        "retest": RETEST_HOWTO.replace("**", "").replace("`", "")},
+                       separators=(",", ":"))
     return ("<!doctype html><html lang='en'><head><meta charset='utf-8'>"
             "<meta name='viewport' "
             "content='width=device-width,initial-scale=1,viewport-fit=cover'>"

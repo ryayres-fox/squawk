@@ -483,8 +483,8 @@ def check_evidence_features(work, port):
         check("the missing scanner is a gap in the ledger, not a skip",
               row.get("status") == "gap" and "not installed" in row.get("detail", ""),
               "%s — %s" % (row.get("status"), row.get("detail")))
-        check("the run reads as incomplete", squawk._run_incomplete(newest),
-              "incomplete=%s" % squawk._run_incomplete(newest))
+        check("the run reads as incomplete", squawk.analysis._run_incomplete(newest),
+              "incomplete=%s" % squawk.analysis._run_incomplete(newest))
         code, html = get(base, "/")
         check("the Overview flags a coverage gap for it, never clean",
               code == 200 and "with a coverage gap" in html, "HTTP %s" % code)

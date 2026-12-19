@@ -25,7 +25,10 @@ multi-user, not a SIEM, not an agent, not CI, and not a scanner — where a good
 free tool exists, Squawk drives it rather than competing with it.
 
 Adding a dependency is also out. Standard library only (I13), so it stands up on
-a bare machine's system Python with no install step.
+a bare machine's system Python with no install step. The tests are the one
+exception, and only for checking: Hypothesis generates workflow files and
+PyYAML parses them, so the workflow text scan is checked against a real parser
+(`tests/test_yaml_oracle.py`). Nothing under `squawk/` imports either.
 
 ## The six questions
 
@@ -44,21 +47,33 @@ is not a blocker — it is a thing that must be written down in the same commit.
 
 ## The gate
 
-Everything below passes before a change is proposed. It is the same set CI runs.
+Everything below passes before a change is proposed. It is the set
+`.github/workflows/ci.yml` runs on Python 3.11, at the versions it pins, and a
+test fails when the two differ in a command or a pin. CI then runs the suite
+again under Python 3.9, the floor, with pytest 8.4.2, the newest that installs
+there. From the root of a checkout, in a virtual environment:
 
 ```bash
+python3 -m venv .venv && . .venv/bin/activate
+python3 -m pip install pytest==9.0.3 ruff==0.16.3 mypy==1.20.2 hypothesis==6.131.0 pyyaml==6.0.3 pytest-cov==7.1.0 coverage==7.18.0
 python3 -m ruff check .
-python3 -m pytest -q
-python3 -m mypy --python-version 3.9 squawk/
-./smoke-test.sh
-python3 live-check.py
+python3 -m mypy --python-version 3.9 --ignore-missing-imports squawk
+python3 -m pytest -q --cov=squawk --cov-report=term-missing
+python3 dev/live-check.py --runs 2
+bash dev/smoke-test.sh
 ```
 
 - **`ruff`** and **`mypy`** at the 3.9 floor, both with zero errors. The floor is
   a claim the code makes; CI pins the newest mypy that still accepts it.
-- **`pytest`** green. New behaviour arrives with a test that **fails against the
-  old code** — say so in the pull request, with the failure pasted. A test that
+- **`pytest`** green, with the YAML oracle running: without Hypothesis and
+  PyYAML it skips on a workstation, and under CI it is an error. New behaviour
+  arrives with a test that **fails against the old code** — say so in the pull request, with the failure pasted. A test that
   passes before and after has not established anything.
+- **Coverage** is printed per module after the tests, with the lines no test
+  reached. It is a report, not a gate: there is no threshold. Read the line for
+  each module you changed, and the missing lines in what you added. It counts
+  only code the tests run in their own process, so the CLI and the server read
+  lower than they are; `live-check.py` and `smoke-test.sh` exercise those.
 - **`smoke-test.sh`** and **`live-check.py`** exercise the real CLI and every
   HTTP route. A view that raises is a failure, because a page that failed must
   never look like a page with nothing on it.
@@ -97,6 +112,37 @@ caused a specific defect.
 - The pull request carries the evidence: the failing output before, the passing
   output after, and the gate.
 - No generated co-author trailers.
+
+## Moving a scanner pin
+
+The scanners Squawk installs are pinned in the `PINS` table at the top of
+`install-tools.sh`. A pin moves in its own pull request, with the release notes
+read, and only by editing that table.
+
+- **A release binary.** Each tool has four rows, one per platform. Take the
+  sha256 of each asset from the checksums file the new release publishes, for
+  example:
+
+  ```bash
+  curl -sSfL https://github.com/anchore/syft/releases/download/v1.58.0/syft_1.58.0_checksums.txt | grep -E '_(linux|darwin)_(amd64|arm64)\.tar\.gz$'
+  ```
+
+  Change the version, the sha256 and the asset name in all four rows.
+- **A pipx scanner.** Change its version.
+- **The ZAP image.** Pull the tag and read the digest it lands on:
+
+  ```bash
+  docker pull ghcr.io/zaproxy/zaproxy:stable
+  docker image inspect --format '{{index .RepoDigests 0}}' ghcr.io/zaproxy/zaproxy:stable
+  ```
+
+  Put the digest in the table's `image` row and in `ZAP_IMAGE` in
+  `squawk/stages.py`. `tests/test_installer.py` fails when the two differ.
+
+Then run `./install-tools.sh --update`. It moves each tool to its new pin and
+refuses a download whose sha256 is not the pinned one. After that, run the gate:
+the tests in `tests/test_scanner_tools.py` that need a real scanner run against
+the tools that are installed.
 
 ## Reporting a security issue
 

@@ -35,8 +35,8 @@ The obvious ones, and one that is specific to this tool.
 - **Evidence that can be changed without `verify` saying so.** The whole point
   of the digest chain is that editing evidence is detectable. A way to edit,
   delete or forge evidence that `squawk verify` still passes is a
-  vulnerability. Four such ways have been found and fixed; assume there are
-  more.
+  vulnerability. Such ways have been found and fixed, the latest on
+  2026-12-18; assume there are more.
 - **A false clean.** *This is the one people do not expect.* Squawk exists to
   refuse one substitution: **a tool that did not run must never look like a
   tool that found nothing.** If you can make Squawk print a clean result — an

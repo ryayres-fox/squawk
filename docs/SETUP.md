@@ -198,9 +198,10 @@ python3 squawk.py --install        # or: ./install-tools.sh
 ```
 
 It installs `gitleaks`, `semgrep`, `bandit`, `checkov`, `trivy`, `syft`, `grype`,
-and `gh` via apt / pipx / the tools' own installers, **skipping whatever is
-already present** and continuing past anything that fails (that tool just stays a
-gap). ZAP needs nothing — it runs from the ZAP Docker image. Read the script
+and `gh` via apt / pipx / pinned GitHub release downloads, **skipping whatever
+is already present** and continuing past anything that fails (that tool just
+stays a gap). A present tool at another version than the pin is named; the
+update below moves it. ZAP needs nothing — it runs from the ZAP Docker image. Read the script
 before running it; a security tool shouldn't ask you to pipe an unread installer
 into a shell.
 
@@ -244,9 +245,9 @@ remember to do:
 python3 squawk.py --update        # or: ./install-tools.sh --update
 ```
 
-It updates the OS and apt-installed tools, upgrades the pipx scanners, re-runs
-the syft/grype/trivy installers, **refreshes the trivy and grype vulnerability
-databases**, and pulls the ZAP image. Best-effort throughout: one failure never
+It updates the OS and apt-installed tools, moves any scanner that is not at its
+pinned version to the pin, **refreshes the trivy and grype vulnerability
+databases** and nuclei's templates, and pulls the pinned ZAP image. Best-effort throughout: one failure never
 stops the rest.
 
 Squawk itself is deliberately not updated by that command — changing the code
@@ -295,7 +296,8 @@ the report.
 
 ```bash
 docker run --rm --network host -v "<run>/raw:/zap/wrk:rw" \
-  ghcr.io/zaproxy/zaproxy:stable zap-baseline.py -t http://127.0.0.1:3000 \
+  ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c \
+  zap-baseline.py -t http://127.0.0.1:3000 \
   -J zap-baseline.json -m 2 -I
 ```
 

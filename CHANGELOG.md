@@ -23,7 +23,207 @@ Where a decision looks arbitrary, one of four documents says why:
 [`CORRELATION-DESIGN.md`](docs/CORRELATION-DESIGN.md) for how findings are
 joined across layers.
 
-## Unreleased
+## 0.15.0 — 2026-12-19
+
+A hardening release. Two reviews of the code before it, and what they
+found, fixed: script injection on the Triage page, a scanner that
+exits 0 without a report read as clean, a backdated run that verify
+passed. The installer now pins every scanner it fetches, and every build
+names the commit it came from.
+
+### Added
+
+- **Every build names the commit it came from.** A UI running a release and a
+  CLI running a later checkout both printed the same version. `--version`, the
+  UI sidebar, `/healthz`, the service's start line and each run's
+  `started.json` and `manifest.json` (`made_by`) now carry the build: the
+  zipapp's `BUILD` file, or git for a checkout (marked `-modified` when the
+  package has uncommitted changes), or "unknown (why)", never blank.
+- **A README table of every `SQUAWK_*` setting**, with whether the old
+  `TOWER_` spelling is also read, whether it is a secret, and what it does. A
+  test reads the source, including names built from a prefix that a search
+  never finds, and fails on a setting missing from the table or a row nothing
+  reads.
+
+### Fixed
+
+- **The installer pins every scanner it fetches.** syft, grype, trivy and
+  trufflehog came from install scripts on each vendor's main branch, run as
+  root; hadolint, osv-scanner, dockle and nuclei from each project's latest
+  release; the pipx scanners at whatever was newest; ZAP by its `stable`
+  tag. A table at the top of `install-tools.sh` now pins each release tool's
+  version and the sha256 of its asset on four platforms, each pipx scanner's
+  version, and the ZAP image by digest, which the DAST stage runs. A
+  download that does not match its pin is refused. `--install` names a tool
+  present at another version; `--update` moves it to the pin. CONTRIBUTING.md
+  says how a pin moves.
+- **Scanned text can no longer run as script on the Triage page.** The page
+  put findings into a `<script>` block as JSON, which leaves `</script>` as
+  written, so a scanned file named `x</script><img src=x onerror=...>.env`
+  ran script on the Squawk origin, which can record decisions and start
+  runs. Every JSON in a script block now escapes `<`, `>`, `&`, U+2028 and
+  U+2029, and the page's own escaping covers all five HTML characters.
+- **A scanner that exits 0 and writes nothing is an error.** It read "ok, 0
+  finding(s)", SARIF said the run succeeded and the CLI said "No squawk".
+  Every scanner with a report format writes a document on a clean run;
+  trufflehog and nuclei write JSON Lines, empty when clean, but log on
+  stderr, so for those two only silence on both streams is the error.
+- **verify fails a run written behind one it already saw.** A run added
+  after a verify, with an older id and a digest linked to the run before
+  it, passed with a note. Squawk cannot write a run there, since run ids are
+  start times and an unfinished run is listed from its start. It is now
+  `chain broken`, exit 1, on that verify and every one after; the detail
+  also names a clock that was behind, which looks the same.
+- **A scanner that fails no longer reads as clean because it printed a
+  report.** A non-zero exit was an error only when stdout was empty, so a
+  well-formed empty report with a failing exit read "ok, 0 finding(s)"
+  (semgrep 7, gitleaks 1, trivy 2). A non-zero exit with no findings is now an
+  error that names the code and the first line of stderr, unless the code is
+  one the tool uses to say it found something (bandit 1, checkov 1,
+  osv-scanner 1, schemathesis 1, zap 1 and 2).
+- **A tampered run stays tampered across verifies.** Each verify's record
+  took every run's digest as it stood, so a rewritten digest became the new
+  baseline, and a removed digest or a deleted run left the record: one verify
+  raised the alarm and the next said ok. The first digest recorded for a run
+  now stays. A removed digest that a previous verify recorded reads
+  "altered", exit 1, not "unverifiable".
+- **A second Ctrl-C no longer leaves the scanner running.** The second
+  interrupt landed in the cleanup's grace wait and ended it before the kill,
+  so a ZAP container went on scanning under a run already recorded as
+  stopped. The interrupt now cuts the wait short, the process group is
+  killed, and the container is stopped by name.
+- **A stopped run keeps what the scanner printed.** The output was dropped
+  with the interrupt. It is now written to `raw/` as `<tool>.err` and
+  `<tool>.partial` (never as the report, so nothing reads a cut-off report as
+  a whole one) and sealed with the run.
+- **A stopped run stays in its engagement, and both reports say it
+  stopped.** A run stopped with Ctrl-C belonged to no session and was left out
+  of the session report without a word. Both reports now list each stopped
+  run, when and why it stopped, and that what it would have found is not in
+  the report.
+- **Recon follows a redirect only on the target's own host**, and names where
+  one it did not follow points. The scope check ran once, on the target typed,
+  so a target answering 302 to another host had the path probes sent there.
+- **A ZAP run names the hosts outside the target that its browser reached**
+  while crawling, with ZAP's endpoint count for each.
+- **ZAP counts each finding once.** One page listed with and without a
+  trailing slash made two findings with one identity; every URL is now kept
+  on the one finding. liveprobe says that ZAP's passive results vary between
+  runs.
+- **Two cloud reads can no longer start at once.** The one-read-at-a-time
+  check and the job start were separate steps on a threaded server; they are
+  now one step under a lock. Finished jobs past the newest 200 leave memory,
+  with a log line, and a job page that is gone says where its run is.
+- **A run whose manifest cannot be read is named** on History and counted in
+  `/healthz` (`runs_unreadable`). Before, it was counted in the top bar and
+  missing from every page; a store holding only such runs showed "No history
+  yet", and a manifest holding a list crashed every page that lists runs.
+- **A `/findings` render no longer starts two processes.** The vulnerability
+  database ages are reused for up to five minutes when read with the same
+  tool binaries; `doctor` and the installer still read fresh.
+- **doctor shows syft's and grype's version**, not their "Application:" row.
+- **The update record says which Python each pipx venv runs**, asked of the
+  venv, not the version it was created with.
+- **A browser that drops the connection is not logged as a crash**, and
+  every refused run logs why it was refused.
+- **A probe target that is not http or https is refused.** The target check
+  looks at the host only, so a `file:` URL on a loopback host passed it.
+  urllib opens `file:` URLs: given `file://127.0.0.1/etc/hostname`, the
+  probes' request functions read the local file, and two of them returned
+  its text. Recon was spared only because it adds a port, which urllib
+  refuses for `file:`; a `file:` login URL on the target's host reached the
+  authenticated probe's request function. Every probe request now
+  refuses a URL that is not http(s), and the recon, authorization and
+  authenticated probes report such a target as an error that says why.
+- **The probe stage lines say "TLS not verified".** The probes accept any
+  certificate, because test targets carry self-signed ones, and nothing said
+  so: a probe at a real host would accept a forged certificate silently. A
+  run that sent an https request now records `"tls": "not verified"`, and the
+  recon, authorization and authenticated probe stage lines print it.
+- **Feeds are fetched over https only**, and `squawk status` opens only the
+  server's own `http://` URL from its pid file.
+- **Six ways a workflow's identity could read as absent (false cleans)**, in
+  the workflow scan's three checks: the OIDC grant, the cloud-credential
+  action, and the self-hosted runner. A quoted `"write-all"` or `'write'` was
+  not read as a grant. A credential action in a flow-style step, and a grant
+  inside a flow-style job, were not seen; the scan does not read into flow
+  collections, so it now says it cannot tell. A matrix `include:` written
+  with its `- ` items at the key's own indent lost its entries, and an
+  `include:` entry the scan could not read was dropped without a word, so a
+  self-hosted matrix could read as hosted. A `:` inside a plain value in a
+  flow map (`with: {token: aa:"}`) was read as a key's colon, so the `"`
+  after it opened a quote and every line up to the next `"` was skipped, the
+  grant with them.
+- **A called workflow beside a hosted job read as no self-hosted runner.** A
+  called workflow picks its own runner, so the answer is now "can't tell", as
+  the documentation already said.
+- **An action input or variable named `permissions` or `uses`** was read as a
+  grant or a credential action. Keys under `with:` and `env:` are now skipped.
+- A runner group written as a flow map with quoted keys now reads its labels.
+
+- **The Reports page fits its card at 1000 px.** With a session listed, the
+  table was 94 px wider than its card at 1000 px, because each report cell held
+  two buttons side by side and the two long headers could not wrap. The View
+  and PDF buttons now stack in a narrow column, and those two headers wrap.
+
+### Checks
+
+- **A function-length ceiling.** A structure test lists every function over
+  80 lines with its length; a listed one may not grow, an unlisted one may not
+  pass 80, and a shrink lowers the number in the same change.
+- **A subprocess call outside `squawk/proc.py` fails lint and a test.** The
+  `S603`/`S607` exception covered the whole package (a glob's `*` crosses
+  directories); each path is now named, and the three direct calls elsewhere
+  carry a one-line reason.
+- **One name, one definition.** Three names were exported by two modules each,
+  so `squawk.X` was whichever loaded last; a test now fails on any name in two
+  modules' `__all__`.
+- **CONTRIBUTING's gate block is held to `ci.yml`.** A test parses the workflow
+  and fails when the block and the 3.11 steps differ in a command or a pin.
+- **The process code is its own module, `squawk/proc.py`**: running a
+  scanner, tracking the children Squawk started, stopping them and their
+  containers, and the environment each child gets. `core.py` keeps the
+  finding model and does no process I/O; a test fails on any import or call
+  there that starts or signals a process. Modules import the moved names from
+  `squawk.proc`; `squawk.run_cmd` and the rest still resolve through the
+  package.
+- **A test patch must land where the name is read.** A patch on a module that
+  holds a name but never reads it changes nothing, and the test runs the real
+  program. A test now fails on any such patch.
+- **CI prints coverage per module.** The 3.11 job runs the suite under
+  `pytest-cov` (pinned, test-only, like the YAML oracle's packages) and prints
+  each module's covered share with the lines no test reached. It is a report,
+  not a gate: a test fails if a threshold is ever set. The CONTRIBUTING gate
+  prints the same table.
+- **The URL and TLS lint rules apply everywhere but the probes.** ruff's
+  `S310` (URL open) and `S323` (unverified TLS context) were off for every
+  module; they are now excepted for `squawk/probes.py` alone. The tests and
+  three `dev/` checks are excepted from `S310` by name, so a new file that
+  opens URLs is linted. A planted unverified context in `feeds.py` and a bare
+  `urlopen` in `engine.py` each fail ruff.
+- **`dev/live-check.py` and `dev/smoke-test.sh` run in CI.** `CONTRIBUTING.md`
+  said they did, and gave paths that did not exist. live-check had been
+  failing since the report routes arrived: it fetched `/report`, `/report.csv`
+  and `/report.pdf` with no session and expected 200, where the right answer
+  is a 404 refusal. Now the bare routes must refuse, and every report link the
+  Reports page renders for a session must answer 200, the PDFs included.
+  `--runs N` tags its runs with a session so those links exist.
+- **The baseline parser has tests.** `parse_baseline_text` reads the identity
+  sets posted to a scan-report issue, and a set read short and called whole
+  would hide live findings. The new tests build the posted text with the
+  producer, then damage it: cut at every character, a comment cut short in
+  the middle of a split set, a part missing, an identity changed, the hash
+  row or the identity block missing, nothing posted. None of these may come
+  back usable. Each of the parser's guards was removed in turn, and each
+  removal fails a test.
+- **The workflow scan is checked against a real YAML parser.** Squawk reads
+  workflow files with a targeted text scan, because it is standard library
+  only. `tests/test_yaml_oracle.py` generates workflows in the styles real
+  files use, gives the same bytes to the scan and to PyYAML, and fails when
+  the scan's answer contradicts the parser's, or when it gives up on a file
+  the parser reads plainly. That test found every item under Fixed above.
+  PyYAML and Hypothesis are installed for the tests only (pinned in CI and in
+  `CONTRIBUTING.md`); nothing in `squawk/` imports them.
 
 ## 0.14.1 — 2026-12-15
 

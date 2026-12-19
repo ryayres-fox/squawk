@@ -18,6 +18,7 @@ from typing import (
 
 from squawk import probes as squawk_probes
 from squawk.core import (
+    DB_AGES_MAX_AGE,
     DB_STALE_DAYS,
     LOG,
     SCANNERS,
@@ -4484,6 +4485,19 @@ def comparable_runs(root: str, man: dict) -> "Tuple[List[dict], Optional[int]]":
     return same, (ids.index(here) if here in ids else None)
 
 
+def _db_age_gaps() -> List[str]:
+    """A line for each vulnerability database old enough to under-report, or
+    missing. Every /findings render asks, so a reading up to DB_AGES_MAX_AGE
+    seconds old is reused."""
+    gaps = []
+    for name, age, note in vuln_db_ages(max_age=DB_AGES_MAX_AGE):
+        if age is None:
+            gaps.append("%s has no vulnerability database (%s)" % (name, note))
+        elif age > DB_STALE_DAYS:
+            gaps.append("%s vulnerability database is %d days old" % (name, age))
+    return gaps
+
+
 def squawk_check(root: str, man: dict) -> List[dict]:
     """Evaluate the squawk rules over one run. Returns the codes raised, worst
     first. An empty list means nothing squawked — which is only meaningful
@@ -4580,12 +4594,7 @@ def squawk_check(root: str, man: dict) -> List[dict]:
             for tool in gone:
                 silent.append("%s reported last run and not this one" % tool)
 
-    # a vulnerability database old enough to under-report
-    for name, age, note in vuln_db_ages():
-        if age is None:
-            silent.append("%s has no vulnerability database (%s)" % (name, note))
-        elif age > DB_STALE_DAYS:
-            silent.append("%s vulnerability database is %d days old" % (name, age))
+    silent.extend(_db_age_gaps())
 
     if silent:
         raised.append({
@@ -4721,6 +4730,7 @@ def verify_root(root: str, progress: Optional[Callable[[dict], None]] = None) ->
               "runs": runs["runs"], "counts": runs["counts"],
               "total": runs["total"], "dropped": runs["dropped"],
               "pruned_runs": runs["pruned_runs"], "digests": runs["digests"],
+              "inserted": runs["inserted"],
               "failed": runs["failed"], "unverifiable": runs["unverifiable"],
               "ledger": ledger, "checklist": checklist, "watchlist": watchlist,
               "retention": retention}
@@ -4852,83 +4862,11 @@ __all__ = [
     'VERIFY_EXIT_OK',
     'VERIFY_EXIT_UNVERIFIABLE',
     'WITNESS_KINDS',
-    '_ATTACK_RE',
-    '_CHECKLIST_LEDGER',
-    '_CHECKLIST_STATES',
-    '_TROUBLE',
     'CloudGraph',
     'CloudRule',
     'Correlation',
     'CorrelationInput',
     'DatabaseReach',
-    '_also_admits',
-    '_boundary',
-    '_by_resource',
-    '_comparable_regions',
-    '_d_accounts',
-    '_d_analyzer',
-    '_d_apis',
-    '_d_balancers',
-    '_d_buckets',
-    '_d_databases',
-    '_d_distributions',
-    '_d_ecs_tasks',
-    '_d_esc_roles',
-    '_d_functions',
-    '_d_iam_roles',
-    '_d_instances',
-    '_d_interfaces',
-    '_d_messaging_public',
-    '_d_open_groups',
-    '_d_public_subnets',
-    '_d_regional',
-    '_d_regions',
-    '_d_roles',
-    '_d_services',
-    '_d_simple',
-    '_d_unreadable',
-    '_d_users',
-    '_detail_list',
-    '_ecs_note',
-    '_eks_note',
-    '_enablement_changes',
-    '_guardduty_features',
-    '_index',
-    '_instance_groups',
-    '_instance_public_ip',
-    '_inv_resources',
-    '_is_control_evaluation',
-    '_is_untouched_default',
-    '_judged',
-    '_key_age_days',
-    '_ledger_trouble',
-    '_looks_like_an_attack',
-    '_mapping',
-    '_named',
-    '_named_exposed_ports',
-    '_named_things',
-    '_names',
-    '_profile_caveats',
-    '_reachable_instances',
-    '_recorder_caveats',
-    '_region_inventory',
-    '_role_for',
-    '_roll_up',
-    '_row',
-    '_row_status',
-    '_rule_public_unencrypted',
-    '_rule_reachable_admin_port',
-    '_rule_reachable_over_permitted',
-    '_rule_secret_in_build',
-    '_run_incomplete',
-    '_run_score',
-    '_sev_rank',
-    '_shown',
-    '_stage_trouble',
-    '_unanswered',
-    '_unread_caveat',
-    '_verify_verdict',
-    '_world_open_ports',
     'analyzer_agreement',
     'analyzer_caveats',
     'analyzer_findings',

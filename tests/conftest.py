@@ -11,8 +11,8 @@ Tests that faked the cloud readers did not fake it, so the suite ran the real
 CLI 15 times per run (counted 2026-10-14 with a wrapper that logged
 PYTEST_CURRENT_TEST). With no credentials and no region, that CLI connects to
 the instance-metadata address, 169.254.169.254:80, before it looks for
-credentials: Malcolm recorded 1,052 such attempts from the lab's Kali box in a
-day, one burst per test run. On a machine with credentials it would have
+credentials: a test machine made 1,052 such attempts in a day, one burst per
+test run. On a machine with credentials it would have
 called real STS under whatever profile is active. So a fake `aws` goes first
 on PATH for the whole session, before any test is collected. It answers the
 way the real CLI does with no credentials, so the tests' outcomes do not
@@ -23,6 +23,8 @@ import os
 import shutil
 import sys
 import tempfile
+
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -54,3 +56,14 @@ os.environ["PATH"] = _fake_dir + os.pathsep + os.environ.get("PATH", "")
 # Belt and braces: anything that reaches botocore without the CLI still may
 # not ask the metadata address.
 os.environ["AWS_EC2_METADATA_DISABLED"] = "true"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_db_ages():
+    """Each test reads vulnerability-database ages fresh. The app keeps its
+    last reading for a few minutes; a test that fakes the tools must not get
+    the reading another test's fakes produced."""
+    import squawk.core
+    squawk.core._DB_AGES.clear()
+    yield
+    squawk.core._DB_AGES.clear()

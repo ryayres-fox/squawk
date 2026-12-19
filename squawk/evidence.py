@@ -21,22 +21,42 @@ from squawk.core import (
 # --------------------------------------------------------------------------- #
 
 
-def list_runs(evidence_root: str) -> List[dict]:
-    """Every run's digest + manifest, newest first."""
-    runs: List[dict] = []
+def _read_manifest(man_path: str) -> Tuple[Optional[dict], str]:
+    """A run's manifest, or None and why it could not be read."""
+    try:
+        with open(man_path, encoding="utf-8") as fh:
+            man = json.load(fh)
+    except OSError as exc:
+        return None, "cannot open manifest.json: %s" % (exc.strerror or exc)
+    except ValueError as exc:
+        return None, "manifest.json is not valid JSON: %s" % exc
+    if not isinstance(man, dict):
+        return None, "manifest.json holds a %s, not an object" % type(man).__name__
+    return man, ""
+
+
+def _manifest_paths(evidence_root: str) -> List[Tuple[str, str]]:
+    """(name, manifest path) for each directory that holds a manifest.json."""
     if not os.path.isdir(evidence_root):
-        return runs
+        return []
+    out = []
     for name in os.listdir(evidence_root):
-        run_dir = os.path.join(evidence_root, name)
-        man_path = os.path.join(run_dir, "manifest.json")
-        if not os.path.isfile(man_path):
+        man_path = os.path.join(evidence_root, name, "manifest.json")
+        if os.path.isfile(man_path):
+            out.append((name, man_path))
+    return out
+
+
+def list_runs(evidence_root: str) -> List[dict]:
+    """Every readable run's manifest, newest first. A run whose manifest is
+    on disk but cannot be read is not here: `unreadable_runs` names it, so
+    the pages can say so instead of showing fewer runs and no reason."""
+    runs: List[dict] = []
+    for _name, man_path in _manifest_paths(evidence_root):
+        man, _why = _read_manifest(man_path)
+        if man is None:
             continue
-        try:
-            with open(man_path, encoding="utf-8") as fh:
-                man = json.load(fh)
-        except (OSError, json.JSONDecodeError):
-            continue
-        man["_dir"] = run_dir
+        man["_dir"] = os.path.dirname(man_path)
         ok = set()
         for row in man.get("ledger", []):
             if row.get("status") == "ok":
@@ -45,6 +65,18 @@ def list_runs(evidence_root: str) -> List[dict]:
         runs.append(man)
     runs.sort(key=lambda m: m.get("run_id", ""), reverse=True)
     return runs
+
+
+def unreadable_runs(evidence_root: str) -> List[Tuple[str, str]]:
+    """(run directory name, why) for each run whose manifest.json is on disk
+    but cannot be read, parsed, or is not an object. `count_runs` counts these
+    and `list_runs` cannot show them; a page that lists runs names them."""
+    out = []
+    for name, man_path in _manifest_paths(evidence_root):
+        man, why = _read_manifest(man_path)
+        if man is None:
+            out.append((name, why))
+    return sorted(out)
 
 
 def count_runs(evidence_root: str) -> int:
@@ -537,9 +569,9 @@ def verify_run(root: str, run_id: str, dropped: Dict[str, dict],
         if rel not in files and rel not in LATER_FILES:
             out["extra"].append(rel)
 
-    # The chain. The strong link is the previous run's digest hash; a run that
-    # is simply older than this one but was copied in later is noted, not
-    # failed, because the tool cannot have written it into this chain.
+    # The chain. The strong link is the previous run's digest hash; a run copied
+    # in later with an older id is only noted here. `_written_into_the_past`
+    # fails it once a verify has seen a later run; before that, nothing can.
     prev = doc.get("prev_run")
     prev_sha = doc.get("prev_digest_sha256")
     if prev:
@@ -579,6 +611,86 @@ def verify_run(root: str, run_id: str, dropped: Dict[str, dict],
     return out
 
 
+def _against_previous(row: dict, sha: Optional[str], verified_at: str) -> None:
+    """Amend a run's row with what the previous verify recorded for it.
+
+    A recorded digest that has changed was rewritten. One that is now gone was
+    removed: that is not "no digest.json", the words a run that never finished
+    gets, because this run did finish and a verify saw its digest. Until
+    2026-12-18 it read "unverifiable" and exit 3, not "altered" and exit 1."""
+    if not sha:
+        return
+    if row["digest_sha256"] and row["digest_sha256"] != sha:
+        what, listed = "rewritten", row["altered"]
+    elif not row["digest_sha256"] and row["state"] == "unverifiable":
+        what, listed = "removed", row["missing"]
+    else:
+        return
+    if row["state"] in ("ok", "unverifiable"):
+        row["state"] = "altered"
+        listed.append(DIGEST_FILE)
+        row["detail"] = "digest.json was %s after the verify on %s" % (what, verified_at)
+    else:
+        row["notes"].append("digest.json was also %s after the verify on %s"
+                            % (what, verified_at))
+
+
+def _seen_by(previous: Optional[dict]) -> Tuple[set, str]:
+    """Every run id the previous verify saw, in any state, and the newest."""
+    prev = previous or {}
+    seen = set(prev.get("digests") or {})
+    seen.update(str(r.get("run_id", "")) for r in prev.get("runs") or []
+                if isinstance(r, dict) and r.get("run_id"))
+    return seen, max(seen) if seen else ""
+
+
+def _written_into_the_past(row: dict, seen: set, newest: str,
+                           inserted: Dict[str, str], verified_at: str) -> None:
+    """Fail a run that appeared after a verify with an id older than a run
+    that verify saw, and keep failing it on every verify after.
+
+    Run ids are the start time, and an unfinished run is listed from the
+    moment it starts, so a run Squawk wrote cannot appear behind one a verify
+    already saw. A forger can: copy a run, give it an older id, and rebuild a
+    digest that links to the run before it. Each digest checks out, and until
+    2026-12-18 verify passed it with only a note on the next run, "the run
+    before it is now ...". A clock that was behind when a run started looks
+    the same, which is why the detail says so. `inserted` is carried from
+    verify to verify, so the second verify does not take the run as given."""
+    rid = row["run_id"]
+    if rid not in inserted:
+        if not newest or rid in seen or rid > newest:
+            return
+        inserted[rid] = newest
+    detail = ("not there at the verify on %s, yet older than %s, which that "
+              "verify saw: written into the history after it, or run while "
+              "the clock was behind" % (verified_at or "an unrecorded date",
+                                        inserted[rid]))
+    if row["state"] in ("ok", "unverifiable"):
+        row["state"] = "chain broken"
+        row["detail"] = detail
+    else:
+        row["notes"].append(detail)
+
+
+def _recorded_digests(rows: List[dict], seen_before: Dict[str, str],
+                      dropped: Dict[str, dict]) -> Dict[str, str]:
+    """The digest hashes the next verify compares against.
+
+    The first one recorded for a run stays. Nothing in Squawk rewrites a sealed
+    digest (an aborted run gets its first one when it is sealed), so a later
+    hash that differs is a change to report on every verify, not a new
+    baseline. Every verify is saved, failed or not, and this used to record
+    each digest as it stood: a rewritten digest became the baseline, and a
+    removed digest or a deleted run left the record, so one verify raised the
+    alarm and the next said ok. A run retention removed and recorded leaves."""
+    out = {rid: sha for rid, sha in seen_before.items() if rid not in dropped}
+    for r in rows:
+        if r["digest_sha256"] and r["run_id"] not in out:
+            out[r["run_id"]] = r["digest_sha256"]
+    return out
+
+
 def verify_runs(root: str, previous: Optional[dict] = None,
                 progress: Optional[Callable[[dict], None]] = None) -> dict:
     """Every run in the evidence root, oldest first, against its digest, the
@@ -597,22 +709,17 @@ def verify_runs(root: str, previous: Optional[dict] = None,
     trimmed = trimmed_parts(root)
     seen_before = (previous or {}).get("digests") or {}
     verified_at = (previous or {}).get("at", "")
+    seen, newest = _seen_by(previous)
+    inserted = {rid: str(by) for rid, by in
+                ((previous or {}).get("inserted") or {}).items() if rid not in dropped}
     rows: List[dict] = []
     for rid in run_ids(root):
         row = verify_run(root, rid, dropped, trimmed)
         # The comparison with the previous verify happens BEFORE the row is
         # handed to `progress`: the CLI prints each row as it arrives, and a
         # row amended after printing is a row the reader never sees amended.
-        sha = seen_before.get(rid)
-        if row["digest_sha256"] and sha and row["digest_sha256"] != sha:
-            if row["state"] in ("ok", "unverifiable"):
-                row["state"] = "altered"
-                row["altered"].append(DIGEST_FILE)
-                row["detail"] = ("digest.json was rewritten after the verify on %s"
-                                 % verified_at)
-            else:
-                row["notes"].append("digest.json was also rewritten after the "
-                                    "verify on %s" % verified_at)
+        _against_previous(row, seen_before.get(rid), verified_at)
+        _written_into_the_past(row, seen, newest, inserted, verified_at)
         rows.append(row)
         if progress:
             progress(row)
@@ -635,8 +742,8 @@ def verify_runs(root: str, previous: Optional[dict] = None,
                "parts": r.get("parts", [])} for r in retention_records(root)]
     return {"runs": rows, "counts": counts, "dropped": len(dropped),
             "pruned_runs": pruned,
-            "digests": {r["run_id"]: r["digest_sha256"] for r in rows
-                        if r["digest_sha256"]},
+            "digests": _recorded_digests(rows, seen_before, dropped),
+            "inserted": inserted,
             "failed": sum(counts[st] for st in VERIFY_STATES
                           if st not in ("ok", "unverifiable")),
             "unverifiable": counts["unverifiable"], "total": len(rows)}
@@ -658,6 +765,32 @@ def save_verify(root: str, report: dict) -> str:
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(report, fh, indent=2, sort_keys=True)
     return path
+
+
+def _aborted_manifest(name: str, st: dict, reason: str) -> dict:
+    """The manifest of a run that stopped before it wrote its own, built from
+    the started.json it left behind."""
+    made_by = st.get("made_by")
+    return {"schema_version": SCHEMA_VERSION,
+            "run_id": name, "service": st.get("service", ""),
+            "service_label": st.get("service_label", "aborted run"),
+            # as_text, not `.get(k, "")`: a started.json holding a null gets
+            # that null copied into the manifest, where it outlives the run
+            # and breaks whatever renders it later.
+            "scope": as_text(st.get("scope")),
+            "target": as_text(st.get("target")),
+            "not_covered": as_text(st.get("not_covered")),
+            "session": as_text(st.get("session")),
+            # The build that ran it, which need not be the one sweeping it up
+            # A run from before builds were recorded says so.
+            "made_by": ({"version": as_text(made_by.get("version")),
+                         "build": as_text(made_by.get("build"))}
+                        if isinstance(made_by, dict) else
+                        {"version": "", "build": "unknown (not recorded when it started)"}),
+            "counts": {"total": 0, "excluded": 0}, "severities": {},
+            "ledger": [], "aborted": True, "aborted_reason": reason,
+            "aborted_at": time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
+            "started_at": st.get("started_at", "")}
 
 
 def record_aborted_run(run_dir: str, reason: str) -> bool:
@@ -719,19 +852,7 @@ def record_aborted_run(run_dir: str, reason: str) -> bool:
                 st = json.load(fh)
         except (OSError, ValueError):
             st = {}
-        man = {"schema_version": SCHEMA_VERSION,
-               "run_id": name, "service": st.get("service", ""),
-               "service_label": st.get("service_label", "aborted run"),
-               # as_text, not `.get(k, "")`: a started.json holding a null gets
-               # that null copied into the manifest, where it outlives the run
-               # and breaks whatever renders it later.
-               "scope": as_text(st.get("scope")),
-               "target": as_text(st.get("target")),
-               "not_covered": as_text(st.get("not_covered")),
-               "counts": {"total": 0, "excluded": 0}, "severities": {},
-               "ledger": [], "aborted": True, "aborted_reason": reason,
-               "aborted_at": time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
-               "started_at": st.get("started_at", "")}
+        man = _aborted_manifest(name, st, reason)
         try:
             fd = os.open(manifest_path,
                          os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -803,7 +924,6 @@ __all__ = [
     'TRIM_PARTS',
     'VERIFY_FILE',
     'VERIFY_STATES',
-    '_accounted_for',
     'chain_fields',
     'count_runs',
     'diff_runs',
@@ -834,6 +954,7 @@ __all__ = [
     'seal_run',
     'target_key',
     'trimmed_parts',
+    'unreadable_runs',
     'verify_retention',
     'verify_run',
     'verify_runs',

@@ -8,7 +8,7 @@ import os
 import re
 import shutil
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, FrozenSet, List, Optional, Tuple
 
 from squawk.analysis import (
     cloud_correlations,
@@ -24,7 +24,6 @@ from squawk.core import (
     NOTE_SECTIONS,
     SCANNERS,
     SEVERITY_ORDER,
-    STOP_REQUESTED,
     TOOL_CONFIG_NOTES,
     TOOL_PREFLIGHT,
     Coverage,
@@ -32,16 +31,15 @@ from squawk.core import (
     Inventory,
     Profile,
     RunContext,
-    RunInterrupted,
     StageResult,
-    env_set_aside,
+    __version__,
+    build_id,
     fingerprint,
     human_seconds,
     is_contaminated,
     is_test_code,
     load_profile,
     note_problems,
-    run_cmd,
     sha256_file,
     slug,
     tool_path,
@@ -58,7 +56,15 @@ from squawk.evidence import (
     seal_run,
     write_digest,
 )
-from squawk.scanners import NORMALIZERS, SCRUBBERS, report_unreadable, stage_coverage
+from squawk.proc import STOP_REQUESTED, RunInterrupted, env_set_aside, run_cmd
+from squawk.scanners import (
+    JSON_LINES,
+    NORMALIZERS,
+    REPORT_SHAPES,
+    SCRUBBERS,
+    report_unreadable,
+    stage_coverage,
+)
 from squawk.stages import (
     DISPOSITION_SERVICE,
     NOTE_SERVICE,
@@ -282,7 +288,7 @@ def _upstream_coverage(ctx: "RunContext", key: str) -> "Optional[Coverage]":
 def _apply_coverage(tool: str, out: str, findings: list, status: str,
                     detail: str, stdout: str = "", stderr: str = "",
                     inherited: "Optional[Coverage]" = None,
-                    handed: "Optional[Coverage]" = None
+                    handed: "Optional[Coverage]" = None, target: str = ""
                     ) -> "Tuple[str, str, Optional[Coverage]]":
     """Fold coverage into a stage's verdict.
 
@@ -301,8 +307,8 @@ def _apply_coverage(tool: str, out: str, findings: list, status: str,
     `handed` is the same idea one step earlier: the files the stage's builder
     found and put on the command line, for a scanner whose report lists only
     what it flagged (hadolint). The tool's own count still wins when it has
-    one."""
-    cov = stage_coverage(tool, out, stdout, stderr)
+    one. `target` is the run's, for a reader that names what lies outside it."""
+    cov = stage_coverage(tool, out, stdout, stderr, target)
     if cov.examined is None and handed is not None:
         cov = handed
     if (cov.examined is None and inherited is not None
@@ -356,61 +362,201 @@ def _count_detail(kept: list) -> str:
     return "%d finding(s) (%d in tests, %d in product)" % (n, in_tests, n - in_tests)
 
 
+def _run_scanner(cmd: List[str], spec: "StageSpec", raw_file: str,
+                 timeout: int) -> Tuple[int, str, str]:
+    """run_cmd for one stage; if the run is stopped mid-scan, keep what the
+    scanner had printed in raw/ before the stop goes on up."""
+    try:
+        return run_cmd(cmd, cwd=os.path.dirname(raw_file) if spec.cwd_raw else None,
+                       timeout=timeout)
+    except BaseException as exc:
+        _keep_stopped_output(exc, spec, raw_file)
+        raise
+
+
+def _keep_stopped_output(exc: BaseException, spec: "StageSpec", raw_file: str) -> None:
+    """Write a stopped scanner's output beside where its report would have
+    gone: stderr as `<tool>.err`, as for a finished run, and stdout as
+    `<tool>.partial`, never as the report itself, so nothing reads a cut-off
+    report as a whole one. Scrubbed as a finished run's stdout is. The run is
+    then sealed as aborted with these files in its digest.
+
+    Before this a stopped run kept none of it: a scanner stopped mid-run left
+    an empty raw/ and no record of the requests it had sent (fixed
+    2026-12-17). A file that cannot be written is skipped; the stop
+    itself must not fail here."""
+    out, err = getattr(exc, "squawk_output", ("", ""))
+    scrub = SCRUBBERS.get(spec.tool)
+    if scrub is not None and not spec.writes_report:
+        out = scrub(out)
+    stem = os.path.splitext(raw_file)[0]
+    for text, suffix in ((err, ".err"), (out, ".partial")):
+        if not text.strip():
+            continue
+        try:
+            with open(stem + suffix, "w", encoding="utf-8") as fh:
+                fh.write(text)
+        except OSError:
+            LOG.warning("could not keep the stopped %s's output in %s%s",
+                        spec.tool, stem, suffix)
+
+
 def _run_one_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
                    base: str, run_dir: str,
                    progress: Optional[Callable[[dict], None]] = None) -> StageResult:
     """Run a single stage and return its result. No I/O to the caller's lists —
-    that (and progress reporting) is done once, by execute_service."""
-    sc = SCANNERS[spec.tool]
+    that (and progress reporting) is done once, by execute_service.
+
+    Each step is a function of its own, in the order it runs: the gaps for a
+    stage that cannot start, the budget, the refusal and the inputs, the scan,
+    what it wrote, the verdict and the failure's explanation."""
     rel_raw = os.path.relpath(raw_file, run_dir)
 
     # Internal stages run in-process — no binary, no subprocess.
     if spec.internal is not None:
-        ctx.raw_path = raw_file
-        forced_status, forced_detail = "", ""
-        # An internal stage runs in-process, so it has no subprocess bound and
-        # no budget — but it still takes real time (recon against a host with
-        # many ports is not instant), and an operator watching it deserves the
-        # same "this is moving" as any other stage.
-        started = time.monotonic()
-        try:
-            result = spec.internal(ctx)
-            # An internal stage may return either the raw JSON, or a
-            # (json, status, detail) triple to declare its own outcome — so it
-            # can say "I could not look" instead of reporting an empty result.
-            if isinstance(result, tuple):
-                out, forced_status, forced_detail = result
-            else:
-                out = result
-            err_detail = ""
-        except Exception as exc:  # an internal probe must not crash the run
-            out, err_detail = "", str(exc)[:120]
-        with open(raw_file, "w", encoding="utf-8") as fh:
-            fh.write(out)
-        findings = NORMALIZERS[spec.tool](out, base)
-        kept = [f for f in findings if not is_contaminated(f.path)]
-        status = "error" if err_detail else (forced_status or "ok")
-        detail = err_detail or forced_detail or _count_detail(kept)
-        drift = report_unreadable(spec.tool, out) if not findings else None
-        if drift and status == "ok":
-            status = "error"
-            detail = "unreadable report — %s" % drift
-            LOG.warning("DRIFT %s produced a report we could not read: %s",
-                        spec.tool, drift)
-        status, detail, cov = _apply_coverage(spec.tool, out, kept, status, detail)
-        if status == "gap":
-            LOG.warning("GAP %s %s", spec.tool, detail)
-        return StageResult(spec.tool, spec.mode, status, detail, rel_raw, kept,
-                           len(findings) - len(kept), cov,
-                           {"internal": True,
-                            "elapsed": round(time.monotonic() - started, 1)})
+        return _run_internal_stage(spec, ctx, raw_file, base, rel_raw)
 
-    # A stage that could not run is a GAP, never a skip. "skipped" read as
-    # neutral to everything downstream: a run whose every scanner was missing
-    # showed a blue "clean" pill on the Overview, "a clean result only because
-    # it looked" on Findings, and "No squawk" on the CLI — while the Scan tile
-    # promised the missing scanner would be recorded as a coverage gap. The
-    # ledger is where that promise is kept, so it is kept here.
+    blocked = _cannot_start(spec, ctx)
+    if blocked is not None:
+        return blocked
+
+    ctx.raw_path = raw_file              # a writes_report stage targets this
+    ctx.handed = None                    # the builder sets it; never carried over
+    cmd, timeout = spec.build(ctx)
+    if not cmd:
+        return _nothing_to_run(spec, ctx)
+
+    cmd, timeout, ran = _stage_budget(spec, ctx, cmd, timeout)
+    _announce_budget(spec, ran, progress)
+
+    refused = _preflight_refusal(spec, ran) or _stage_inputs(spec, ctx, raw_file,
+                                                             run_dir, ran)
+    if refused:
+        return StageResult(spec.tool, spec.mode, "error", refused, None, [], 0, None, ran)
+
+    # `monotonic`, because that is the clock the budget is measured against.
+    # `subprocess` computes its timeout deadline with `time.monotonic`, which on
+    # darwin is `mach_absolute_time()` and does not advance while the machine is
+    # asleep. This was `time.time()`, which does. A laptop that slept overnight
+    # mid-run reported "timed out after 7200s · and it took a further 9h 29m to
+    # stop, so the stage ran 11h 29m in all" — the stage had not overrun by a
+    # second, and the line said the timeout control had failed. Comparing an
+    # elapsed on one clock against a budget on
+    # another is a claim about a control that was never measured.
+    started = time.monotonic()
+    _note_what_changes_the_scan(spec, cmd, ran)
+    code, out, err = _run_scanner(cmd, spec, raw_file, timeout)
+    ran["elapsed"] = round(time.monotonic() - started, 1)
+    # Before anything is written or read: a scanner that prints the secret it
+    # found (trufflehog has no redaction flag) has it removed here, so no file
+    # in the locker and no page ever holds it.
+    scrub = SCRUBBERS.get(spec.tool)
+    if scrub is not None and not spec.writes_report:
+        out = scrub(out)
+    _keep_stderr(err, cmd, raw_file, run_dir, ran)
+    out, stdout = _read_report(spec, out, raw_file, scrub)
+
+    if spec.produces and out.strip():
+        # syft's stdout IS the SBOM; nmap's XML is the port list recon reads.
+        ctx.artifacts[spec.produces] = raw_file
+
+    findings = NORMALIZERS[spec.tool](out, base)
+    kept = [f for f in findings if not is_contaminated(f.path)]
+    excluded = len(findings) - len(kept)
+
+    document_ok = _is_a_document(spec.tool, out)
+    status, detail = _stage_verdict(spec.tool, code, out, err, findings, kept,
+                                    excluded)
+    status, detail, cov = _apply_coverage(
+        spec.tool, out, kept, status, detail, stdout, err,
+        inherited=_upstream_coverage(ctx, spec.requires) if spec.requires else None,
+        handed=ctx.handed, target=ctx.target)
+    if status in ("error", "gap"):
+        detail = _explain_failure(detail, spec.tool, timeout, ran)
+    detail = _with_tool_config(detail, ran)
+    if status == "gap":
+        LOG.warning("GAP %s %s", spec.tool, detail)
+    return StageResult(spec.tool, spec.mode, status, detail, rel_raw, kept,
+                       excluded, cov, ran, document_ok)
+
+
+def _announce_budget(spec: StageSpec, ran: dict,
+                     progress: Optional[Callable[[dict], None]]) -> None:
+    """Announce the budget before the wait, not after it. A scanner publishes no
+    progress of its own, so the honest thing to show an operator watching a
+    forty-minute probe is the time it has taken against the bound it is
+    actually running under — never a percentage, which would be a denominator
+    nobody measured."""
+    if progress:
+        progress({"phase": "budget", "tool": spec.tool, "mode": spec.mode,
+                  "timeout": ran["timeout"], "timeout_from": ran["timeout_from"]})
+
+
+def _is_a_document(tool: str, out: str) -> bool:
+    """Whether the scanner produced a RECOGNISED document (output that parses to
+    its report shape), not empty output or garbage. The asset-examined join
+    uses this so a zizmor that printed NOTHING (exit 0, empty stdout) cannot
+    mark every workflow and identity `examined` through the per-kind fallback
+    (a clean result is a document, silence is not; §21-O)."""
+    return bool(out and out.strip()) and report_unreadable(tool, out) is None
+
+
+def _run_internal_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
+                        base: str, rel_raw: str) -> StageResult:
+    """An internal stage: Squawk's own probe, run in-process. Its output is
+    written to `raw_file` and read like a scanner's, and it is held to the same
+    drift and coverage rules, so a probe that could not look is never clean."""
+    ctx.raw_path = raw_file
+    forced_status, forced_detail = "", ""
+    # An internal stage runs in-process, so it has no subprocess bound and
+    # no budget — but it still takes real time (recon against a host with
+    # many ports is not instant), and an operator watching it deserves the
+    # same "this is moving" as any other stage.
+    started = time.monotonic()
+    try:
+        result = spec.internal(ctx) if spec.internal is not None else ""
+        # An internal stage may return either the raw JSON, or a
+        # (json, status, detail) triple to declare its own outcome — so it
+        # can say "I could not look" instead of reporting an empty result.
+        if isinstance(result, tuple):
+            out, forced_status, forced_detail = result
+        else:
+            out = result
+        err_detail = ""
+    except Exception as exc:  # an internal probe must not crash the run
+        out, err_detail = "", str(exc)[:120]
+    with open(raw_file, "w", encoding="utf-8") as fh:
+        fh.write(out)
+    findings = NORMALIZERS[spec.tool](out, base)
+    kept = [f for f in findings if not is_contaminated(f.path)]
+    status = "error" if err_detail else (forced_status or "ok")
+    detail = err_detail or forced_detail or _count_detail(kept)
+    drift = report_unreadable(spec.tool, out) if not findings else None
+    if drift and status == "ok":
+        status = "error"
+        detail = "unreadable report — %s" % drift
+        LOG.warning("DRIFT %s produced a report we could not read: %s",
+                    spec.tool, drift)
+    status, detail, cov = _apply_coverage(spec.tool, out, kept, status, detail)
+    if status == "gap":
+        LOG.warning("GAP %s %s", spec.tool, detail)
+    return StageResult(spec.tool, spec.mode, status, detail, rel_raw, kept,
+                       len(findings) - len(kept), cov,
+                       {"internal": True,
+                        "elapsed": round(time.monotonic() - started, 1)})
+
+
+def _cannot_start(spec: StageSpec, ctx: RunContext) -> Optional[StageResult]:
+    """The gap for a stage that cannot start: its scanner is not installed, or
+    the stage it reads from left nothing. None when it can start.
+
+    A stage that could not run is a GAP, never a skip. "skipped" read as
+    neutral to everything downstream: a run whose every scanner was missing
+    showed a blue "clean" pill on the Overview, "a clean result only because
+    it looked" on Findings, and "No squawk" on the CLI — while the Scan tile
+    promised the missing scanner would be recorded as a coverage gap. The
+    ledger is where that promise is kept, so it is kept here."""
+    sc = SCANNERS[spec.tool]
     if not tool_path(sc.binary):
         LOG.warning("GAP %s: %s is not installed, the stage could not run",
                     spec.tool, sc.binary)
@@ -422,23 +568,31 @@ def _run_one_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
         return StageResult(spec.tool, spec.mode, "gap",
                            "no %s to read — the stage that produces it did not"
                            % spec.requires, None, [], 0)
+    return None
 
-    ctx.raw_path = raw_file              # a writes_report stage targets this
-    ctx.handed = None                    # the builder sets it; never carried over
-    cmd, timeout = spec.build(ctx)
-    if not cmd:
-        LOG.warning("GAP %s: nothing to run against", spec.tool)
-        handed = ctx.handed
-        what = (handed.unit if handed is not None and handed.examined == 0
-                else spec.requires or "input")
-        return StageResult(spec.tool, spec.mode, "gap",
-                           "no %s to read — nothing to run against" % what,
-                           None, [], 0, handed)
 
-    # The budget this stage runs under, and where it came from. The profile's
-    # stage_timeout replaces the builder's; its extra_args are appended, never
-    # substituted, so a profile can add a rule pack but not take a flag away.
-    # The command itself is recorded: "what ran" is the argv, not a summary.
+def _nothing_to_run(spec: StageSpec, ctx: RunContext) -> StageResult:
+    """The gap for a builder that found nothing to put on the command line. It
+    names what was missing: the unit the builder counted when it counted zero
+    of them, else what the stage reads."""
+    LOG.warning("GAP %s: nothing to run against", spec.tool)
+    handed = ctx.handed
+    what = (handed.unit if handed is not None and handed.examined == 0
+            else spec.requires or "input")
+    return StageResult(spec.tool, spec.mode, "gap",
+                       "no %s to read — nothing to run against" % what,
+                       None, [], 0, handed)
+
+
+def _stage_budget(spec: StageSpec, ctx: RunContext, cmd: List[str],
+                  timeout: int) -> Tuple[List[str], int, dict]:
+    """The command and the budget this stage runs under, and the record of both
+    (`ran`) that goes into the ledger.
+
+    The profile's stage_timeout replaces the builder's; its extra_args are
+    appended, never substituted, so a profile can add a rule pack but not take
+    a flag away. The command itself is recorded: "what ran" is the argv, not a
+    summary."""
     builtin_timeout, timeout_from = timeout, "built-in"
     extra: List[str] = []
     if ctx.profile is not None:
@@ -450,31 +604,33 @@ def _run_one_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
             cmd = [*cmd, *extra]
     ran = {"command": list(cmd), "timeout": timeout, "timeout_from": timeout_from,
            "timeout_builtin": builtin_timeout, "extra_args": extra}
-    # Announce the budget before the wait, not after it. A scanner publishes no
-    # progress of its own, so the honest thing to show an operator watching a
-    # forty-minute probe is the time it has taken against the bound it is
-    # actually running under — never a percentage, which would be a denominator
-    # nobody measured.
-    if progress:
-        progress({"phase": "budget", "tool": spec.tool, "mode": spec.mode,
-                  "timeout": timeout, "timeout_from": timeout_from})
+    return cmd, timeout, ran
 
+
+def _preflight_refusal(spec: StageSpec, ran: dict) -> str:
+    """Why the tool's own preflight will not let it run, recorded in `ran`; ""
+    when it will, or when the tool has no preflight."""
     preflight = TOOL_PREFLIGHT.get(spec.tool)
     refused = preflight() if preflight else ""
     if refused:
         LOG.warning("%s %s", spec.tool, refused)
         ran["refusal"] = refused
-        return StageResult(spec.tool, spec.mode, "error", refused, None, [], 0, None, ran)
+    return refused
 
+
+def _stage_inputs(spec: StageSpec, ctx: RunContext, raw_file: str,
+                  run_dir: str, ran: dict) -> str:
+    """Write the stage's pinned configuration and copy the files it reads into
+    the raw directory, each recorded in `ran` so it is sealed with the run.
+    Returns why it could not, or "" when it could."""
     if spec.config:
         conf = config_path(raw_file, spec.config_suffix)
         try:
             with open(conf, "w", encoding="utf-8") as fh:
                 fh.write(spec.config)
         except OSError as exc:
-            return StageResult(spec.tool, spec.mode, "error",
-                               "could not write its pinned configuration: %s"
-                               % (exc.strerror or exc), None, [], 0, None, ran)
+            return ("could not write its pinned configuration: %s"
+                    % (exc.strerror or exc))
         ran["config"] = os.path.relpath(conf, run_dir)
 
     if spec.bundle is not None:
@@ -489,23 +645,16 @@ def _run_one_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
                 bundled.append({"file": os.path.relpath(dest, run_dir),
                                 "from": src, "sha256": digest})
         except (OSError, ValueError) as exc:
-            return StageResult(spec.tool, spec.mode, "error",
-                               "could not copy the files it reads: %s"
-                               % (getattr(exc, "strerror", None) or exc), None, [], 0,
-                               None, ran)
+            return ("could not copy the files it reads: %s"
+                    % (getattr(exc, "strerror", None) or exc))
         if bundled:
             ran["bundled"] = bundled
+    return ""
 
-    # `monotonic`, because that is the clock the budget is measured against.
-    # `subprocess` computes its timeout deadline with `time.monotonic`, which on
-    # darwin is `mach_absolute_time()` and does not advance while the machine is
-    # asleep. This was `time.time()`, which does. A laptop that slept overnight
-    # mid-run reported "timed out after 7200s · and it took a further 9h 29m to
-    # stop, so the stage ran 11h 29m in all" — the stage had not overrun by a
-    # second, and the line said the timeout control had failed. Comparing an
-    # elapsed on one clock against a budget on
-    # another is a claim about a control that was never measured.
-    started = time.monotonic()
+
+def _note_what_changes_the_scan(spec: StageSpec, cmd: List[str], ran: dict) -> None:
+    """Record, and log, what outside the command changes what the scanner runs:
+    its own configuration file, and environment variables Squawk sets aside."""
     narrowing = TOOL_CONFIG_NOTES.get(spec.tool)
     narrows = narrowing() if narrowing else []
     if narrows:
@@ -517,33 +666,40 @@ def _run_one_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
         ran["env_set_aside"] = aside
         LOG.warning("%s runs without %s from the environment: each changes what "
                     "it reports", spec.tool, ", ".join(aside))
-    code, out, err = run_cmd(cmd, cwd=os.path.dirname(raw_file) if spec.cwd_raw
-                             else None, timeout=timeout)
-    ran["elapsed"] = round(time.monotonic() - started, 1)
-    # Before anything is written or read: a scanner that prints the secret it
-    # found (trufflehog has no redaction flag) has it removed here, so no file
-    # in the locker and no page ever holds it.
-    scrub = SCRUBBERS.get(spec.tool)
-    if scrub is not None and not spec.writes_report:
-        out = scrub(out)
-    # Everything the scanner said on stderr, kept as evidence rather than the
-    # first line of it. A ZAP probe that failed in 25 seconds left a run
-    # holding one line — enough to know it failed,
-    # nowhere near enough to say why, and the machine that could answer was
-    # not the machine that could reproduce it. The file is hashed into the
-    # digest and sealed with the run like any other evidence.
-    if err.strip():
-        # Read from the text, not from the file, so a refusal is still known
-        # when the file could not be written.
-        ran["refusal"] = _refusal(err, cmd)
-        err_file = os.path.splitext(raw_file)[0] + ".err"
-        try:
-            with open(err_file, "w", encoding="utf-8") as fh:
-                fh.write(err)
-            ran["stderr"] = os.path.relpath(err_file, run_dir)
-            ran["stderr_lines"] = len(err.strip().splitlines())
-        except OSError:
-            pass
+
+
+def _keep_stderr(err: str, cmd: List[str], raw_file: str, run_dir: str,
+                 ran: dict) -> None:
+    """Keep the scanner's stderr beside its report and record it, with any
+    refusal read from it, in `ran`.
+
+    Everything the scanner said on stderr, kept as evidence rather than the
+    first line of it. A ZAP probe that failed in 25 seconds left a run
+    holding one line — enough to know it failed,
+    nowhere near enough to say why, and the machine that could answer was
+    not the machine that could reproduce it. The file is hashed into the
+    digest and sealed with the run like any other evidence."""
+    if not err.strip():
+        return
+    # Read from the text, not from the file, so a refusal is still known
+    # when the file could not be written.
+    ran["refusal"] = _refusal(err, cmd)
+    err_file = os.path.splitext(raw_file)[0] + ".err"
+    try:
+        with open(err_file, "w", encoding="utf-8") as fh:
+            fh.write(err)
+        ran["stderr"] = os.path.relpath(err_file, run_dir)
+        ran["stderr_lines"] = len(err.strip().splitlines())
+    except OSError:
+        pass
+
+
+def _read_report(spec: StageSpec, out: str, raw_file: str,
+                 scrub: Optional[Callable[[str], str]]) -> Tuple[str, str]:
+    """The report and the scanner's stdout, as `(report, stdout)`. A scanner
+    that prints its report has it written to `raw_file` and `stdout` is "". One
+    that writes its own report has the report read back from `raw_file` and its
+    stdout kept beside it."""
     stdout = ""
     if spec.writes_report:
         # The scanner wrote its own report to raw_file; read it back. Its
@@ -574,117 +730,155 @@ def _run_one_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
     else:
         with open(raw_file, "w", encoding="utf-8") as fh:
             fh.write(out)
+    return out, stdout
 
-    if spec.produces and out.strip():
-        # syft's stdout IS the SBOM; nmap's XML is the port list recon reads.
-        ctx.artifacts[spec.produces] = raw_file
 
-    findings = NORMALIZERS[spec.tool](out, base)
-    kept = [f for f in findings if not is_contaminated(f.path)]
-    excluded = len(findings) - len(kept)
+# The exit codes that mean "found something", for the scanners that still say
+# so with their exit code: bandit and checkov exit 1 on a finding (measured on
+# Kali, 2026-12-18), osv-scanner 1 on a vulnerability, schemathesis 1 on a
+# failed check, and zap-baseline.py 1 on a FAIL and 2 on a WARN. Every other
+# scanner here either never signals a finding that way or is run with the
+# signal off (gitleaks `--exit-code 0`, hadolint `--no-fail`, zizmor
+# `--no-exit-codes`), so a non-zero exit from it means the tool failed.
+FINDING_EXIT_CODES: Dict[str, FrozenSet[int]] = {
+    "bandit": frozenset({1}),
+    "checkov": frozenset({1}),
+    "osv-scanner": frozenset({1}),
+    "schemathesis": frozenset({1}),
+    "zap": frozenset({1, 2}),
+}
 
-    # Whether the scanner produced a RECOGNISED document (output that parses to
-    # its report shape), not empty output or garbage. The asset-examined join
-    # uses this so a zizmor that printed NOTHING (exit 0, empty stdout) cannot
-    # mark every workflow and identity `examined` through the per-kind fallback
-    # (a clean result is a document, silence is not; §21-O).
-    document_ok = bool(out and out.strip()) and \
-        report_unreadable(spec.tool, out) is None
 
-    # non-zero exit with no parseable output is an error; a non-zero exit that
-    # still produced findings is normal for scanners that signal via exit code.
-    #
-    # Whether or not it says why. This used to need a message on stderr too,
-    # and grype run with -q on a database past its own age limit exits 1 with
-    # nothing on stdout or stderr: the stage read "ok, 0 finding(s) across 34
-    # packages", the count borrowed from syft, on 2026-10-22. No scanner here
-    # reports a clean result as empty output; a clean result is a document.
-    drift = report_unreadable(spec.tool, out) if not findings else None
+def _silent_run(tool: str, err: str) -> str:
+    """Why an exit-0 run that wrote no report cannot be read as clean, or ""
+    when it can. A tool with a report shape writes a document when clean; a
+    JSON Lines tool writes nothing when clean but logs on stderr, so silence on
+    both is a run that cannot be shown to have read anything."""
+    if tool not in REPORT_SHAPES:
+        return ""                        # an internal stage; the shape is ours
+    if tool in JSON_LINES:
+        if err.strip():
+            return ""
+        return ("exited 0 and printed nothing, no report and no log line; "
+                "a %s run that read anything logs it" % tool)
+    return "exited 0 and wrote no report; a clean %s run writes one" % tool
+
+
+def _stage_verdict(tool: str, code: int, out: str, err: str, findings: list,
+                   kept: list, excluded: int) -> Tuple[str, str]:
+    """The stage's status and detail from what the scanner did, before
+    coverage is applied.
+
+    A non-zero exit with no findings is an error, unless the code is one the
+    tool uses to say it found something (`FINDING_EXIT_CODES`). A non-zero
+    exit that still produced findings is normal for scanners that signal via
+    exit code.
+
+    Whether or not it says why. This used to need a message on stderr too,
+    and grype run with -q on a database past its own age limit exits 1 with
+    nothing on stdout or stderr: the stage read "ok, 0 finding(s) across 34
+    packages", the count borrowed from syft, on 2026-10-22.
+
+    An exit of 0 with no report is not clean either (`_silent_run`). Every
+    scanner with a report shape writes a document when clean, except the two
+    that write JSON Lines (trufflehog, nuclei), which write nothing and log on
+    stderr. A gitleaks and a trufflehog that exited 0 and wrote nothing read
+    "ok, 0 finding(s)" and "No squawk" (found 2026-12-18).
+
+    And whether or not it wrote a document. An error was once only a
+    non-zero exit with empty stdout, so semgrep exiting 7 on a config it
+    could not load, with a well-formed report of no results, read "ok, 0
+    finding(s)" here (found 2026-12-18). Coverage happened to catch that one,
+    because semgrep scanned nothing; the verdict does not rely on it."""
+    drift = report_unreadable(tool, out) if not findings else None
+    first = err.strip().splitlines()[0][:120] if err.strip() else ""
     if code != 0 and not findings and not out.strip():
-        first = err.strip().splitlines()[0][:120] if err.strip() else ""
-        status, detail = "error", first or "exited %d and wrote nothing" % code
-    elif drift:
+        return "error", first or "exited %d and wrote nothing" % code
+    silent = _silent_run(tool, err) if code == 0 and not out.strip() else ""
+    if silent:
+        return "error", silent
+    if drift:
         # The scanner ran and produced output we could not understand. Reporting
         # that as "0 findings" is the exact substitution this tool refuses to
         # make everywhere else.
-        status, detail = "error", "unreadable report — %s" % drift
         LOG.warning("DRIFT %s produced a report we could not read: %s",
-                    spec.tool, drift)
-    else:
-        status = "ok"
-        detail = _count_detail(kept)
-        if excluded:
-            detail += " (%d excluded)" % excluded
-    status, detail, cov = _apply_coverage(
-        spec.tool, out, kept, status, detail, stdout, err,
-        inherited=_upstream_coverage(ctx, spec.requires) if spec.requires else None,
-        handed=ctx.handed)
-    # A stage that died with a heap set by the operator must say so: ZAP's own
-    # message is about a summary file and says nothing about memory, and the
-    # operator chose that number. Measured 2026-09-08 — a heap too small fails
-    # in well under a minute, which is how it reads on the run.
-    if status in ("error", "gap"):
-        # A stage killed at its budget should name the budget. A Security Hub
-        # read that hit the built-in ten minutes said only "timed out after
-        # 600s" — true, and it left the reader to work out that the number is
-        # a setting.
-        if detail.startswith("timed out after"):
-            # Scoped to the SCANNER, not the service. `[services.preflight]`
-            # applies to every stage in it, so a run where two stages time out
-            # printed two different values for one key — gitleaks asking for
-            # 5400 and semgrep for 7200, in the same block, both writing
-            # `[services.preflight] stage_timeout`. Following either gave
-            # bandit ninety minutes to do
-            # seven seconds of work, and following both is impossible.
-            # `[scanners.<tool>]` is the most specific table a profile has and
-            # wins over the service, so it raises the one stage that asked.
-            detail = ("%s  ·  that is stage_timeout; raise it in a profile "
-                      "([scanners.%s] stage_timeout = %d) if the target needs "
-                      "longer" % (detail, spec.tool, timeout * 6))
-            # And how long it ACTUALLY took. A semgrep given twenty minutes
-            # reported "timed out after 1200s" beside an elapsed of 27m 04s --
-            # seven minutes past the budget the same line had just named.
-            # Reproduced at three seconds: a scanner that
-            # ignores SIGTERM costs the grace period, and one that does not die
-            # costs more. The budget bounds the SCAN; stopping is extra, and a
-            # line that prints the budget as though it were the elapsed is a
-            # claim about a control that did not hold.
-            took = ran.get("elapsed")
-            elapsed = took if isinstance(took, (int, float)) else 0.0
-            over = elapsed - timeout
-            if over >= STOP_SLACK_SECONDS:
-                detail = ("%s  ·  and it took a further %s to stop, so the "
-                          "stage ran %s in all"
-                          % (detail, human_seconds(round(over)),
-                             human_seconds(round(elapsed))))
-        # A tool that REFUSED the command names what it refused, and it does
-        # it on the last line. The detail is the first line of stderr, so a
-        # checkov that would not take a flag reported its usage banner --
-        # "usage: checkov [-h] [-v] [--support] ..." -- and the sentence that
-        # says which flag was in the 38th line of a file the reader had to go
-        # open. argparse is what most of these are
-        # built on, and `prog: error: ...` is its convention.
-        refusal = str(ran.get("refusal") or "")
-        if refusal:
-            detail = refusal
-        # The detail is otherwise the FIRST line of stderr, which is a poor
-        # summary when a scanner is verbose: with ZAP's `-d` on, the first line
-        # is a debug message and the run read "zap did not report (Trigger
-        # hook: cli_opts, args: 1)". Point at the rest,
-        # which is kept, rather than let one line stand for all of it.
-        lines = ran.get("stderr_lines")
-        more = (lines - 1) if isinstance(lines, int) else 0
-        if more > 0 and ran.get("stderr"):
-            detail = "%s  ·  %d more line(s) in %s" % (detail, more, ran["stderr"])
-        heap = _heap_set(ran["command"])
-        if heap:
-            detail = ("%s  ·  ZAP ran with %s, from zap_memory_mb"
-                      % (detail, heap))
-    detail = _with_tool_config(detail, ran)
-    if status == "gap":
-        LOG.warning("GAP %s %s", spec.tool, detail)
-    return StageResult(spec.tool, spec.mode, status, detail, rel_raw, kept,
-                       excluded, cov, ran, document_ok)
+                    tool, drift)
+        return "error", "unreadable report — %s" % drift
+    if code != 0 and not findings and code not in FINDING_EXIT_CODES.get(tool, ()):
+        return "error", "exited %d with no findings%s" % (code, ": " + first if first else "")
+    detail = _count_detail(kept)
+    if excluded:
+        detail += " (%d excluded)" % excluded
+    return "ok", detail
+
+
+def _explain_failure(detail: str, tool: str, timeout: int, ran: dict) -> str:
+    """The detail of a stage that ended in error or a gap, with what the reader
+    needs to act on it: the setting behind a timeout and how long the stop
+    took, the tool's own refusal, where the rest of stderr is, and the heap
+    ZAP ran with.
+
+    A stage that died with a heap set by the operator must say so: ZAP's own
+    message is about a summary file and says nothing about memory, and the
+    operator chose that number. Measured 2026-09-08 — a heap too small fails
+    in well under a minute, which is how it reads on the run."""
+    # A stage killed at its budget should name the budget. A Security Hub
+    # read that hit the built-in ten minutes said only "timed out after
+    # 600s" — true, and it left the reader to work out that the number is
+    # a setting.
+    if detail.startswith("timed out after"):
+        # Scoped to the SCANNER, not the service. `[services.preflight]`
+        # applies to every stage in it, so a run where two stages time out
+        # printed two different values for one key — gitleaks asking for
+        # 5400 and semgrep for 7200, in the same block, both writing
+        # `[services.preflight] stage_timeout`. Following either gave
+        # bandit ninety minutes to do
+        # seven seconds of work, and following both is impossible.
+        # `[scanners.<tool>]` is the most specific table a profile has and
+        # wins over the service, so it raises the one stage that asked.
+        detail = ("%s  ·  that is stage_timeout; raise it in a profile "
+                  "([scanners.%s] stage_timeout = %d) if the target needs "
+                  "longer" % (detail, tool, timeout * 6))
+        # And how long it ACTUALLY took. A semgrep given twenty minutes
+        # reported "timed out after 1200s" beside an elapsed of 27m 04s --
+        # seven minutes past the budget the same line had just named.
+        # Reproduced at three seconds: a scanner that
+        # ignores SIGTERM costs the grace period, and one that does not die
+        # costs more. The budget bounds the SCAN; stopping is extra, and a
+        # line that prints the budget as though it were the elapsed is a
+        # claim about a control that did not hold.
+        took = ran.get("elapsed")
+        elapsed = took if isinstance(took, (int, float)) else 0.0
+        over = elapsed - timeout
+        if over >= STOP_SLACK_SECONDS:
+            detail = ("%s  ·  and it took a further %s to stop, so the "
+                      "stage ran %s in all"
+                      % (detail, human_seconds(round(over)),
+                         human_seconds(round(elapsed))))
+    # A tool that REFUSED the command names what it refused, and it does
+    # it on the last line. The detail is the first line of stderr, so a
+    # checkov that would not take a flag reported its usage banner --
+    # "usage: checkov [-h] [-v] [--support] ..." -- and the sentence that
+    # says which flag was in the 38th line of a file the reader had to go
+    # open. argparse is what most of these are
+    # built on, and `prog: error: ...` is its convention.
+    refusal = str(ran.get("refusal") or "")
+    if refusal:
+        detail = refusal
+    # The detail is otherwise the FIRST line of stderr, which is a poor
+    # summary when a scanner is verbose: with ZAP's `-d` on, the first line
+    # is a debug message and the run read "zap did not report (Trigger
+    # hook: cli_opts, args: 1)". Point at the rest,
+    # which is kept, rather than let one line stand for all of it.
+    lines = ran.get("stderr_lines")
+    more = (lines - 1) if isinstance(lines, int) else 0
+    if more > 0 and ran.get("stderr"):
+        detail = "%s  ·  %d more line(s) in %s" % (detail, more, ran["stderr"])
+    heap = _heap_set(ran["command"])
+    if heap:
+        detail = ("%s  ·  ZAP ran with %s, from zap_memory_mb"
+                  % (detail, heap))
+    return detail
 
 
 def _with_tool_config(detail: str, ran: dict) -> str:
@@ -722,6 +916,43 @@ def execute_service(service: Service, target: str, evidence_root: str,
         raise
 
 
+def which_squawk() -> Dict[str, str]:
+    """The code that made a run: the version and the build it came from. Two
+    builds can carry one version number, so a run records both."""
+    return {"version": __version__, "build": build_id()}
+
+
+def _write_started(run_dir: str, rid: str, service: Service, target: str,
+                   session: str) -> None:
+    """What this run is for, recorded before any stage runs, so an interrupted
+    run can still be attributed to its target and recorded as aborted."""
+    with open(os.path.join(run_dir, "started.json"), "w", encoding="utf-8") as fh:
+        json.dump({"run_id": rid, "service": service.key,
+                   "service_label": service.label, "scope": service.scope,
+                   "target": target, "not_covered": service.not_covered,
+                   # so a run stopped mid-way still belongs to its engagement
+                   # (the report used to leave a stopped run out)
+                   "session": session,
+                   "made_by": which_squawk(),
+                   "started_at": time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())}, fh)
+
+
+def _ledger_rows(results: List[StageResult]) -> List[dict]:
+    """One manifest row per stage: what ran, how it ended, what it examined."""
+    return [
+        {"tool": r.tool, "mode": r.mode, "status": r.status,
+         "detail": r.detail, "evidence": r.raw_file,
+         "coverage": ({"examined": r.coverage.examined,
+                       "unit": r.coverage.unit,
+                       "skipped": r.coverage.skipped,
+                       "errors": r.coverage.errors,
+                       "note": r.coverage.note}
+                      if r.coverage else None),
+         "ran": r.ran}
+        for r in results
+    ]
+
+
 def _execute_service_inner(service: Service, target: str, evidence_root: str,
                            base: str,
                            progress: Optional[Callable[[dict], None]] = None,
@@ -735,13 +966,7 @@ def _execute_service_inner(service: Service, target: str, evidence_root: str,
     rid, run_dir = claim_run_dir(evidence_root, service.scope)
     raw_dir = os.path.join(run_dir, "raw")
     os.makedirs(raw_dir, exist_ok=True)
-    # What this run is for, recorded before any stage runs, so an interrupted
-    # run can still be attributed to its target and recorded as aborted.
-    with open(os.path.join(run_dir, "started.json"), "w", encoding="utf-8") as fh:
-        json.dump({"run_id": rid, "service": service.key,
-                   "service_label": service.label, "scope": service.scope,
-                   "target": target, "not_covered": service.not_covered,
-                   "started_at": time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())}, fh)
+    _write_started(run_dir, rid, service, target, session)
     if progress:
         progress({"phase": "run", "run_dir": run_dir, "run_id": rid})
     # Owner-only, explicitly, rather than whatever the ambient umask allows.
@@ -1156,18 +1381,8 @@ def _write_evidence(run_dir: str, service: Service, target: str,
         "differential": differential,
         "correlations": correlations or [],
         "profile": prof_summary,
-        "ledger": [
-            {"tool": r.tool, "mode": r.mode, "status": r.status,
-             "detail": r.detail, "evidence": r.raw_file,
-             "coverage": ({"examined": r.coverage.examined,
-                           "unit": r.coverage.unit,
-                           "skipped": r.coverage.skipped,
-                           "errors": r.coverage.errors,
-                           "note": r.coverage.note}
-                          if r.coverage else None),
-             "ran": r.ran}
-            for r in results
-        ],
+        "ledger": _ledger_rows(results),
+        "made_by": which_squawk(),
     }
     all_findings = [_finding_dict(f) for r in results for f in r.findings]
 
@@ -1303,35 +1518,14 @@ def _write_evidence(run_dir: str, service: Service, target: str,
 __all__ = [
     'ARTIFACT_LABEL',
     'ARTIFACT_TOOLS',
+    'FINDING_EXIT_CODES',
     'STOP_SLACK_SECONDS',
-    '_ASSET_EXAMINERS',
-    '_IDENTITY_EXAMINED_NOTE',
-    '_IDENTITY_FINDING_RULES',
-    '_OWN_CONFIG',
-    '_OWN_CONFIG_FIX',
-    '_REFUSAL',
-    '_RUNNER_EXAMINED_NOTE',
-    '_RUNNER_FINDING_RULES',
-    '_UNRECOGNISED',
-    '_apply_coverage',
-    '_as_int',
-    '_collect_identities',
-    '_count_detail',
-    '_execute_service_inner',
-    '_finding_dict',
-    '_heap_set',
-    '_inventory_dict',
-    '_ours',
-    '_refusal',
-    '_run_one_stage',
-    '_upstream_coverage',
-    '_with_tool_config',
-    '_write_evidence',
     'claim_run_dir',
     'execute_service',
     'profile_for',
     'run_id',
     'stage_rows',
+    'which_squawk',
     'write_disposition',
     'write_note',
 ]

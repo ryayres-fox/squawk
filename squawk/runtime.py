@@ -6,8 +6,9 @@ import threading
 import time
 from typing import Dict, List, Optional
 
-from squawk.core import PID_FILENAME, Profile, RunInterrupted
+from squawk.core import PID_FILENAME, Profile
 from squawk.engine import execute_service
+from squawk.proc import LOG, RunInterrupted
 from squawk.stages import Service
 
 # --------------------------------------------------------------------------- #
@@ -65,14 +66,73 @@ JOBS: Dict[str, Job] = {}
 _JOB_SEQ = [0]
 _JOB_LOCK = threading.Lock()
 
+# Scopes that run one job at a time. Two cloud reads at once read the same
+# live estate under the same identity, double the API calls against the same
+# rate limits, and each writes a run whose numbers the other's calls moved.
+ONE_AT_A_TIME_SCOPES = frozenset({"aws"})
+
+# Finished jobs kept in memory for their /job pages. The table grew by one
+# entry per scan for the life of the server; past this many, the oldest
+# finished jobs leave it. Their runs stay in the evidence, and the /job page
+# for one says where to look.
+FINISHED_JOBS_KEPT = 200
+
+
+class ScopeBusy(Exception):
+    """A job of a one-at-a-time scope is already running; `job` is that job."""
+
+    def __init__(self, job: "Job") -> None:
+        super().__init__("job %s is already running in scope %s"
+                         % (job.id, getattr(job.service, "scope", "")))
+        self.job = job
+
+
+def all_jobs() -> List["Job"]:
+    """A copy of the job table, taken under the lock, so a reader iterates a
+    list no other thread is adding to or pruning."""
+    with _JOB_LOCK:
+        return list(JOBS.values())
+
+
+def _running_in(scope: str) -> "Optional[Job]":
+    """The running job of `scope`, if any. The caller holds `_JOB_LOCK`."""
+    for job in JOBS.values():
+        if job.status == "running" and getattr(job.service, "scope", "") == scope:
+            return job
+    return None
+
+
+def _prune_finished() -> int:
+    """Drop the oldest finished jobs past FINISHED_JOBS_KEPT and return how
+    many left. The caller holds `_JOB_LOCK`. A running job is never dropped."""
+    finished = [jid for jid, job in JOBS.items() if job.status != "running"]
+    gone = finished[:max(0, len(finished) - FINISHED_JOBS_KEPT)]
+    for jid in gone:
+        del JOBS[jid]
+    return len(gone)
+
 
 def start_job(service: Service, target: str, evidence_root: str, base: str,
               profile: Optional[Profile] = None) -> str:
+    """Start a scan in a thread and return its job id.
+
+    Raises ScopeBusy when `service` is in a one-at-a-time scope and a job of
+    that scope is running. The check and the insert are one step under the
+    lock: two requests that both passed an earlier look at the table cannot
+    both start."""
+    scope = getattr(service, "scope", "")
     with _JOB_LOCK:
+        busy = _running_in(scope) if scope in ONE_AT_A_TIME_SCOPES else None
+        if busy is not None:
+            raise ScopeBusy(busy)
+        pruned = _prune_finished()
         _JOB_SEQ[0] += 1
         job_id = "job%d" % _JOB_SEQ[0]
-    job = Job(job_id, service, target)
-    JOBS[job_id] = job
+        job = Job(job_id, service, target)
+        JOBS[job_id] = job
+    if pruned:
+        LOG.info("job table: dropped %d finished job(s) past the newest %d; "
+                 "their runs stay in the evidence", pruned, FINISHED_JOBS_KEPT)
 
     def _work() -> None:
         try:
@@ -148,14 +208,11 @@ def _alive(pid: int) -> bool:
 def running_job_for_scope(scope: str) -> "Optional[Job]":
     """A job of this scope that is still running, if there is one.
 
-    Two cloud reads at once share more than a counter: they read the same live
-    estate under the same identity, they double the API calls against the same
-    rate limits, and each writes a run whose numbers the other's calls moved.
-    The counter was the visible symptom; this is the cause."""
-    for job in JOBS.values():
-        if job.status == "running" and getattr(job.service, "scope", "") == scope:
-            return job
-    return None
+    This is the early look, so a refusal comes before any identity call.
+    `start_job` makes the same check again under the lock, and that one is
+    the control."""
+    with _JOB_LOCK:
+        return _running_in(scope)
 
 
 def _drain_jobs(seconds: float) -> int:
@@ -163,20 +220,19 @@ def _drain_jobs(seconds: float) -> int:
     ones still running are then recorded as aborted. Returns how many were."""
     deadline = time.time() + seconds
     while time.time() < deadline:
-        if not any(j.status == "running" for j in JOBS.values()):
+        if not any(j.status == "running" for j in all_jobs()):
             break
         time.sleep(0.2)
-    return sum(1 for j in JOBS.values() if j.status == "running")
+    return sum(1 for j in all_jobs() if j.status == "running")
 
 
 __all__ = [
+    'FINISHED_JOBS_KEPT',
     'JOBS',
-    '_JOB_LOCK',
-    '_JOB_SEQ',
+    'ONE_AT_A_TIME_SCOPES',
     'Job',
-    '_alive',
-    '_drain_jobs',
-    '_pid_path',
+    'ScopeBusy',
+    'all_jobs',
     'read_pid_file',
     'remove_pid_file',
     'running_job_for_scope',

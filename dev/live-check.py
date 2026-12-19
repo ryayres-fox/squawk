@@ -40,6 +40,19 @@ WEB = os.path.join(HERE, "squawk", "web.py")
 # ones listed here are fetched with whatever the evidence root holds.
 SKIP_PREFIXES = ("/job/",)
 
+# Routes that serve one session's report and need `?session=` naming a session
+# the evidence carries. Fetched bare they must REFUSE (404): that refusal is the
+# guard that keeps the query from being a path. They are then fetched again
+# through the links the Reports page renders, the way an operator clicks them,
+# and those must answer 200. Before this list existed the bare fetch expected
+# 200, so the check failed on every run from the day the reports arrived and,
+# not being in CI, nobody saw it.
+SESSION_ROUTES = ("/report", "/report.csv", "/report.pdf")
+
+# The session the `--runs` self-audits are tagged with, so the Reports page has
+# a report to link to.
+SESSION = "live-check"
+
 
 def routes_from_source():
     """Every GET path the handler dispatches on, read from the source rather
@@ -83,18 +96,75 @@ def wait_up(base, tries=60):
 
 
 def fetch(base, path):
-    """(status, bytes, has_traceback) for one route; an HTTP error is a status
+    """(status, body, has_traceback) for one route; an HTTP error is a status
     like any other, because a 404 from /nosuchpage is the correct answer."""
     try:
         with urllib.request.urlopen(base + path, timeout=30) as r:
             body = r.read()
-            return r.status, len(body), b"Traceback" in body
+            return r.status, body, b"Traceback" in body
     except urllib.error.HTTPError as exc:
         body = exc.read()
-        return exc.code, len(body), b"Traceback" in body
+        return exc.code, body, b"Traceback" in body
     except Exception as exc:                      # a refused socket, a timeout
         print("  %-14s ERROR %s" % (path, exc))
-        return 0, 0, False
+        return 0, b"", False
+
+
+def pdf_refusal(status, body):
+    """The reason, when a PDF link answered Squawk's stated refusal: 503 with
+    the "No PDF" page. Squawk never passes `--no-sandbox`, so where Chromium
+    has no usable sandbox (GitHub's Ubuntu runner: Ubuntu 23.10 and later
+    restrict the user namespaces it needs) the honest answer is that refusal,
+    with the reason and the HTML to print instead. Anything else is `None`."""
+    if status != 503:
+        return None
+    m = re.search(rb"<h1>No PDF</h1><p class='sub'>(.*?)</p>", body, re.S)
+    return m.group(1).decode("utf-8", "replace") if m else None
+
+
+def report_links(base):
+    """The report links the Reports page renders (View, CSV, and PDF when a
+    browser is present), as paths with their query, unescaped from the HTML."""
+    import html
+    with urllib.request.urlopen(base + "/reports", timeout=30) as r:
+        page = r.read().decode("utf-8", "replace")
+    found = re.findall(r"href='(/report(?:\.csv|\.pdf)?\?[^']+)'", page)
+    return sorted({html.unescape(h) for h in found})
+
+
+def check_routes(base, sessions_expected):
+    """Fetch every route and return `(failures, pages)`: what failed, and the
+    plain pages (200 with no query) for the width check.
+
+    `/nosuchpage` and the bare session routes must answer 404. Every report
+    link the Reports page renders must answer 200. When the runs were tagged
+    with a session, the page must render at least one such link: a Reports
+    page that links nothing for a session that exists would otherwise pass as
+    "no links, nothing to check"."""
+    failures, pages = [], []
+    paths = [*routes_from_source(), "/nosuchpage"]
+    print("routes read from web.py: %d" % (len(paths) - 1))
+    links = report_links(base)
+    print("report links on /reports: %d" % len(links))
+    if sessions_expected and not links:
+        failures.append("/reports rendered no report link for session %r" % SESSION)
+    for path in paths + links:
+        status, body, tb = fetch(base, path)
+        refuse = path == "/nosuchpage" or path in SESSION_ROUTES
+        ok = status == (404 if refuse else 200) and not tb
+        why = pdf_refusal(status, body) if path.startswith("/report.pdf?") else None
+        if why and not tb:
+            ok = True                 # stated, not silent: printed with its reason
+        print("  %-14s %s %7d bytes  traceback=%s  %s"
+              % (path, status, len(body), tb,
+                 ("ok (no PDF here: %s)" % why[:90]) if why else
+                 "ok" if ok else "FAIL"))
+        if not ok:
+            failures.append("%s -> %s%s" % (path, status,
+                                            " with a traceback" if tb else ""))
+        if not refuse and path in paths:
+            pages.append(path)
+    return failures, pages
 
 
 def find_browser():
@@ -155,6 +225,44 @@ def measure_widths(base, paths, widths=(1240, 1000, 800, 640)):
     return out
 
 
+def check_widths(base, pages):
+    """Measure every plain page at four widths and return the failures: a
+    page that scrolls sideways, or a card that clips its content at 1000px
+    or wider."""
+    failures = []
+    # No page may scroll sideways: the Overview needed 1412px at any width
+    # and the operator, at 170% zoom, scrolled left and right to read it. A
+    # headless browser measures scrollWidth against clientWidth at four
+    # widths; without one this prints that it was not measured, which is
+    # not a pass.
+    wide = measure_widths(base, pages)
+    if wide is None:
+        print("widths: not measured (no headless Chrome or Chromium on this machine)")
+        return failures
+    bad = [w for w in wide if w[2] > w[3]]
+    # A card may scroll its own table at phone widths; at 1000px and
+    # up that is a layout that did not shrink, which the Overview did
+    # at the operator's zoom with two columns cut off at the edge.
+    clipped = [w for w in wide if w[4] > 0 and w[1] >= 1000]
+    narrow = [w for w in wide if w[4] > 0 and w[1] < 1000]
+    print("widths: %d route(s) x 4 width(s); %s; %s"
+          % (len(pages),
+             "none scroll sideways" if not bad else
+             "%d scroll sideways" % len(bad),
+             "no card clips its content at 1000px or wider" if not clipped else
+             "%d card(s) clip at 1000px or wider" % len(clipped)))
+    for path, w, sw, cw, _c in bad:
+        print("  %-14s at %4dpx scrolls sideways by %dpx" % (path, w, sw - cw))
+        failures.append("%s scrolls sideways at %dpx (%d > %d)" % (path, w, sw, cw))
+    for path, w, _sw, _cw, c in clipped:
+        print("  %-14s at %4dpx a card clips %dpx of its content" % (path, w, c))
+        failures.append("%s: a card clips %dpx at %dpx" % (path, c, w))
+    for path, w, _sw, _cw, c in narrow:
+        print("  %-14s at %4dpx a card scrolls %dpx inside itself (allowed below 1000px)"
+              % (path, w, c))
+    return failures
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--runs", type=int, default=0,
@@ -169,7 +277,7 @@ def main(argv=None):
 
     for i in range(args.runs):
         res = subprocess.run([sys.executable, ENTRY, "run", "selfaudit",
-                              "--evidence", ev],
+                              "--evidence", ev, "--session", SESSION],
                              capture_output=True, text=True, timeout=600)
         both = res.stdout + res.stderr
         print("run %d/%d rc=%d tracebacks=%d" % (i + 1, args.runs,
@@ -194,47 +302,9 @@ def main(argv=None):
         else:
             print("healthz ok · version %s · runs %s"
                   % (health.get("version"), health.get("runs")))
-        paths = [*routes_from_source(), "/nosuchpage"]
-        print("routes read from web.py: %d" % (len(paths) - 1))
-        for path in paths:
-            status, size, tb = fetch(base, path)
-            want = 404 if path == "/nosuchpage" else 200
-            ok = status == want and not tb
-            print("  %-14s %s %7d bytes  traceback=%s  %s"
-                  % (path, status, size, tb, "ok" if ok else "FAIL"))
-            if not ok:
-                failures.append("%s -> %s%s" % (path, status,
-                                                " with a traceback" if tb else ""))
-        # No page may scroll sideways: the Overview needed 1412px at any width
-        # and the operator, at 170% zoom, scrolled left and right to read it. A
-        # headless browser measures scrollWidth against clientWidth at four
-        # widths; without one this prints that it was not measured, which is
-        # not a pass.
-        wide = measure_widths(base, [p for p in paths if p != "/nosuchpage"])
-        if wide is None:
-            print("widths: not measured (no headless Chrome or Chromium on this machine)")
-        else:
-            bad = [w for w in wide if w[2] > w[3]]
-            # A card may scroll its own table at phone widths; at 1000px and
-            # up that is a layout that did not shrink, which the Overview did
-            # at the operator's zoom with two columns cut off at the edge.
-            clipped = [w for w in wide if w[4] > 0 and w[1] >= 1000]
-            narrow = [w for w in wide if w[4] > 0 and w[1] < 1000]
-            print("widths: %d route(s) x 4 width(s); %s; %s"
-                  % (len(paths) - 1,
-                     "none scroll sideways" if not bad else
-                     "%d scroll sideways" % len(bad),
-                     "no card clips its content at 1000px or wider" if not clipped else
-                     "%d card(s) clip at 1000px or wider" % len(clipped)))
-            for path, w, sw, cw, _c in bad:
-                print("  %-14s at %4dpx scrolls sideways by %dpx" % (path, w, sw - cw))
-                failures.append("%s scrolls sideways at %dpx (%d > %d)" % (path, w, sw, cw))
-            for path, w, _sw, _cw, c in clipped:
-                print("  %-14s at %4dpx a card clips %dpx of its content" % (path, w, c))
-                failures.append("%s: a card clips %dpx at %dpx" % (path, c, w))
-            for path, w, _sw, _cw, c in narrow:
-                print("  %-14s at %4dpx a card scrolls %dpx inside itself (allowed below 1000px)"
-                      % (path, w, c))
+        route_failures, pages = check_routes(base, args.runs > 0)
+        failures.extend(route_failures)
+        failures.extend(check_widths(base, pages))
     finally:
         stopped = subprocess.run([sys.executable, ENTRY, "stop",
                                   "--evidence", ev],

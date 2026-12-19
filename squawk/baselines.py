@@ -5,8 +5,9 @@ import os
 import time
 from typing import Dict, List, Optional, Tuple
 
-from squawk.core import BASE_TITLE, env, fingerprint, run_cmd, tool_path
+from squawk.core import BASE_TITLE, fingerprint, tool_path
 from squawk.evidence import load_identities
+from squawk.proc import env, run_cmd
 
 # --------------------------------------------------------------------------- #
 # GitHub-issue baselines.
@@ -252,8 +253,6 @@ def generate_baseline_comments(run_dir: str) -> List[str]:
 
 __all__ = [
     'GH_COMMENT_CAP',
-    '_SUMMARY_RE',
-    '_baseline_res',
     'baseline_identity_set',
     'baselines_cache_path',
     'generate_baseline_comments',

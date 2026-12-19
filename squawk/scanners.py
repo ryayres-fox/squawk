@@ -5,7 +5,7 @@ import json
 import os
 import re
 from typing import Callable, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from squawk.core import (
     NO_COVERAGE,
@@ -14,6 +14,7 @@ from squawk.core import (
     _rel,
     _report,
     _rows,
+    as_text,
     nmap_report,
     norm_severity,
 )
@@ -269,6 +270,17 @@ def _cov_schemathesis(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
 _AUTHZ_SEV = {"cross-object-read": "high", "cross-object-list": "high"}
 
 
+def _tls_note(d: dict, note: str) -> str:
+    """`note` with "TLS not verified" joined on when the probe sent an https
+    request (its report carries `"tls": "not verified"`). The probes accept any
+    certificate, because lab targets are self-signed; aimed at a real host that
+    means a forged certificate is accepted too, and the stage line says so
+    rather than leaving it implied (I8)."""
+    if d.get("tls") != "not verified":
+        return note
+    return "%s%sTLS not verified" % (note, " · " if note else "")
+
+
 def _cov_authz(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     """How many cross-identity reads the probe made: the denominator for a BOLA
     run. Zero means it found no object to test, which is a gap, not a pass."""
@@ -277,7 +289,7 @@ def _cov_authz(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     if not isinstance(tested, int):
         return NO_COVERAGE
     note = "" if tested else (d.get("note") or "no cross-identity read was made")
-    return Coverage(tested, "cross-identity reads", 0, 0, note)
+    return Coverage(tested, "cross-identity reads", 0, 0, _tls_note(d, note))
 
 
 def _cov_webauth(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
@@ -297,7 +309,7 @@ def _cov_webauth(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
         note = "no authenticated check ran (login failed or none configured)"
     else:
         note = ""
-    return Coverage(tested, "authenticated checks", 0, nerr, note)
+    return Coverage(tested, "authenticated checks", 0, nerr, _tls_note(d, note))
 
 
 def _cov_nmap(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
@@ -351,7 +363,38 @@ def _cov_nuclei(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
                     % (num("requests"), num("total"), num("errors"), num("matched")))
 
 
-def _cov_zap(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
+def _zap_offsite(data: dict, target: str) -> str:
+    """The hosts outside the target that ZAP's report has traffic for, as one
+    sentence, or "" when there are none or the target has no host.
+
+    ZAP's context holds the target, but the AJAX spider drives a real browser,
+    and a browser loads what the page loads: a CDN's script, its own background
+    requests. A report could list such hosts beside the target while the
+    run's summary gave no sign that the crawl
+    had sent traffic anywhere else. ZAP names each in `site`, and counts its
+    endpoints in `insights`; every one is listed, none dropped."""
+    here = (urlparse(target if "://" in target else "http://" + target).hostname
+            or "").lower()
+    if not here:
+        return ""
+    endpoints = {as_text(row.get("site")): as_text(row.get("statistic"))
+                 for row in _rows(data.get("insights"))
+                 if row.get("key") == "insight.endpoint.total"}
+    off = []
+    for site in _rows(data.get("site")):
+        name = as_text(site.get("@name"))
+        host = (as_text(site.get("@host")) or urlparse(name).hostname or "").lower()
+        if host and host != here:
+            n = endpoints.get(name)
+            off.append("%s (%s endpoint(s))" % (name, n) if n else name)
+    if not off:
+        return ""
+    return ("ZAP also has traffic for %d host(s) outside the target, reached by "
+            "its browser while crawling: %s" % (len(off), ", ".join(sorted(off))))
+
+
+def _cov_zap(raw: str, stdout: str = "", stderr: str = "",
+             target: str = "") -> Coverage:
     """How much of the app a DAST run reached.
 
     A crawl is the whole scan for a probe. Without a denominator, a run that
@@ -369,8 +412,12 @@ def _cov_zap(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     run — the distinct URLs the alerts were seen at are a floor, and a report
     with no alerts and no crawl line returns unknown, not zero: turning
     silence into examined=0 would fabricate a gap on a target that might be
-    clean."""
+    clean.
+
+    Given the target, the note also names any host outside it that ZAP has
+    traffic for (`_zap_offsite`)."""
     data = _report(raw, dict)
+    off = _zap_offsite(data, target)
     urls = set()
     alerts = 0
     for site in _rows(data.get("site")):
@@ -387,12 +434,17 @@ def _cov_zap(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
         n = int(m.group(1))
         note = "%d alert(s) across them" % alerts if alerts else \
             ("the crawl reached nothing" if n == 0 else "no alerts")
-        return Coverage(n, "URLs", 0, 0, note)
+        return Coverage(n, "URLs", 0, 0, _also(note, off))
     if not alerts:
-        return Coverage(None, "URLs", 0, 0, "")
-    return Coverage(len(urls), "URLs", 0, 0,
-                    "%d alert(s) across them; a floor, from where alerts were "
-                    "seen, not the crawl's own count" % alerts)
+        return Coverage(None, "URLs", 0, 0, off)
+    return Coverage(len(urls), "URLs", 0, 0, _also(
+        "%d alert(s) across them; a floor, from where alerts were "
+        "seen, not the crawl's own count" % alerts, off))
+
+
+def _also(note: str, more: str) -> str:
+    """`note; more`, or whichever of the two is set."""
+    return "; ".join(x for x in (note, more) if x)
 
 
 def _cov_cloudinv(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
@@ -1103,7 +1155,7 @@ def _cov_recon(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     if dropped:
         note = "%s%s%d probe(s) sent and not answered" % (
             note, " · " if note else "", dropped)
-    return Coverage(answered, "probe(s) answered", 0, 0, note)
+    return Coverage(answered, "probe(s) answered", 0, 0, _tls_note(data, note))
 
 
 def _cov_ai_garak(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
@@ -1272,8 +1324,13 @@ def _checkov_blocks(raw: str) -> List[dict]:
     return []
 
 
+# Coverage readers that also need the run's target: ZAP's, to name the hosts
+# outside it that the crawl reached.
+TARGET_COVERAGE = frozenset({"zap"})
+
+
 def stage_coverage(tool: str, raw: str, stdout: str = "",
-                   stderr: str = "") -> Coverage:
+                   stderr: str = "", target: str = "") -> Coverage:
     """What a stage examined, from its report and -- for a tool that says so
     nowhere else -- from what it printed.
 
@@ -1284,6 +1341,8 @@ def stage_coverage(tool: str, raw: str, stdout: str = "",
     if fn is None:
         return NO_COVERAGE
     try:
+        if tool in TARGET_COVERAGE:
+            return fn(raw, stdout, stderr, target)
         return fn(raw, stdout, stderr)
     except Exception:
         return NO_COVERAGE
@@ -1951,16 +2010,33 @@ def norm_recon(raw: str, base: str) -> List[Finding]:
         label = e.get("app") or (e.get("title") or "web endpoint")
         title = "%s — HTTP %s%s" % (label, e.get("status", "?"),
                                     " · " + e["server"] if e.get("server") else "")
-        out.append(Finding("recon", ident, "info", title, e["url"]))
+        out.append(Finding("recon", ident, "info", title + _redirect_note(e), e["url"]))
     # A catch-all port is reported once, so the reader knows why the labeled
     # sub-paths are absent: they answered, with the same page as everything.
     for port, info in sorted((data.get("catch_all") or {}).items()):
         out.append(Finding("recon", "%s:catch-all" % port, "info",
                            "catch-all — every path on :%s answers HTTP %s with the "
-                           "same page, so a path here is not an app"
-                           % (port, info.get("status", "?")),
+                           "same page, so a path here is not an app%s"
+                           % (port, info.get("status", "?"), _redirect_note(info)),
                            info.get("url", "")))
     return out
+
+
+def _redirect_note(row: dict) -> str:
+    """Where a redirect recon did not follow points, said in the finding's
+    title. A target that sends every request to a host name is telling the
+    tester the name it serves under, and recon used to report it as nothing
+    answered."""
+    where = as_text(row.get("location"))
+    if not where:
+        return ""
+    there = urljoin(as_text(row.get("url")), where)
+    here_host = (urlparse(as_text(row.get("url"))).hostname or "").lower()
+    there_host = (urlparse(there).hostname or "").lower()
+    if there_host and there_host != here_host:
+        return (" · redirects to %s, another host: not followed, outside the "
+                "target. A name-based virtual host may be served there" % there)
+    return " · redirects to %s: not followed" % there
 
 
 def norm_skillaudit(raw: str, base: str) -> List[Finding]:
@@ -2257,6 +2333,11 @@ def norm_zap(raw: str, base: str) -> List[Finding]:
     PATH and parameter, NOT the host — a target VM served at a different
     snapshot IP must diff as the same finding, not as total churn."""
     out: List[Finding] = []
+    # One finding per identity. ZAP lists one page as `http://h:5000` and as
+    # `http://h:5000/`; both are path "/", and counting each made the run's
+    # total move with how ZAP spelled the URL on an unchanged target. The
+    # kept finding lists them all.
+    seen_at: Dict[str, List[str]] = {}
     data = _report(raw, dict)
     for site in _rows(data.get("site")):
         for alert in _rows(site.get("alerts")):
@@ -2269,6 +2350,10 @@ def norm_zap(raw: str, base: str) -> List[Finding]:
                 path = urlparse(uri).path or "/"
                 param = inst.get("param", "")
                 ident = "%s:%s:%s" % (plugin, path, param)
+                if ident in seen_at:
+                    seen_at[ident].append(uri)
+                    continue
+                seen_at[ident] = [uri]
                 det = {"description": _text(alert.get("desc")),
                        "remediation": _text(alert.get("solution")),
                        "reference": _text(alert.get("reference")),
@@ -2282,7 +2367,8 @@ def norm_zap(raw: str, base: str) -> List[Finding]:
                                                 str(alert.get("alertRef") or ""),
                                                 name),
                        "attack": (inst.get("attack") or "")[:200],
-                       "other": _text(inst.get("otherinfo"))[:400]}
+                       "other": _text(inst.get("otherinfo"))[:400],
+                       "seen_at": seen_at[ident]}
                 out.append(Finding("zap", ident, sev, name, path, det))
     return out
 
@@ -2429,76 +2515,7 @@ __all__ = [
     'NORMALIZERS',
     'REPORT_SHAPES',
     'SCRUBBERS',
-    '_ANSI',
-    '_ASFF_SEV',
-    '_AUTHZ_SEV',
-    '_DOCKLE_LEVELS',
-    '_DOCKLE_SEV',
-    '_GITLEAKS_BYTES',
-    '_GITLEAKS_COMMITS',
-    '_HADOLINT_SEV',
-    '_OSV_FILTERED',
-    '_QUOTED',
-    '_REDACTED_EVIDENCE',
-    '_SCHEMATHESIS_DOCS',
-    '_SCHEMATHESIS_SEV',
-    '_TRIVY_STATUS',
-    '_TRUFFLEHOG_KEEP',
-    '_WEBAUTH_REF',
-    '_WEBAUTH_TITLE',
-    '_ZAP_CONF',
-    '_ZAP_RISK',
-    '_ZAP_TOTAL_URLS',
-    '_ZIZMOR_SEV',
-    '_checkov_blocks',
-    '_cov_ai_garak',
-    '_cov_asff',
-    '_cov_authz',
-    '_cov_bandit',
-    '_cov_checkov',
-    '_cov_cloudanalyzer',
-    '_cov_cloudcontain',
-    '_cov_clouddata',
-    '_cov_cloudedge',
-    '_cov_cloudenable',
-    '_cov_cloudfront',
-    '_cov_cloudiam',
-    '_cov_cloudinv',
-    '_cov_cloudorg',
-    '_cov_cloudstore',
-    '_cov_dockle',
-    '_cov_gitleaks',
-    '_cov_nmap',
-    '_cov_nuclei',
-    '_cov_osv_scanner',
-    '_cov_recon',
-    '_cov_schemathesis',
-    '_cov_selfaudit',
-    '_cov_semgrep',
-    '_cov_skillaudit',
-    '_cov_syft',
-    '_cov_trivy',
-    '_cov_trufflehog',
-    '_cov_webauth',
-    '_cov_zap',
-    '_cov_zizmor',
-    '_cvss_severity',
-    '_hadolint_reference',
-    '_json_lines',
-    '_obj',
-    '_osv_fixed',
-    '_osv_packages',
-    '_real_evidence',
-    '_region_notes',
-    '_regional_errors',
-    '_regions_answered',
-    '_rows_or_empty',
-    '_secret_hash',
-    '_source_line',
-    '_text',
-    '_title',
-    '_trivy_findings',
-    '_trivy_fix',
+    'TARGET_COVERAGE',
     'evidence_for',
     'function_count',
     'image_name',

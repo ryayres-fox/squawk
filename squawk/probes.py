@@ -38,18 +38,16 @@ from squawk.core import (
     _report,
     _rows,
     app_sources,
-    aws_child_env,
-    env,
     evidence_writable,
     is_contaminated,
     mask_account,
     mask_email,
     nmap_report,
     redact_identifiers,
-    run_cmd,
     tool_path,
     vuln_db_ages,
 )
+from squawk.proc import aws_child_env, env, run_cmd
 
 # --------------------------------------------------------------------------- #
 # Target recon — the discovery step. Given a host, find the reachable web apps
@@ -91,11 +89,71 @@ def _port_open(host: str, port: int, timeout: float = 1.0) -> bool:
         return False
 
 
+#: The only schemes a probe sends. urllib also opens `file:` and `ftp:` URLs,
+#: so every request below checks its URL first, and each probe refuses a
+#: target or login URL with another scheme before it sends anything. The ruff
+#: S310 exception for this file rests on this check.
+WEB_SCHEMES = ("http", "https")
+
+#: What a probe writes under `"tls"` when it sent an https request. Probes use
+#: an unverified TLS context, because lab targets carry self-signed
+#: certificates: a forged certificate is accepted too. The coverage readers put
+#: this on the stage line (`scanners._tls_note`), so it is said, not implied.
+TLS_UNVERIFIED = "not verified"
+
+
+def _web_url(url: str) -> bool:
+    """Whether `url` is an http or https URL with a host: the only kind a probe
+    opens."""
+    parsed = urlparse(url or "")
+    return parsed.scheme.lower() in WEB_SCHEMES and bool(parsed.netloc)
+
+
+def _scheme_refusal(url: str) -> str:
+    """'' for an http(s) URL, else why a probe refuses to open it."""
+    if _web_url(url):
+        return ""
+    return ("%s is not an http or https URL; a probe sends web requests only"
+            % (url or "(empty)"))
+
+
+def _tls_field(*urls: str) -> Dict[str, str]:
+    """`{"tls": "not verified"}` when any of `urls` is https, else `{}`."""
+    if any(urlparse(u or "").scheme.lower() == "https" for u in urls):
+        return {"tls": TLS_UNVERIFIED}
+    return {}
+
+
+class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to the host the request was aimed at.
+
+    The scope check (`dast_target_ok`) runs once, on the target typed. urllib
+    follows any redirect, so a target answering 302 to another host had
+    recon's path probes sent to that host and its pages reported as the
+    target's (fixed 2026-12-17). A redirect that leaves the host is
+    not followed: urllib then raises it as an HTTPError, and `_http_probe`
+    reports the status and where it pointed."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        here = (urlparse(req.full_url).hostname or "").lower()
+        there = (urlparse(newurl).hostname or "").lower()
+        if there != here:
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _http_probe(url: str, timeout: float = 4.0) -> Optional[dict]:
+    """One GET for recon: status, Server, title and a fingerprint of the page,
+    or None when nothing answered. A redirect is followed on the same host
+    only; one to another host comes back as its 3xx with `location` set."""
+    if not _web_url(url):
+        return None
     ctx = ssl._create_unverified_context()  # test targets use self-signed certs
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx),
+                                         _SameHostRedirect)
     req = urllib.request.Request(url, headers={"User-Agent": "Squawk-recon"})
     try:
-        resp = urllib.request.urlopen(req, timeout=timeout, context=ctx)
+        resp = opener.open(req, timeout=timeout)
         status, headers = resp.getcode(), resp.headers
         body = resp.read(4096).decode("latin-1", "replace")
     except urllib.error.HTTPError as exc:
@@ -112,10 +170,21 @@ def _http_probe(url: str, timeout: float = 4.0) -> Optional[dict]:
     return {"status": status,
             "server": (headers.get("Server", "") if headers else "")[:60],
             "title": title,
+            # where a redirect not followed pointed; "" otherwise
+            "location": ((headers.get("Location", "") if headers else "")[:200]
+                         if 300 <= status < 400 else ""),
             # status plus a hash of the page, so two paths that return the
             # same page can be told from two apps
             "fingerprint": "%s:%s" % (status, hashlib.sha256(
                 body.encode("latin-1", "replace")).hexdigest()[:16])}
+
+
+def _moved(info: dict) -> Dict[str, str]:
+    """`{"location": ...}` for a redirect recon did not follow, else `{}`.
+    Kept so the run names where the target sent it: a port that answers every
+    path with 302 to a host name is the virtual-host hint, and recon used to
+    report it as "not answered"."""
+    return {"location": info["location"]} if info.get("location") else {}
 
 
 #: nmap service names that speak HTTP.
@@ -159,6 +228,9 @@ def recon_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
     {"host": ..., "endpoints": [{"url","status","server","title","app"}]}."""
     parsed = urlparse(ctx.target if "://" in ctx.target else "http://" + ctx.target)
     host = parsed.hostname or ctx.target
+    why = _scheme_refusal(parsed.geturl())
+    if why:
+        return (json.dumps({"host": host, "endpoints": []}), "error", why)
     nmap_ports = _nmap_web_ports(ctx)
     if parsed.port:
         candidates = [(parsed.scheme or "http", parsed.port)]
@@ -193,7 +265,8 @@ def recon_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
         wild = ""
         if nonce is not None and nonce["status"] not in (0, 404):
             wild = nonce["fingerprint"]
-            catch_all[str(port)] = {"url": base + "/", "status": nonce["status"]}
+            catch_all[str(port)] = {"url": base + "/", "status": nonce["status"],
+                                    **_moved(nonce)}
         for path in RECON_PATHS:
             info = _http_probe(base + path)
             tried += 1
@@ -213,11 +286,12 @@ def recon_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
             seen.add(key)
             endpoints.append({"url": base + path, "status": info["status"],
                               "server": info["server"], "title": info["title"],
-                              "app": app})
+                              "app": app, **_moved(info)})
     payload = json.dumps({"host": host, "open_ports": [p for _s, p in open_web],
                           "ports_probed": len(candidates),
                           "requests": tried, "requests_answered": answered,
-                          "catch_all": catch_all, "endpoints": endpoints},
+                          "catch_all": catch_all, "endpoints": endpoints,
+                          **_tls_field(*("%s://%s" % (s, host) for s, _p in open_web))},
                          indent=2)
     if not open_web:
         # Nothing answered, so nothing was examined. Reporting this as "0
@@ -3681,7 +3755,9 @@ def _aws_json_env(argv: List[str], timeout: int,
     child.pop("AWS_SECRET_ACCESS_KEY", None)
     child.pop("AWS_SESSION_TOKEN", None)
     try:
-        proc = subprocess.run(["aws", *argv, "--output", "json"],
+        # The AWS CLI from PATH, read-only calls Squawk builds, keys stripped
+        # from the environment above; a list, no shell.
+        proc = subprocess.run(["aws", *argv, "--output", "json"],  # noqa: S603, S607
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               env=child, timeout=timeout, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -5023,6 +5099,8 @@ def _authz_headers() -> Tuple[List[Tuple[str, Dict[str, str]]], bool]:
 def _authz_req(method: str, url: str, headers: Optional[dict] = None,
                body: Optional[dict] = None, timeout: float = 8.0
                ) -> Tuple[Optional[int], str]:
+    if not _web_url(url):
+        return None, ""
     data = json.dumps(body).encode() if body is not None else None
     h = {"Accept": "application/json", "User-Agent": "Squawk-authz"}
     if data is not None:
@@ -5088,6 +5166,37 @@ def _authz_resources(doc: dict) -> List[dict]:
     return out
 
 
+def _authz_seed(res: dict, doc: dict, identities: List[Tuple[str, dict]], coll_url: str,
+                item_tmpl: str, objects: List[dict],
+                cleanup: List[Tuple[str, dict]]) -> Dict[str, dict]:
+    """Create one canary object per identity in a resource's collection.
+
+    Returns `{identity: {"id", "marker"}}` for each object the target created
+    and named. Each is appended to `objects` (the report's list) and, where the
+    schema has a delete, its URL to `cleanup`, so the probe removes what it
+    made. A create that fails or returns no id seeds nothing for that
+    identity."""
+    seeded: Dict[str, dict] = {}
+    for name, hdrs in identities:
+        marker = _AUTHZ_MARKER + secrets.token_hex(6)
+        code, text = _authz_req("POST", coll_url, hdrs, _authz_body(res["create"], doc, marker))
+        if code not in (200, 201):
+            continue
+        try:
+            data = json.loads(text)
+            data = data if isinstance(data, dict) else {}
+            oid = data.get(res["id_param"])
+            oid = oid if oid is not None else data.get("id")
+        except ValueError:
+            oid = None
+        if oid is not None:
+            seeded[name] = {"id": oid, "marker": marker}
+            objects.append({"owner": name, "id": str(oid)})
+            if res.get("delete"):
+                cleanup.append((item_tmpl.replace("{%s}" % res["id_param"], str(oid)), hdrs))
+    return seeded
+
+
 def authz_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
     """Test whether an object created under one request identity is readable
     under another: OWASP API1 (BOLA). Reads the OpenAPI schema, seeds a canary
@@ -5098,6 +5207,9 @@ def authz_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
     with nothing to test, (json, "gap", reason)."""
     target = ctx.target or ""
     base = (target if "://" in target or not target else "http://" + target).rstrip("/")
+    why = _scheme_refusal(base)
+    if why:
+        return (json.dumps({"schema": ""}), "error", why)
     low = base.lower().split("?")[0]
     schema_url = base if low.endswith((".json", ".yaml", ".yml")) else base + "/openapi.json"
     code, text = _authz_req("GET", schema_url)
@@ -5124,24 +5236,7 @@ def authz_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
     for res in resources[:10]:
         item_tmpl = origin + res["item"]
         coll_url = origin + res["collection"]
-        seeded: Dict[str, dict] = {}
-        for name, hdrs in identities:
-            marker = _AUTHZ_MARKER + secrets.token_hex(6)
-            code, text = _authz_req("POST", coll_url, hdrs, _authz_body(res["create"], doc, marker))
-            if code in (200, 201):
-                try:
-                    data = json.loads(text)
-                    data = data if isinstance(data, dict) else {}
-                    oid = data.get(res["id_param"])
-                    oid = oid if oid is not None else data.get("id")
-                except ValueError:
-                    oid = None
-                if oid is not None:
-                    seeded[name] = {"id": oid, "marker": marker}
-                    objects.append({"owner": name, "id": str(oid)})
-                    if res.get("delete"):
-                        cleanup.append(
-                            (item_tmpl.replace("{%s}" % res["id_param"], str(oid)), hdrs))
+        seeded = _authz_seed(res, doc, identities, coll_url, item_tmpl, objects, cleanup)
         for reader, hdrs in identities:
             for owner, obj in seeded.items():
                 if owner == reader:
@@ -5166,7 +5261,8 @@ def authz_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
         _authz_req("DELETE", url, hdrs)
     return json.dumps({"schema": schema_url, "resources": [r["item"] for r in resources],
                        "identities": [n for n, _ in identities], "configured": configured,
-                       "objects": objects, "tested": tested, "findings": findings})
+                       "objects": objects, "tested": tested, "findings": findings,
+                       **_tls_field(base)})
 
 
 #: Authenticated web probe config, all from the environment so no credential
@@ -5273,6 +5369,8 @@ def _webauth_send(opener, url, method="GET", data=None, timeout=8.0, limit=8192)
     (status, body, set_cookie_headers). `limit` caps the body read — a content
     comparison reads more than a login, so a large page is not truncated to a
     prefix two different pages happen to share."""
+    if not _web_url(url):
+        return None, "", []
     body = None
     if data is not None:
         body = urllib.parse.urlencode(data).encode()
@@ -5491,7 +5589,7 @@ def _check_header_trust_authz(sessions, cfg):
     origin_host = _webauth_host(origin)
     for path in cfg["paths"]:
         url = urllib.parse.urljoin(origin + "/", path.lstrip("/"))
-        if _webauth_host(url) != origin_host:
+        if _webauth_host(url) != origin_host or not _web_url(url):
             continue
         base_status, _b, _ = _webauth_send(_webauth_opener()[0], url)
         if base_status not in (401, 403, 302, 303):      # only a DENIED baseline can be bypassed
@@ -5575,6 +5673,9 @@ def webauth_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
     # login URL; refuse a login URL on a different host so the rail still covers
     # where it actually connects (a SQUAWK_WEBAUTH_LOGIN pointing off-target would
     # otherwise reach a host nothing cleared).
+    why = _scheme_refusal(cfg["login"]) or (cfg["base"] and _scheme_refusal(cfg["base"]))
+    if why:
+        return (json.dumps({"login": cfg["login"]}), "error", why)
     if cfg["base"] and _webauth_host(cfg["login"]) != _webauth_host(cfg["base"]):
         return (json.dumps({"login": cfg["login"], "base": cfg["base"]}), "error",
                 "SQUAWK_WEBAUTH_LOGIN host (%s) is not the --target host (%s); the "
@@ -5617,7 +5718,8 @@ def webauth_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
         findings.extend(result)
     return json.dumps({"login": cfg["login"], "logins": logins,
                        "identities": list(live), "checks": ran, "errors": errors,
-                       "tested": len(ran), "findings": findings})
+                       "tested": len(ran), "findings": findings,
+                       **_tls_field(cfg["login"], cfg["base"])})
 
 
 __all__ = [
@@ -5662,134 +5764,11 @@ __all__ = [
     'SELF_SERVICE_ACTIONS',
     'SET_OPERATOR_PREFIXES',
     'SOURCE_ARN_KEY',
+    'TLS_UNVERIFIED',
     'UNSETTLED_MARKER',
     'WEBAUTH_ENV',
-    '_ACCOUNT_IN_ARN',
-    '_AUTHZ_MARKER',
-    '_CALLS',
-    '_KNOWN_APPS',
-    '_NMAP_WEB',
-    '_WEBAUTH_CHECKS',
-    '_WEBAUTH_COMMON_SECRETS',
-    '_WEBAUTH_HIDDEN_INPUT',
-    '_WEBAUTH_INPUT_NAME',
-    '_WEBAUTH_INPUT_VALUE',
-    '_WEBAUTH_SPOOF_HEADERS',
+    'WEB_SCHEMES',
     'PolicyRead',
-    '_CallCounter',
-    '_access_analyzer',
-    '_account_block_beside',
-    '_affirmed',
-    '_analyzer_findings',
-    '_api_stages',
-    '_as_policy_doc',
-    '_audit_evidence',
-    '_audit_freshness',
-    '_audit_integrity',
-    '_audit_logging',
-    '_audit_mcp',
-    '_audit_privilege',
-    '_audit_skill_md',
-    '_audit_time',
-    '_audit_trail',
-    '_authz_body',
-    '_authz_dummy',
-    '_authz_headers',
-    '_authz_req',
-    '_authz_resolve',
-    '_authz_resources',
-    '_aws_json',
-    '_aws_json_env',
-    '_brief',
-    '_broad_reasons',
-    '_bucket_facts',
-    '_budget',
-    '_check_header_trust_authz',
-    '_check_login_user_enumeration',
-    '_check_session_cookie_flags',
-    '_check_unauthenticated_access',
-    '_check_weak_session_key',
-    '_chk',
-    '_cloudtrail',
-    '_cognito_reach',
-    '_condition_keys',
-    '_condition_map',
-    '_condition_values',
-    '_config',
-    '_databases',
-    '_distributions',
-    '_ecs_services',
-    '_eks_clusters',
-    '_enabled_regions',
-    '_escalation_matches',
-    '_escalation_reasons',
-    '_everything_arn',
-    '_excludes_escalation',
-    '_federated_reach',
-    '_federation_kind',
-    '_federation_scope',
-    '_flask_session_key_matches',
-    '_frontmatter',
-    '_function_url',
-    '_garak_bin',
-    '_garak_probes',
-    '_garak_request_timeout',
-    '_garak_timeout',
-    '_github_sub_scope',
-    '_guardduty',
-    '_hit',
-    '_http_apis',
-    '_http_probe',
-    '_in_git_worktree',
-    '_inside_the_organization',
-    '_inspector',
-    '_is_negated',
-    '_is_policy_variable',
-    '_keep',
-    '_lambda_functions',
-    '_load_balancers',
-    '_mask_account_ids',
-    '_named_outsiders',
-    '_named_targets',
-    '_nmap_web_ports',
-    '_only_own_user',
-    '_operator_sense',
-    '_org_accounts',
-    '_outside_account',
-    '_partial',
-    '_partial_regions',
-    '_password_policy',
-    '_pins',
-    '_policy_backed',
-    '_policy_docs_by_arn',
-    '_policy_is_broad',
-    '_port_open',
-    '_principal_reasons',
-    '_principal_values',
-    '_profile_accounts',
-    '_profile_role',
-    '_project',
-    '_public_policy_reasons',
-    '_ran_out',
-    '_read_policy_document',
-    '_read_text',
-    '_rest_apis',
-    '_role_breadth',
-    '_root_account',
-    '_s3_account_block',
-    '_securityhub',
-    '_string_values',
-    '_unique',
-    '_user_credentials',
-    '_webauth_config',
-    '_webauth_cookie_names',
-    '_webauth_cookie_sent',
-    '_webauth_form_hidden',
-    '_webauth_host',
-    '_webauth_login',
-    '_webauth_opener',
-    '_webauth_send',
-    '_who_a_condition_names',
     'ai_garak_probe',
     'ai_garak_rest_config',
     'authz_probe',

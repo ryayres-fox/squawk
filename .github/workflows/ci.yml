@@ -31,6 +31,20 @@ env:
   # accepts it, so the type checker reasons about the floor the code claims
   # while running under the 3.11 interpreter.
   MYPY_VERSION: "1.20.2"
+  # Test-only: Hypothesis generates workflow files, and PyYAML is the real
+  # parser the workflow text scan is checked against (tests/test_yaml_oracle.py).
+  # Squawk itself stays stdlib only. Under CI the oracle fails, not skips, when
+  # either is missing. PyYAML 6.0.3 is the newest release that installs on 3.9.
+  HYPOTHESIS_VERSION: "6.131.0"
+  PYYAML_VERSION: "6.0.3"
+  # Coverage, report-only, on the 3.11 job: the table prints each module's
+  # covered share and its missing lines, so a module the suite barely reaches
+  # is seen in the log. baselines.py sat at 18% with nothing showing it. There
+  # is no threshold; a number is read, not gated. It counts code the tests run
+  # in this process: a module driven through a subprocess (the CLI, the
+  # server) reads low here and is exercised by live-check and smoke-test.
+  PYTEST_COV_VERSION: "7.1.0"
+  COVERAGE_VERSION: "7.18.0"
 
 jobs:
   tests:
@@ -46,12 +60,19 @@ jobs:
         with: { persist-credentials: false }
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with: { python-version: "3.11" }
-      - run: pip install "pytest==${PYTEST_VERSION}" "ruff==${RUFF_VERSION}" "mypy==${MYPY_VERSION}"
+      - run: pip install "pytest==${PYTEST_VERSION}" "ruff==${RUFF_VERSION}" "mypy==${MYPY_VERSION}" "hypothesis==${HYPOTHESIS_VERSION}" "pyyaml==${PYYAML_VERSION}" "pytest-cov==${PYTEST_COV_VERSION}" "coverage==${COVERAGE_VERSION}"
       - run: ruff check .
       # A type checker that runs and is ignored is a control in source that is
       # not enforced. This step fails the build on any error.
       - run: mypy --python-version 3.9 --ignore-missing-imports squawk
-      - run: pytest -q
+      - run: pytest -q --cov=squawk --cov-report=term-missing
+      # The real server and the real CLI, not functions under test. live-check
+      # starts the daemon, fetches every route the handler names plus the
+      # report links a session gives, and fails on a wrong status, a traceback
+      # or a card that clips at 1000px or wider; smoke-test runs the app end to
+      # end, skipping any scanner that is not installed.
+      - run: python dev/live-check.py --runs 2
+      - run: bash dev/smoke-test.sh
 
       # Squawk targets Python 3.9 so it stands up on a bare machine's system
       # Python. The suite above runs on 3.11, which would not notice a
@@ -72,7 +93,7 @@ jobs:
       - name: Squawk runs under its stated floor (Python 3.9)
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with: { python-version: "3.9" }
-      - run: pip install "pytest==${PYTEST_39_VERSION}"
+      - run: pip install "pytest==${PYTEST_39_VERSION}" "hypothesis==${HYPOTHESIS_VERSION}" "pyyaml==${PYYAML_VERSION}"
       - run: |
           python -V
           python -c "import sys; assert sys.version_info[:2] == (3, 9), sys.version"

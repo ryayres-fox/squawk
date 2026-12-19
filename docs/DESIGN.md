@@ -10,7 +10,7 @@ evidence-first, read-only, single-operator security instrument) and who it is fo
 (one person with no team and no enterprise stack).
 The visual language borrows from instrument panels the audience already trusts:
 Wiz and Tenable for security density, Splunk for evidence tables, Lightroom for a
-calm dark workspace, Claude and Brave for restraint.
+calm dark workspace, Brave for restraint.
 
 ---
 

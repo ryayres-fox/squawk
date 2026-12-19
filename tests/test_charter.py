@@ -264,7 +264,7 @@ class TestSilenceIsNotClean:
 
     def test_a_run_that_could_not_look_is_incomplete_and_squawks(self, tmp_path, monkeypatch):
         root, man = self._run_with_nothing_installed(tmp_path, monkeypatch)
-        assert squawk._run_incomplete(man)
+        assert squawk.analysis._run_incomplete(man)
         raised = squawk.squawk_check(root, man)
         codes = [r["code"] for r in raised]
         assert "7600" in codes, "nothing ran and nothing squawked: %s" % raised
@@ -303,7 +303,7 @@ class TestSilenceIsNotClean:
             with open(os.path.join(d, name), "w") as fh:
                 json.dump(obj, fh)
         loaded = squawk.list_runs(root)[0]
-        assert squawk._run_incomplete(loaded)
+        assert squawk.analysis._run_incomplete(loaded)
         assert any(r["code"] == "7600" for r in squawk.squawk_check(root, loaded))
 
     def test_the_scan_tile_promise_matches_the_ledger(self, tmp_path, monkeypatch):
@@ -490,14 +490,14 @@ class TestThreeStates:
         assert "ok" in seen, "no check can pass, so passing is untested"
 
     def test_unknown_becomes_a_finding_not_a_silence(self):
-        raw = json.dumps({"checks": [squawk._chk(
+        raw = json.dumps({"checks": [squawk.probes._chk(
             "probe", "time", "unknown", "medium", "Not determined", "no tool")]})
         out = squawk.norm_selfaudit(raw, "")
         assert len(out) == 1
         assert out[0].detail["status"] == "unknown"
 
     def test_a_passing_check_never_becomes_a_finding(self):
-        raw = json.dumps({"checks": [squawk._chk(
+        raw = json.dumps({"checks": [squawk.probes._chk(
             "probe", "time", "ok", "info", "Fine", "d")]})
         assert squawk.norm_selfaudit(raw, "") == []
 
@@ -589,15 +589,18 @@ class TestUnreadableIsNotClean:
     """I14. A report we cannot read must not be reported as a clean scan."""
 
     def test_the_stage_verdict_changes_when_a_report_drifts(self, tmp_path):
-        """The unit check is in test_squawk.py. This asserts the wiring: that a
+        """The unit check is in test_scanners.py. This asserts the wiring: that a
         drifted report actually reaches the ledger as an error rather than as
-        'ok, 0 finding(s)', which is the whole point."""
+        'ok, 0 finding(s)', which is the whole point.
+
+        A stage runs one of two paths, and each is a function of its own: an
+        internal probe in `_run_internal_stage`, a scanner's report in
+        `_stage_verdict`. Each must consult the drift check."""
         import inspect
-        src = inspect.getsource(squawk._run_one_stage)
-        assert "report_unreadable" in src, \
-            "drift detection is defined but never consulted by the runner"
-        assert src.count("report_unreadable") >= 2, \
-            "only one of the two stage paths consults it"
+        for path in (squawk.engine._run_internal_stage, squawk.engine._stage_verdict):
+            src = inspect.getsource(path)
+            assert "report_unreadable" in src, \
+                "drift detection is never consulted by %s" % path.__name__
 
     def test_a_drifted_report_yields_no_findings_and_a_reason(self):
         raw = '{"results":[{"Vulnerabilities":[{"VulnerabilityID":"CVE-1"}]}]}'
@@ -674,12 +677,12 @@ class TestZeroOverEmptyIsNotClean:
         assert row.status == "ok", row.detail
 
     def test_empty_denominator_is_a_gap(self):
-        status, _d, _c = squawk._apply_coverage(
+        status, _d, _c = squawk.engine._apply_coverage(
             "semgrep", '{"paths":{"scanned":[]},"errors":[]}', [], "ok", "0")
         assert status == "gap"
 
     def test_a_tool_without_coverage_is_not_gated(self):
-        status, _d, cov = squawk._apply_coverage("gitleaks", "[]", [], "ok", "0")
+        status, _d, cov = squawk.engine._apply_coverage("gitleaks", "[]", [], "ok", "0")
         assert status == "ok" and cov.examined is None
 
     def test_every_coverage_extractor_returns_the_type(self):
@@ -1293,12 +1296,12 @@ class TestEveryNumberExpandsToItsMembers:
 # build.
 #
 # What this replaces: six tests that read the SOURCE with regular expressions
-# -- one in this file and five in test_squawk.py, each with its own pattern
-# and its own slice of the module. Between them they missed calls built inline
-# at a call site, they went stale silently when a service was added, and none
-# of them could see an argument that was appended at run time. A pattern that
-# has to be kept current is a control that decays; running the stages and
-# reading what they built cannot.
+# -- one in this file and five in the single test file the suite was then,
+# each with its own pattern and its own slice of the module. Between them they
+# missed calls built inline at a call site, they went stale silently when a
+# service was added, and none of them could see an argument that was appended
+# at run time. A pattern that has to be kept current is a control that decays;
+# running the stages and reading what they built cannot.
 # --------------------------------------------------------------------------- #
 
 _ACCT = "000000000000"
@@ -2221,7 +2224,10 @@ class TestTheProjectSaysWhereItRunsAndWhatItCites:
 
     # The modules that are allowed to carry one, and the reason the README
     # gives for each.
-    POSIX_MODULES = ("core.py", "installer.py", "probes.py")
+    # `proc.py` holds the process-group kill (`os.killpg`, `SIGKILL`), moved
+    # from `core.py` with the rest of the process code; `core.py` keeps the
+    # `fcntl` lock.
+    POSIX_MODULES = ("core.py", "installer.py", "probes.py", "proc.py")
 
     #: `public/` holds the few files that are a different document in the
     #: published tree -- its changelog, its lint configuration, its workflow.
@@ -2867,3 +2873,100 @@ class TestTheReadmeNamesTheCoverageSourcesThatExist:
 
     def test_there_is_a_sentence_to_read(self):
         assert len(self._sentence().split()) > 20
+
+
+class TestTheContributingGateIsCI:
+    """CONTRIBUTING's gate block says it is the set the CI workflow runs, at
+    the versions it pins. Nothing held the two to each other, so a pin bumped
+    in the workflow left the block naming the old one, and a contributor's
+    green gate checked something else.
+
+    The workflow is read with PyYAML, the real parser, test-only. Missing, it
+    skips on a workstation and is an error under CI, as the YAML oracle does.
+    """
+
+    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def _yaml(self):
+        try:
+            import yaml
+        except ImportError:
+            if os.environ.get("CI"):
+                raise
+            pytest.skip("PyYAML is test-only; not installed here")
+        return yaml
+
+    def _workflow(self):
+        """The public CI workflow: the overlay copy in this tree, or the file
+        itself in the published one."""
+        for rel in ("public/.github/workflows/ci.yml", ".github/workflows/ci.yml"):
+            path = os.path.join(self.ROOT, rel)
+            if os.path.isfile(path):
+                with io.open(path, encoding="utf-8") as fh:
+                    return self._yaml().safe_load(fh)
+        raise AssertionError("no ci.yml in either place")
+
+    @staticmethod
+    def _command(line):
+        """A command with its interpreter prefix dropped, so `python3 -m
+        pytest -q` and `pytest -q` compare as the same step."""
+        for prefix in ("python3 -m ", "python -m ", "python3 ", "python "):
+            if line.startswith(prefix):
+                return line[len(prefix):]
+        return line
+
+    @staticmethod
+    def _pins(line):
+        return dict(re.findall(r'"?([A-Za-z0-9_.-]+)==([^\s"]+)"?', line))
+
+    def _ci(self):
+        """(pins, commands) of the main job's steps on 3.11: everything after
+        its first setup-python and before the second."""
+        wf = self._workflow()
+        steps = wf["jobs"]["tests"]["steps"]
+        setups = [i for i, s in enumerate(steps)
+                  if str(s.get("uses", "")).startswith("actions/setup-python@")]
+        assert len(setups) >= 2, "the workflow's shape changed; re-read this test"
+        runs = [s["run"].strip() for s in steps[setups[0] + 1:setups[1]] if "run" in s]
+        installs = [r for r in runs if r.startswith("pip install")]
+        assert len(installs) == 1, installs
+        pins = {k: re.sub(r"\$\{(\w+)\}", lambda m: str(wf["env"][m.group(1)]), v)
+                for k, v in self._pins(installs[0]).items()}
+        return pins, [self._command(r) for r in runs if r not in installs]
+
+    def _contributing(self):
+        """(pins, commands) from the bash block under "## The gate"."""
+        body = self._read_contributing()
+        start = body.index("## The gate")
+        block = body[body.index("```bash\n", start) + 8:]
+        block = block[:block.index("```")]
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        installs = [ln for ln in lines if " pip install " in ln]
+        assert len(installs) == 1, installs
+        cmds = [self._command(ln) for ln in lines
+                if ln not in installs and not ln.startswith("python3 -m venv")]
+        return self._pins(installs[0]), cmds
+
+    def _read_contributing(self):
+        with io.open(os.path.join(self.ROOT, "CONTRIBUTING.md"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_the_pins_match(self):
+        ci_pins, _cmds = self._ci()
+        doc_pins, _cmds = self._contributing()
+        assert doc_pins == ci_pins, (doc_pins, ci_pins)
+
+    def test_the_commands_match_in_order(self):
+        _pins, ci_cmds = self._ci()
+        _pins, doc_cmds = self._contributing()
+        assert doc_cmds == ci_cmds, (doc_cmds, ci_cmds)
+
+    def test_the_block_says_what_ci_runs_that_it_does_not(self):
+        """CI also runs the suite under Python 3.9. The block does not, so the
+        text says so rather than claim to be all of it."""
+        body = self._read_contributing()
+        gate = body[body.index("## The gate"):body.index("## Habits the code keeps")]
+        assert "Python 3.9" in gate and "floor" in gate
+        floor_pytest = str(self._workflow()["env"]["PYTEST_39_VERSION"])
+        assert "pytest %s" % floor_pytest in gate, \
+            "the floor's pytest is %s in ci.yml" % floor_pytest
