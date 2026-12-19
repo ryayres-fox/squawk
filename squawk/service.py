@@ -21,22 +21,21 @@ from squawk.core import (
     ENTRY_PATH,
     LOG,
     SERVE_LOG,
-    STOP_REQUESTED,
     __version__,
     _report,
-    env,
+    build_id,
     evidence_writable,
     resolve_repo,
-    run_cmd,
-    terminate_children,
     tool_path,
+    version_text,
 )
 from squawk.evidence import list_runs, record_aborted_run, record_aborted_runs
+from squawk.proc import STOP_REQUESTED, env, run_cmd, terminate_children
 from squawk.runtime import (
-    JOBS,
     _alive,
     _drain_jobs,
     _pid_path,
+    all_jobs,
     read_pid_file,
     remove_pid_file,
     write_pid_file,
@@ -113,8 +112,14 @@ def cmd_status(root: str) -> int:
             print(note)
         return 2
     url = str(rec.get("url", ""))
+    if not url.startswith("http://"):
+        # The server writes `http://<host>:<port>/` here. Anything else is not
+        # its record, and urllib would open a `file:` URL as readily.
+        print("The pid file names %r, not the server's http:// URL; not opening it."
+              % url)
+        return 2
     try:
-        with urllib.request.urlopen(url + "healthz", timeout=3) as resp:
+        with urllib.request.urlopen(url + "healthz", timeout=3) as resp:  # noqa: S310 -- http:// only, checked above
             health = _report(resp.read().decode("utf-8", "replace"), dict)
     except (OSError, ValueError) as exc:
         print("Process %d is alive but %shealthz is not answering: %s" % (pid, url, exc))
@@ -391,12 +396,12 @@ def serve_web(args: argparse.Namespace) -> int:
     shown = "[::1]" if host == "::1" else host
     url = "http://%s:%d/" % (shown, port)
     LOG.info("server start: version=%s url=%s evidence=%s repo=%s pid=%d",
-             __version__, url, root, repo or "-", os.getpid())
+             version_text(), url, root, repo or "-", os.getpid())
     started_at = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     write_pid_file(root, {"pid": os.getpid(), "host": host, "port": port, "url": url,
-                          "started_at": started_at, "version": __version__,
+                          "started_at": started_at, "version": __version__, "build": build_id(),
                           "evidence": root, "log": getattr(LOG, "_squawk_path", None)})
-    print("Squawk %s is up." % __version__)
+    print("Squawk %s is up." % version_text())
     print("  URL      : %s" % url)
     print("  Evidence : %s" % root)
     print("  Repo     : %s" % (repo or "none resolved (pick a target on the Scan page)"))
@@ -447,7 +452,7 @@ def serve_web(args: argparse.Namespace) -> int:
                 print("  STOPPED scanner pid=%s BUT container %s is still running: %s"
                       % (rec["pid"], rec["container"], rec["detail"]))
         _drain_jobs(3.0)               # let the job threads write their abort records
-        for job in list(JOBS.values()):
+        for job in all_jobs():
             if job.status == "running" and job.run_dir:
                 if record_aborted_run(job.run_dir, "server stopped mid-run"):
                     print("  run %s was in progress; recorded as aborted"
@@ -461,9 +466,6 @@ def serve_web(args: argparse.Namespace) -> int:
 
 __all__ = [
     'STOP_WAIT_SECONDS',
-    '_service_note',
-    '_service_state',
-    '_systemd_present',
     'cmd_install_service',
     'cmd_status',
     'cmd_stop',

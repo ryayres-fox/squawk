@@ -13,6 +13,13 @@ ignore = [
   "S101",  # assert is the point of a test file
 ]
 
+[lint.isort]
+# squawk's test-only helper module (tests/workflow_shapes.py), imported by the
+# suites beside it. Named here so both trees sort it the same way: in the
+# public tree `squawk` is first-party and this file would otherwise read as
+# third-party, which no single import order satisfies in both configs.
+known-local-folder = ["workflow_shapes", "support"]
+
 [lint.per-file-ignores]
 "**/test_*.py" = ["S105", "S106"]  # fixtures name tokens that are not secrets
 
@@ -21,12 +28,38 @@ ignore = [
 # `Optional[X]` to `X | None`, PEP 604 syntax that parses on 3.9 and raises
 # when the annotation is evaluated, and UP036 flags the intentional 3.9 guard.
 #
-# S603/S607: running the installed scanners as fixed-argument subprocesses,
-# with no shell, is the entire purpose of the tool.
-#
-# S310/S323: the recon probe makes deliberate http/https requests — scheme
-# constrained to those two — to deliberately-vulnerable test targets that use
-# self-signed certificates. An unverified TLS context is required to reach
-# them, and sending that traffic is the point.
-"*.py" = ["UP", "S603", "S607", "S310", "S323"]
-"squawk/*.py" = ["UP", "S603", "S607", "S310", "S323"]
+# S603/S607 are excepted for `proc.py` alone in the package: it is where Squawk
+# runs its scanners (fixed argument lists, no shell, a process group). A
+# subprocess call anywhere else in the package fails lint, or carries a
+# one-line noqa with its reason beside it. The tests and the lab scripts run the
+# real CLI, server and scanners, so they keep the exception. Each path is named:
+# `*.py` matched every file in the tree, so a subprocess call in any module
+# passed.
+"squawk.py" = ["UP"]
+"squawk-dashboard.py" = ["UP"]
+"squawk/*.py" = ["UP"]
+"squawk/proc.py" = ["S603", "S607"]
+"tests/*.py" = ["UP", "S603", "S607"]
+"dev/*.py" = ["UP", "S603", "S607"]
+
+# S310/S323 for the probes only: they send http/https requests to test targets
+# that carry self-signed certificates, so an unverified TLS context is required
+# to reach them. Every request checks its URL is http(s) first (`_web_url`), and
+# the stage line says "TLS not verified" when an https request was sent. A URL
+# open anywhere else in the package fails lint, or carries a one-line noqa with
+# its reason (feeds.py: https only; service.py: the server's own http:// URL).
+"squawk/probes.py" = ["S310", "S323"]
+# S310 in the suite and the field checks: each opens the loopback server or lab
+# target it started or was pointed at, with a URL it built. Named one by one so
+# a new file that opens URLs is linted, not waved through.
+"tests/support.py" = ["S310"]
+"tests/test_analysis.py" = ["S310"]
+"tests/test_core.py" = ["S310"]
+"tests/test_evidence.py" = ["S310"]
+"tests/test_report.py" = ["S310"]
+"tests/test_service.py" = ["S310"]
+"tests/test_stages.py" = ["S310"]
+"tests/test_web.py" = ["S310"]
+"dev/live-check.py" = ["S310"]
+"dev/kali-check.py" = ["S310"]
+"dev/lab-targets.py" = ["S310"]

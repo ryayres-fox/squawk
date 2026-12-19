@@ -14,6 +14,19 @@ cp -R "$HERE/squawk" "$STAGE/app/"
 cp "$HERE/install-tools.sh" "$STAGE/app/squawk/"
 find "$STAGE/app" -name __pycache__ -type d -prune -exec rm -rf {} +
 
+# Which commit this is. Two builds can carry one version number: a UI running
+# the 0.14.1 release and a CLI running main three PRs later both said "0.14.1". The archive carries its commit, and
+# `--version`, the UI and every run's manifest say it (squawk.core.build_id).
+# A package with uncommitted changes is marked; a build outside git says so.
+if commit=$(git -C "$HERE" rev-parse --short=12 HEAD 2>/dev/null); then
+  if [ -n "$(git -C "$HERE" status --porcelain -- squawk)" ]; then
+    commit="$commit-modified"
+  fi
+else
+  commit="unknown (built outside git)"
+fi
+printf '%s\n' "$commit" > "$STAGE/app/squawk/BUILD"
+
 # Our own entry point, not zipapp's `-m` one. The generated form is
 #     import squawk.cli
 #     squawk.cli.main()

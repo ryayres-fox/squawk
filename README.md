@@ -125,13 +125,21 @@ scanned readable by any other local user. Both are owner-only now.
 `~/scan-evidence/installs/<stamp>-update/`, alongside the installer's full
 transcript. It reports what moved, what did not, and what is still absent; the
 dependency tree behind each pipx-managed scanner, because `semgrep 1.2.3` does
-not tell you what came with it; the digest of each container image, because a
-tag is not an identity; and the sha256 of every vendor installer fetched over
-the network before it runs as root.
+not tell you what came with it; the digest of each container image; and the
+sha256 of every release download.
 
-That last one is not a safety guarantee. Hashing a script you are about to run
-as root does not make it safe. It makes the thing that ran identifiable
-afterwards, so a change between two runs is visible rather than invisible.
+### Pinned versions
+
+Every scanner the installer fetches is pinned in one table at the top of
+`install-tools.sh`: the eight release binaries by version and by the sha256 of
+each platform's asset, the five pipx scanners by version, and the ZAP image by
+digest. A download whose sha256 is not the pinned one is refused and nothing is
+installed. `--install` fetches what is missing at its pin and names a tool that
+is present at another version; `--update` moves such a tool to its pin. Nothing
+fetches "latest", and no vendor script runs as root. Two limits: the pipx pins
+fix the scanner, not its dependencies; and the vulnerability databases and
+nuclei's templates are data that every update refreshes. Moving a pin is a
+reviewed change to that table (CONTRIBUTING.md).
 
 A failed step now exits non-zero. A half-finished update that reports success is
 the same silent-clean problem the rest of the tool exists to avoid.
@@ -319,10 +327,10 @@ script serves **apt** (Debian, Kali, Ubuntu), **dnf** and **yum** (Fedora, RHEL,
 Rocky, Alma), **apk** (Alpine), **pacman** (Arch), **zypper** (openSUSE) and
 **brew** (macOS). Distribution knowledge is confined to one table and one
 dispatch; everything after it is shared. The heavy tools need no package manager
-at all — syft, grype, trivy and trufflehog come from vendor installers, semgrep, bandit,
-checkov and zizmor from pipx, and hadolint and dockle as release downloads checked
-against the checksum file each release publishes — so most of the toolbench
-lands even on a system it does not recognise.
+at all — syft, grype, trivy, trufflehog, hadolint, osv-scanner, dockle and
+nuclei come from their GitHub releases, and semgrep, bandit, checkov, zizmor and
+schemathesis from pipx, each at a pinned version (above) — so most of the
+toolbench lands even on a system it does not recognise.
 
 `./install-tools.sh --detect` reports what it would do on the current machine
 and changes nothing. The answer to "what will this do to my system" should not
@@ -346,6 +354,51 @@ have no systemd, which makes them a hostile environment for an installer — thr
 conditions that each broke the original script. What they cannot test is the
 systemd side: `clock-sync` and `journal-persistent` answer *not determined*
 there, and only a real VM makes them answer properly.
+
+## Environment variables
+
+Every `SQUAWK_*` name Squawk reads. A test holds this table to the source: a
+name read and not listed here fails it, and so do a row for a name nothing
+reads and a wrong cell in the second column. That column says whether the old
+`TOWER_<name>` spelling is also read, from before the rename. A secret is a
+credential or a key: load it from a file only you can read, not by typing it
+on a command line, where shell history keeps it.
+
+| Name | Also `TOWER_` | Secret | What it does |
+| --- | --- | --- | --- |
+| `SQUAWK_AI_ANSWER_FIELD` | yes | no | The response field garak reads from an AI endpoint (default `answer`). |
+| `SQUAWK_AI_GARAK_CONFIG` | yes | no | A garak config file to use in place of the one Squawk writes. |
+| `SQUAWK_AI_GARAK_PROBES` | yes | no | Comma-separated garak probes to run in place of the default four families. |
+| `SQUAWK_AI_GARAK_REQUEST_TIMEOUT` | yes | no | Seconds garak waits for one response (default 60). |
+| `SQUAWK_AI_GARAK_TIMEOUT` | yes | no | Seconds a garak run may take (default 90 minutes). |
+| `SQUAWK_AI_INPUT_FIELD` | yes | no | The request field garak puts the prompt in (default `prompt`). |
+| `SQUAWK_AUTHZ_A` | no | yes | Identity A for the object-authorization probe: `Name: value` headers, comma-separated. |
+| `SQUAWK_AUTHZ_B` | no | yes | Identity B for the same probe. |
+| `SQUAWK_AWS_IMDS` | yes | no | `1` lets the `aws` CLI use the instance-metadata address, the machine's own role. Unset, Squawk turns it off for every `aws` it starts. |
+| `SQUAWK_CLOUD_ACK` | yes | no | `1` acknowledges that a cloud run reads a live AWS account. Without it a cloud run is refused. |
+| `SQUAWK_CLOUD_PROFILES_ACK` | yes | no | `1` lets the profile probe ask every local AWS CLI profile who it is. That can assume roles and run `credential_process` commands. |
+| `SQUAWK_DAST_ACK` | yes | no | `1` allows a DAST run at a public address. Without it only private, loopback and link-local addresses are allowed. |
+| `SQUAWK_EDITOR` | no | no | The editor for a hand-written note (then `EDITOR`, then `vi`). |
+| `SQUAWK_EVIDENCE` | yes | no | The evidence root when `--evidence` is not given. |
+| `SQUAWK_GARAK_BIN` | yes | no | The garak executable, for an install that is not on `PATH`. |
+| `SQUAWK_GH_REPO` | yes | no | The GitHub repository (`owner/name`) for baselines when `--gh-repo` is not given. |
+| `SQUAWK_INSTALL_FACTS` | no | no | Set by Squawk for `install-tools.sh`: the file the installer writes what it fetched to. Do not set it yourself. |
+| `SQUAWK_NVD_API_KEY` | no | yes | An NVD API key. Without it, NVD requests are spaced out. |
+| `SQUAWK_PROFILE` | yes | no | The `squawk.toml` to run under when `--profile` is not given. |
+| `SQUAWK_REPO` | yes | no | The repository to scan when `--repo` is not given. |
+| `SQUAWK_SCAN_ROOTS` | yes | no | Colon-separated directories the web target picker may browse (default: your home directory). |
+| `SQUAWK_USER` | no | no | The name recorded on a decision (default: the login user). |
+| `SQUAWK_WEBAUTH_A` | no | yes | Identity A for the authenticated web probe, as `user:pass`. Required for that probe. |
+| `SQUAWK_WEBAUTH_B` | no | yes | Identity B, as `user:pass`, kept for cross-user checks. |
+| `SQUAWK_WEBAUTH_CHECKS` | no | no | Comma-separated webauth checks to run (default: all). |
+| `SQUAWK_WEBAUTH_EXTRA` | no | no | Extra login-form fields as `k=v,k=v`, such as a CSRF token. |
+| `SQUAWK_WEBAUTH_FIELDS` | no | no | The user and password field names (default `username,password`). |
+| `SQUAWK_WEBAUTH_LOGIN` | no | no | A full login URL. It must be on the same host as `--target`. |
+| `SQUAWK_WEBAUTH_METHOD` | no | no | `POST` (default) or `GET` for the login. |
+| `SQUAWK_WEBAUTH_PATH` | no | no | The login path on the target (default `/login`). |
+| `SQUAWK_WEBAUTH_PATHS` | no | no | Comma-separated relative paths that only a logged-in user can reach. |
+| `SQUAWK_WEBAUTH_SECRET_FILE` | no | no | A file of candidate session-signing keys, one per line. |
+| `SQUAWK_WEBAUTH_SECRETS` | no | yes | Comma-separated candidate session-signing keys. |
 
 ## Reporting something, and what is maintained
 
@@ -425,6 +478,7 @@ each imports only from the ones above it:
 
 | Module | What it holds |
 |---|---|
+| `proc` | running other programs: the scanner subprocess, the children Squawk started and how they are stopped (containers too), and the environment each child gets |
 | `core` | constants, logging, the finding model, the small helpers everything uses |
 | `probes` | Squawk's own in-process probes: target recon, the skill audit, the host self-audit |
 | `scanners` | reading each scanner's output: report shapes, coverage extractors, normalizers |

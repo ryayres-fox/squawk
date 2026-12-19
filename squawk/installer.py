@@ -11,19 +11,12 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from squawk.core import (
-    APP_DIR,
-    INSTALL_DIRNAME,
-    LOG,
-    SCANNERS,
-    SUPPORTING,
-    run_cmd,
-    tool_path,
-    vuln_db_ages,
-)
+from squawk.core import APP_DIR, INSTALL_DIRNAME, LOG, SCANNERS, SUPPORTING, tool_path, vuln_db_ages
+from squawk.proc import run_cmd
+from squawk.stages import ZAP_IMAGE
 
-# Images Squawk pulls and then runs. Recorded by digest, because a tag moves.
-KNOWN_IMAGES = ("ghcr.io/zaproxy/zaproxy:stable",)
+# Images Squawk pulls and then runs, each pinned by digest.
+KNOWN_IMAGES = (ZAP_IMAGE,)
 
 
 def _first_line(text: str) -> str:
@@ -40,6 +33,30 @@ def _binary_version(binary: str, args: Tuple[str, ...]) -> Optional[str]:
         return None
     _code, out, err = run_cmd([path, *args], None, 30)
     return _first_line(out or err) or "(installed, version not reported)"
+
+
+def _pipx_venvs_dir() -> str:
+    """Where pipx keeps its venvs, by its own account, or "" if it will not say."""
+    code, out, _e = run_cmd(["pipx", "environment", "--value", "PIPX_LOCAL_VENVS"], None, 30)
+    return (out or "").strip() if code == 0 else ""
+
+
+def _venv_python(venvs_dir: str, name: str, created: Optional[str]) -> str:
+    """The Python a pipx venv runs now, from its own interpreter.
+
+    pipx's metadata `python_version` is the Python the venv was created with.
+    A venv links the system interpreter, so an OS upgrade moves it while the
+    metadata stays: the update record said 3.14.6 for venvs running 3.14.10
+    (fixed 2026-12-17), and a CVE in the interpreter would have been
+    judged against the wrong one. Where the interpreter cannot be asked, this
+    says so rather than passing the creation version off as the running one."""
+    if venvs_dir:
+        code, out, err = run_cmd([os.path.join(venvs_dir, name, "bin", "python"),
+                                  "--version"], None, 30)
+        said = (out or err or "").strip()
+        if code == 0 and said:
+            return said
+    return "not checked (created with %s)" % (created or "unknown")
 
 
 def pipx_dependencies() -> Dict[str, dict]:
@@ -59,6 +76,7 @@ def pipx_dependencies() -> Dict[str, dict]:
     except json.JSONDecodeError:
         return {}
     result: Dict[str, dict] = {}
+    venvs_dir = _pipx_venvs_dir()
     for name, venv in (data.get("venvs") or {}).items():
         meta = (venv.get("metadata") or {})
         main = (meta.get("main_package") or {})
@@ -68,7 +86,9 @@ def pipx_dependencies() -> Dict[str, dict]:
             pkgs[dep_name] = dep.get("package_version")
         result[name] = {
             "version": main.get("package_version"),
-            "python": meta.get("python_version"),
+            "python": _venv_python(venvs_dir, name, meta.get("python_version")),
+            # what pipx recorded when it made the venv; not what it runs now
+            "python_created": meta.get("python_version"),
             "pip_args": main.get("pip_args") or [],
             "injected": pkgs,
             "dependency_apps": deps,
@@ -92,9 +112,10 @@ def apt_versions(packages: Tuple[str, ...]) -> Dict[str, str]:
 
 
 def image_digests() -> Dict[str, str]:
-    """Digest of each image Squawk runs. A tag is not an identity: `zaproxy:
-    stable` is a different image week to week, and the scan it performs changes
-    with it."""
+    """Digest of each image Squawk runs, or "(not present locally)". The
+    references are pinned by digest, so this records whether the pinned image
+    is here; under the old `zaproxy:stable` tag it was the only record of
+    which image a scan had used."""
     if not tool_path("docker"):
         return {}
     out_map: Dict[str, str] = {}
@@ -258,6 +279,29 @@ def _read_facts(path: str) -> List[dict]:
     return facts
 
 
+def _print_downloads(facts: List[dict]) -> None:
+    """What the installer fetched and what it left off its pin.
+
+    Every download is a release asset held to the sha256 pinned in
+    install-tools.sh; a refused one is listed with the hash it had. This
+    heading used to read "Code fetched from the network and run with sudo",
+    true while syft, grype, trivy and trufflehog came from vendor install
+    scripts; nothing fetched is run any more."""
+    downloads = [f for f in facts if f.get("kind") == "download"]
+    off_pin = [f for f in facts if f.get("kind") == "pin" and not f.get("at_pin")]
+    if downloads:
+        print("\nRelease downloads, each held to its pinned sha256")
+        print("  " + "-" * 68)
+        for d in downloads:
+            print("  %s  %s" % ("ok     " if d.get("ok") else "REFUSED", d.get("url", "?")))
+            print("      sha256 %s" % d.get("sha256", "(not recorded)"))
+    if off_pin:
+        print("\nPresent at another version than the pin (--update moves them)")
+        print("  " + "-" * 68)
+        for f in off_pin:
+            print("  %-12s pinned %s" % (f.get("tool", "?"), f.get("pinned", "?")))
+
+
 def _print_delta(rows: List[dict]) -> None:
     changed = [r for r in rows if r["state"] not in ("unchanged", "absent")]
     print("\nWhat changed")
@@ -393,7 +437,7 @@ def run_installer(mode: str, evidence_root: str, script: str) -> int:
 
     lines: List[str] = []
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,  # noqa: S603 our install-tools.sh
                                 stderr=subprocess.STDOUT, text=True,
                                 env=env_copy)
     except OSError as exc:
@@ -416,15 +460,7 @@ def run_installer(mode: str, evidence_root: str, script: str) -> int:
 
     _print_delta(rows)
 
-    downloads = [f for f in facts if f.get("kind") == "download"]
-    if downloads:
-        print("\nCode fetched from the network and run with sudo")
-        print("  " + "-" * 68)
-        for d in downloads:
-            print("  %s" % d.get("url", "?"))
-            print("      sha256 %s" % d.get("sha256", "(not recorded)"))
-        print("  Recorded so a change in an installer script between runs is "
-              "visible rather than invisible.")
+    _print_downloads(facts)
 
     deps = after.get("pipx") or {}
     if deps:
@@ -497,11 +533,6 @@ __all__ = [
     'APT_TRACKED',
     'INSTALLER_NAME',
     'KNOWN_IMAGES',
-    '_binary_version',
-    '_first_line',
-    '_inventory_delta',
-    '_print_delta',
-    '_read_facts',
     'apt_versions',
     'host_facts',
     'image_digests',

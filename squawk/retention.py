@@ -280,7 +280,6 @@ def human_bytes(n: int) -> str:
 __all__ = [
     'DEFAULT_DROP_DAYS',
     'DEFAULT_TRIM_DAYS',
-    '_size',
     'apply_prune',
     'human_bytes',
     'plan_prune',

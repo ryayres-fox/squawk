@@ -28,11 +28,16 @@ def _fetch_feed(url: str, timeout: int = 90,
     `headers` carries an API key where a source offers one. It rides in a
     header and nowhere else: never on argv, which is visible in the process
     table, and never into a log line or the cache (credential rule 6)."""
-    req = urllib.request.Request(url, headers={"User-Agent": "Squawk-feeds"})
+    if not url.lower().startswith("https://"):
+        # Verified TLS is the rule for a feed, and urllib would also open a
+        # `file:` or plain `http:` URL. Checked here, so the two S310 lines
+        # below are the only URL opens in this module and both are https.
+        return None, "refused: %s is not an https URL" % url
+    req = urllib.request.Request(url, headers={"User-Agent": "Squawk-feeds"})  # noqa: S310 -- https only, checked above
     for key, value in (headers or {}).items():
         req.add_header(key, value)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 -- https only, checked above
             return resp.read(), ""
     except (OSError, ValueError) as exc:
         return None, str(exc)
@@ -276,18 +281,6 @@ __all__ = [
     'NVD_URL',
     'OSV_URL',
     'PRIORITY_TIERS',
-    '_CVSS_ORDER',
-    '_CVSS_WORDS',
-    '_fetch_feed',
-    '_intel_path',
-    '_parse_attack_bundle',
-    '_parse_capec_zip',
-    '_parse_cwe_zip',
-    '_parse_epss',
-    '_parse_kev',
-    '_parse_nvd',
-    '_parse_osv',
-    '_write_json_atomic',
     'cve_of',
     'cvss_words',
     'cwes_of',

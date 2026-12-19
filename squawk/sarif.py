@@ -30,14 +30,6 @@ __all__ = [
     'LEVEL',
     'SARIF_SCHEMA',
     'SARIF_VERSION',
-    '_artifact_location',
-    '_correlation_results',
-    '_driver',
-    '_invocation',
-    '_located',
-    '_result_for',
-    '_rules_for',
-    '_scanner_runs',
     'sarif_document',
 ]
 

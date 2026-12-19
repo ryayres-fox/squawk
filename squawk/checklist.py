@@ -19,12 +19,11 @@ import time
 from typing import Dict, List, Optional, Tuple
 
 from squawk.core import append_chained
-from squawk.decisions import who
+from squawk.decisions import NOTE_CAP, who
 
 #: open = not yet reviewed; pass = done / confirmed; na = not applicable to this
 #: target; fail = looked and it is not ready (a blocker before handover).
 CHECK_STATES = ("open", "pass", "na", "fail")
-NOTE_CAP = 2000
 _LEDGER_VERSION = 2
 
 #: The file an operator drops in the evidence root to replace the default list.
@@ -69,7 +68,7 @@ DEFAULT_CHECKLIST: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
 )
 
 
-def ledger_path(evidence_root: str) -> str:
+def checklist_ledger_path(evidence_root: str) -> str:
     return os.path.join(evidence_root, "checklist", "ledger.jsonl")
 
 
@@ -154,7 +153,7 @@ def record_check(evidence_root: str, engagement: str, item_id: str, status: str,
         "status": status,
         "note": note,
     }
-    append_chained(ledger_path(evidence_root), event)
+    append_chained(checklist_ledger_path(evidence_root), event)
     return event
 
 
@@ -162,7 +161,7 @@ def load_checks(evidence_root: str,
                 problems: Optional[List[str]] = None) -> List[dict]:
     """Every recorded tick, in order. A line that does not parse or is not a
     check is skipped and reported through `problems`, never silently dropped."""
-    path = ledger_path(evidence_root)
+    path = checklist_ledger_path(evidence_root)
     events: List[dict] = []
     try:
         with open(path, encoding="utf-8") as fh:
@@ -358,24 +357,17 @@ def grep_sweep(target: str, area: Optional[str] = None) -> List[Tuple[str, List[
 
 
 __all__ = [
-    "CHECKLIST_FILE",
-    "CHECK_STATES",
-    "DEFAULT_CHECKLIST",
-    "NOTE_CAP",
-    "REVIEW_GREPS",
-    "_GREP_MAX_BYTES",
-    "_GREP_SKIP_DIRS",
-    "_GREP_SKIP_EXT",
-    "_LEDGER_VERSION",
-    "_parse_markdown",
-    "_slug",
-    "checklist_items",
-    "current_checks",
-    "grep_sweep",
-    "ledger_path",
-    "load_checklist",
-    "load_checks",
-    "record_check",
-    "signoff_state",
-    "source_path",
+    'CHECKLIST_FILE',
+    'CHECK_STATES',
+    'DEFAULT_CHECKLIST',
+    'REVIEW_GREPS',
+    'checklist_items',
+    'checklist_ledger_path',
+    'current_checks',
+    'grep_sweep',
+    'load_checklist',
+    'load_checks',
+    'record_check',
+    'signoff_state',
+    'source_path',
 ]

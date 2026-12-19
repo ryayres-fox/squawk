@@ -9,12 +9,16 @@ import logging.handlers
 import os
 import re
 import shutil
-import signal
-import subprocess
 import sys
 import threading
 import time
 from typing import Callable, Dict, List, Mapping, NamedTuple, Optional, Tuple
+
+# The process code (the scanner subprocess, the children registry, stopping
+# them, each child's environment) is `squawk.proc`. Only what
+# this module's own code calls is imported here; other modules import from
+# `squawk.proc`, and a test patches a name where it is looked up.
+from squawk.proc import ask, capture, env, run_cmd
 
 # --------------------------------------------------------------------------- #
 # Constants
@@ -963,7 +967,7 @@ SUPPORTING = {
 
 DB_STALE_DAYS = 7          # vulnerability data is published daily
 STALE_SCAN_DAYS = 7        # the overview's own words: a week with no scan is a gap
-__version__ = "0.14.1"
+__version__ = "0.15.0"
 PID_FILENAME = "squawk.pid"      # under the evidence root; who is serving, where
 SERVE_LOG = "squawk-serve.log"   # stdout/stderr of a background (--daemon) server
 ABORT_SWEEP_AGE = 3 * 3600       # an unfinished run older than this is recorded aborted
@@ -983,6 +987,59 @@ def app_sources() -> List[str]:
     except OSError:
         pass
     return out
+
+
+# Which code this is, beyond the version number. A UI running the 0.14.1
+# release and a CLI running main three PRs later both said "0.14.1": nothing
+# on the screen or in a run said which build made it. The zipapp carries the
+# commit it was built from in this file, written by build-zipapp.sh; a
+# checkout asks git. Anything else says it cannot tell.
+BUILD_FILE = "BUILD"
+_BUILD: List[str] = []    # filled once per process by build_id()
+
+
+def build_id() -> str:
+    """The commit this code was built from, `-modified` when the package had
+    uncommitted changes, or `unknown (why)`. Never empty: a build nobody can
+    name is said to be unknown, not left blank."""
+    if not _BUILD:
+        _BUILD.append(_carried_build() or _git_build(os.path.dirname(
+            os.path.abspath(__file__))))
+    return _BUILD[0]
+
+
+def version_text() -> str:
+    """The version and the build, as `--version`, the UI and a run show it."""
+    return "%s (build %s)" % (__version__, build_id())
+
+
+def _carried_build() -> str:
+    """The build the zipapp carries, or "" when there is no such file."""
+    import pkgutil
+    try:
+        blob = pkgutil.get_data("squawk", BUILD_FILE)
+    except OSError:
+        return ""
+    return (blob or b"").decode("utf-8", "replace").strip()[:80]
+
+
+def _git_build(pkg: str) -> str:
+    """The commit of the git checkout this package is in. Only a checkout
+    whose git tracks this package's own files counts: a copy that sits inside
+    some other repository (a venv in a project, say) is not that commit."""
+    if not shutil.which("git"):
+        return "unknown (no build record, and no git to ask)"
+    code, tracked, _err = ask(["git", "-C", pkg, "ls-files", "--", "core.py"], 10)
+    if code != 0 or tracked.strip() != "core.py":
+        return "unknown (no build record, and git does not track this copy)"
+    code, head, err = ask(["git", "-C", pkg, "rev-parse", "--short=12", "HEAD"], 10)
+    changed = ""
+    if code == 0:
+        code, changed, err = ask(["git", "-C", pkg, "status", "--porcelain", "--", "."], 10)
+    if code != 0 or not head.strip():
+        LOG.warning("could not ask git which build this is: exit %d %s", code, err.strip())
+        return "unknown (git did not answer)"
+    return head.strip() + ("-modified" if changed.strip() else "")
 
 
 # No vulnerability database predates the tools that build them, and none is
@@ -1026,12 +1083,61 @@ def _db_never_built(text: str) -> bool:
     return GO_ZERO_TIME in (text or "")
 
 
-def vuln_db_ages() -> List[Tuple[str, Optional[int], str]]:
+_DbAges = List[Tuple[str, Optional[int], str]]
+
+# How old a database-age reading the findings pages accept, in seconds. Each
+# reading runs `trivy version` and `grype db status`: 823 of the 832 ms a
+# /findings render took, on every render. The age is in days, so a reading
+# five minutes old is the same answer.
+DB_AGES_MAX_AGE = 300.0
+_DbToolsKey = Tuple[Tuple[str, str, float], ...]
+# The last reading: (tools key, when, ages). Empty until the first read.
+_DB_AGES: List[Tuple[_DbToolsKey, float, _DbAges]] = []
+_DB_AGES_LOCK = threading.Lock()
+
+
+def _db_tools_key() -> _DbToolsKey:
+    """Which binary each database tool resolves to, and that binary's mtime.
+    A reading taken with other binaries (a reinstall, a PATH change) is not
+    reused."""
+    key = []
+    for name in ("trivy", "grype", "osv-scanner"):
+        path = tool_path(name) or ""
+        try:
+            mtime = os.path.getmtime(path) if path else 0.0
+        except OSError:
+            mtime = -1.0
+        key.append((name, path, mtime))
+    return tuple(key)
+
+
+def vuln_db_ages(max_age: float = 0.0) -> _DbAges:
     """(tool, age_in_days, detail) for scanners that carry a vulnerability
     database. This is reported rather than assumed because a tool at the right
     version with a month-old database quietly finds fewer CVEs than exist —
-    the same substitution the rest of this tool refuses to make."""
-    out: List[Tuple[str, Optional[int], str]] = []
+    the same substitution the rest of this tool refuses to make.
+
+    With `max_age` above 0 a reading up to that many seconds old is reused,
+    if it was taken with the same tool binaries. The default reads fresh, and
+    every fresh read replaces the kept one, so the doctor and the installer
+    always see the tools as they are now."""
+    key = _db_tools_key()
+    with _DB_AGES_LOCK:
+        kept = list(_DB_AGES)
+    if max_age > 0 and kept:
+        kept_key, at, ages = kept[0]
+        if kept_key == key and 0 <= time.time() - at <= max_age:
+            return list(ages)
+    ages = _read_vuln_db_ages()
+    with _DB_AGES_LOCK:
+        _DB_AGES[:] = [(key, time.time(), list(ages))]
+    return ages
+
+
+def _read_vuln_db_ages() -> _DbAges:
+    """Ask each installed database tool how old its database is. Starts a
+    process per tool."""
+    out: _DbAges = []
     if tool_path("trivy"):
         _c, txt, _e = run_cmd(["trivy", "version", "--format", "json"], None, 30)
         age = _age_days(txt)
@@ -1202,17 +1308,6 @@ def human_seconds(seconds: float) -> str:
     return "%dh %02dm" % (hours, rest // 60)
 
 
-def env(name: str) -> Optional[str]:
-    """SQUAWK_* first, TOWER_* honoured as the pre-rename name so an existing
-    shell or script keeps working rather than silently falling back to a
-    default — a config that stops being read without saying so is its own
-    silent failure."""
-    val = os.environ.get("SQUAWK_" + name)
-    if val:
-        return val
-    return os.environ.get("TOWER_" + name)
-
-
 def tool_path(binary: str) -> Optional[str]:
     return shutil.which(binary)
 
@@ -1222,200 +1317,26 @@ def tool_version(sc: Scanner) -> Optional[str]:
     if not path:
         return None
     try:
-        out = subprocess.run([path, *sc.version_args], capture_output=True,
-                             text=True, timeout=30)
-        text = (out.stdout or out.stderr or "").strip().splitlines()
+        stdout, stderr = capture([path, *sc.version_args], timeout=30)
+        text = (stdout or stderr or "").strip().splitlines()
         if not text:
             return "(installed)"
         # nuclei prints its version as a coloured log line on stderr:
         # "[INF] Nuclei Engine Version: v3.11.1". The colour codes and the
         # level tag are not the version.
         first = re.sub(r"\x1b\[[0-9;]*m", "", text[0]).strip()
+        # syft and grype open with a label row, "Application:   syft", and
+        # put the number on the `Version:` row below it. The label is not the
+        # version (doctor used to show "Application: syft").
+        app = re.match(r"Application:\s*(\S+)", first)
+        if app:
+            row = next((m for m in (re.match(r"Version:\s*(\S+)", ln.strip()) for ln in text) if m),
+                       None)
+            if row:
+                return "%s %s" % (app.group(1), row.group(1))
         return re.sub(r"^\[(?:INF|WRN|ERR|DBG)\]\s*", "", first) or "(installed)"
     except Exception:
         return "(installed)"
-
-
-# --------------------------------------------------------------------------- #
-# Subprocess runner
-# --------------------------------------------------------------------------- #
-
-
-# Every scanner Squawk starts, while it runs. Kept so that stopping Squawk
-# stops them: before this existed, `squawk stop` recorded a scan as aborted and
-# exited, and the scanner it had started — an active DAST probe, say — kept
-# attacking the target for up to ninety more minutes. "Aborted" was a claim
-# about a file, not about the traffic. Each child runs in its own session so
-# its whole tree can be signalled at once, and docker's client forwards the
-# signal into the container it started.
-_CHILDREN: Dict[int, "subprocess.Popen[str]"] = {}
-_CHILDREN_LOCK = threading.Lock()
-CHILD_GRACE_SECONDS = 5.0
-
-# Set by the server on its way out, before it kills anything. A stage whose
-# scanner was killed used to return an error and the run went on to write a
-# normal manifest — the reason the scan ended (the operator stopped it) was
-# lost, and "aborted" was never recorded. With this set, the engine stops at
-# the next stage boundary and the run is written up as aborted, with why.
-STOP_REQUESTED = threading.Event()
-
-
-class RunInterrupted(BaseException):
-    """Raised inside a run when the server is stopping. A BaseException, like
-    KeyboardInterrupt, so nothing that catches Exception swallows it and the
-    run is recorded as aborted by `execute_service`."""
-
-    def __str__(self) -> str:
-        return "server stopped mid-run"
-
-
-def _kill_group(proc: "subprocess.Popen[str]", grace: float = CHILD_GRACE_SECONDS) -> None:
-    """SIGTERM the child's process group, wait, then SIGKILL what is left."""
-    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 1.0)):
-        if proc.poll() is not None:
-            return
-        try:
-            os.killpg(proc.pid, sig)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                proc.send_signal(sig)
-            except OSError:
-                return
-        try:
-            proc.wait(timeout=wait)
-            return
-        except subprocess.TimeoutExpired:
-            continue
-
-
-def container_of(argv: object) -> Optional[str]:
-    """The `--name` a `docker run` command line gives its container, or None.
-    Every container Squawk starts carries one (see `stages.container_name`)."""
-    if not isinstance(argv, (list, tuple)) or len(argv) < 3:
-        return None
-    args = [str(a) for a in argv]
-    if args[0] != "docker" or args[1] != "run" or "--name" not in args:
-        return None
-    i = args.index("--name")
-    return args[i + 1] if i + 1 < len(args) else None
-
-
-def _container_alive(name: str) -> Optional[bool]:
-    """True/False from `docker ps`; None when docker itself cannot answer."""
-    docker = shutil.which("docker")
-    if not docker:
-        return None
-    try:
-        res = subprocess.run([docker, "ps", "-q", "--filter", "name=^/%s$" % name],
-                             capture_output=True, text=True, timeout=20)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if res.returncode != 0:
-        return None
-    return bool(res.stdout.strip())
-
-
-def stop_container(name: str, wait: float = 10.0) -> Dict[str, object]:
-    """Stop a container Squawk started, and check that it is gone.
-
-    Killing the `docker run` client does not stop the container: past its
-    grace period the client is SIGKILLed and the container is left running,
-    detached. For a ZAP scan that is the attack traffic continuing after
-    "stopped". So the container is killed by name and `docker ps` is asked
-    before anything claims it stopped. The result says which."""
-    out: Dict[str, object] = {"container": name, "stopped": None, "detail": ""}
-    alive = _container_alive(name)
-    if alive is None:
-        out["detail"] = "docker did not answer; whether the container is running is unknown"
-        return out
-    if not alive:
-        out["stopped"] = True
-        out["detail"] = "already gone"
-        return out
-    docker = shutil.which("docker") or "docker"
-    try:
-        res = subprocess.run([docker, "kill", name], capture_output=True, text=True,
-                             timeout=wait + 20)
-        if res.returncode != 0:
-            out["detail"] = (res.stderr or res.stdout).strip()[:200]
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        out["detail"] = str(exc)[:200]
-    deadline = time.time() + wait
-    while time.time() < deadline:
-        if _container_alive(name) is False:
-            out["stopped"] = True
-            out["detail"] = out["detail"] or "killed"
-            return out
-        time.sleep(0.25)
-    out["stopped"] = False
-    out["detail"] = out["detail"] or "still listed by docker ps after %.0fs" % wait
-    LOG.error("container %s did NOT stop: %s", name, out["detail"])
-    return out
-
-
-def terminate_children(grace: float = CHILD_GRACE_SECONDS) -> List[Dict[str, object]]:
-    """Stop every scanner still running — the process group, and the container
-    it started if it started one. Returns one record per scanner: what it was,
-    and for a container whether `docker ps` confirms it is gone. A caller that
-    prints "stopped" prints it from this, not from having sent a signal."""
-    with _CHILDREN_LOCK:
-        live = [p for p in _CHILDREN.values() if p.poll() is None]
-    out: List[Dict[str, object]] = []
-    for proc in live:
-        argv = list(proc.args) if isinstance(proc.args, (list, tuple)) else [str(proc.args)]
-        LOG.warning("stopping scanner pid=%d: %s", proc.pid, " ".join(map(str, argv[:3])))
-        rec: Dict[str, object] = {"pid": proc.pid, "cmd": " ".join(map(str, argv[:3])),
-                                  "container": None, "container_stopped": None,
-                                  "detail": ""}
-        _kill_group(proc, grace)
-        name = container_of(argv)
-        if name:
-            res = stop_container(name)
-            rec.update(container=name, container_stopped=res["stopped"],
-                       detail=res["detail"])
-        out.append(rec)
-    return out
-
-
-def aws_child_env(base: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
-    """The environment an `aws` child runs with.
-
-    With no credentials elsewhere, the AWS CLI asks the instance-metadata
-    address, 169.254.169.254, before anything else. On a cloud VM that hands
-    the run the machine's role without anyone choosing it; anywhere else it is
-    a request that should not leave the machine. On 2026-10-16 an eBPF probe
-    on a Kali workstation caught `--doctor`'s identity check doing it. So every
-    `aws` child gets AWS_EC2_METADATA_DISABLED=true, unless SQUAWK_AWS_IMDS=1
-    says the machine's role is the identity meant (credential rule 1: the
-    identity is the operator's choice)."""
-    child = dict(os.environ if base is None else base)
-    if env("AWS_IMDS") != "1":
-        child["AWS_EC2_METADATA_DISABLED"] = "true"
-    return child
-
-
-def _is_aws(cmd: List[str]) -> bool:
-    return bool(cmd) and os.path.basename(cmd[0]) == "aws"
-
-
-# Environment variables a scanner reads that change what it reports, with
-# nothing in its output to say so. Measured against dockle 0.4.15:
-# DOCKLE_IGNORES=CIS-DI-0006 removed that check and counted it as passed, and
-# DOCKLE_OUTPUT_FILE sends the report to a file and leaves stdout empty. A
-# child of these scanners runs without them, and the run records which were
-# set and set aside.
-SCANNER_ENV_IGNORED: Dict[str, Tuple[str, ...]] = {
-    # nuclei uploads its results to ProjectDiscovery's cloud when these say so
-    # (measured, 0.x and 3.x). A finding about a target leaving the machine is
-    # the thing Squawk exists not to do (PRODUCT rule 6).
-    "nuclei": ("PDCP_API_KEY", "PDCP_TEAM_ID", "PDCP_API_SERVER",
-               "ENABLE_CLOUD_UPLOAD", "PDCP_DASHBOARD_URL"),
-    "dockle": ("DOCKLE_IGNORES", "DOCKLE_ACCEPT_KEYS", "DOCKLE_REJECT_KEYS",
-               "DOCKLE_ACCEPT_FILES", "DOCKLE_REJECT_FILES",
-               "DOCKLE_ACCEPT_FILE_EXTENSIONS", "DOCKLE_REJECT_FILE_EXTENSIONS",
-               "DOCKLE_EXIT_CODE", "DOCKLE_EXIT_LEVEL", "DOCKLE_OUTPUT_FORMAT",
-               "DOCKLE_OUTPUT_FILE"),
-}
 
 
 # Keys in nuclei's own config.yaml that change which templates run. `-config`
@@ -1584,72 +1505,6 @@ def nmap_report(raw: str) -> Optional[dict]:
                 "method": str(sv.get("method") or ""), "conf": str(sv.get("conf") or ""),
                 "cpe": [str(c.text) for c in sv.findall("cpe") if c.text]})
     return out
-
-
-def env_set_aside(cmd: List[str]) -> List[str]:
-    """The variables in this environment that `cmd`'s scanner would read and
-    Squawk withholds from it."""
-    names = SCANNER_ENV_IGNORED.get(os.path.basename(cmd[0])) if cmd else None
-    return sorted(k for k in (names or ()) if k in os.environ)
-
-
-def child_env(cmd: List[str]) -> Optional[Dict[str, str]]:
-    """The environment a scanner runs with, or None to inherit it unchanged."""
-    if _is_aws(cmd):
-        return aws_child_env()
-    aside = env_set_aside(cmd)
-    if aside:
-        return {k: v for k, v in os.environ.items() if k not in aside}
-    return None
-
-
-def run_cmd(cmd: List[str], cwd: Optional[str], timeout: int) -> Tuple[int, str, str]:
-    """Run one scanner and capture its output. The child gets its own process
-    group and is registered while it runs, so a timeout, a Ctrl-C or a server
-    stop ends the scanner and everything it spawned, not only the front
-    process. See `terminate_children`. An `aws` child also gets
-    `aws_child_env`, and a scanner in `SCANNER_ENV_IGNORED` runs without the
-    variables named there; every other child inherits the environment
-    unchanged."""
-    try:
-        proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True,
-                                start_new_session=True, env=child_env(cmd))
-    except FileNotFoundError:
-        return 127, "", "binary not found"
-    except Exception as exc:  # a bad scanner must never crash the run
-        return 1, "", str(exc)
-    with _CHILDREN_LOCK:
-        _CHILDREN[proc.pid] = proc
-    try:
-        try:
-            out, err = proc.communicate(timeout=timeout)
-            result = (proc.returncode, out, err)
-        except subprocess.TimeoutExpired:
-            _kill_group(proc)
-            name = container_of(cmd)
-            note = ""
-            if name:
-                res = stop_container(name)
-                note = ("; container %s %s" % (name, "stopped" if res["stopped"]
-                                               else "NOT stopped: %s" % res["detail"]))
-            result = (124, "", "timed out after %ss%s" % (timeout, note))
-        except BaseException:           # Ctrl-C, or the server going down
-            _kill_group(proc)
-            name = container_of(cmd)
-            if name:
-                stop_container(name)
-            raise
-        if STOP_REQUESTED.is_set():
-            # The scanner ended because the server is going — terminate_children
-            # killed it and communicate() returned. Say so, rather than handing
-            # the stage an exit code it would record as an ordinary error and a
-            # run that would then be written up as finished.
-            raise RunInterrupted()
-        return result
-    finally:
-        with _CHILDREN_LOCK:
-            _CHILDREN.pop(proc.pid, None)
 
 
 # --------------------------------------------------------------------------- #
@@ -2603,9 +2458,10 @@ __all__ = [
     'APP_DIR',
     'ASSET_KINDS',
     'BASE_TITLE',
-    'CHILD_GRACE_SECONDS',
+    'BUILD_FILE',
     'COMPLETENESS',
     'CONTAMINATION_DIRS',
+    'DB_AGES_MAX_AGE',
     'DB_DATE_FLOOR_YEAR',
     'DB_STALE_DAYS',
     'DEFAULT_EVIDENCE',
@@ -2644,14 +2500,12 @@ __all__ = [
     'REMEDIATION_KEV_DAYS',
     'REMEDIATION_KEYS',
     'SCANNERS',
-    'SCANNER_ENV_IGNORED',
     'SECRET_KEY_WORDS',
     'SECRET_SHAPES',
     'SERVE_LOG',
     'SEVERITY_ORDER',
     'SKIP_REASONS',
     'STALE_SCAN_DAYS',
-    'STOP_REQUESTED',
     'SUPPORTING',
     'SYNC_ROOTS',
     'TEST_DIRS',
@@ -2659,13 +2513,6 @@ __all__ = [
     'TEST_SUFFIXES',
     'TOOL_CONFIG_NOTES',
     'TOOL_PREFLIGHT',
-    '_ACCESS_KEY',
-    '_ACCOUNT_ID',
-    '_BARE_KEY',
-    '_CHAIN_LOCK',
-    '_CHILDREN',
-    '_CHILDREN_LOCK',
-    '_EMAIL',
     'Asset',
     'Coverage',
     'Finding',
@@ -2674,44 +2521,16 @@ __all__ = [
     'Profile',
     'ProfileError',
     'RunContext',
-    'RunInterrupted',
     'Scanner',
     'Setting',
     'Skipped',
     'StageResult',
-    '__version__',
-    '_age_days',
-    '_bracket_depth',
-    '_container_alive',
-    '_db_never_built',
-    '_escape_identity_char',
-    '_grype_refusal',
-    '_is_aws',
-    '_kill_group',
-    '_looks_secret',
-    '_mode_of',
-    '_nuclei_config_dir',
-    '_nuclei_config_keys',
-    '_osv_db_age',
-    '_osv_db_dir',
-    '_rel',
-    '_report',
-    '_rows',
-    '_secret_key',
-    '_strip_comment',
-    '_table_segments',
-    '_toml_string',
-    '_toml_value',
     'app_sources',
     'append_chained',
     'as_text',
     'asset_identity',
-    'aws_child_env',
-    'child_env',
-    'container_of',
+    'build_id',
     'disposition_problems',
-    'env',
-    'env_set_aside',
     'evidence_writable',
     'fingerprint',
     'guard_host',
@@ -2737,7 +2556,6 @@ __all__ = [
     'redact_identifiers',
     'resolve_repo',
     'result_kind',
-    'run_cmd',
     'running_as_root',
     'semgrep_rule_files',
     'setup_logging',
@@ -2745,11 +2563,10 @@ __all__ = [
     'show_setting',
     'slug',
     'split_note_blocks',
-    'stop_container',
     'sync_root',
-    'terminate_children',
     'tool_path',
     'tool_version',
+    'version_text',
     'vuln_db_ages',
     'walk_chain',
 ]

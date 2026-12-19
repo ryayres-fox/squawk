@@ -40,9 +40,7 @@ from squawk.core import (
     SUPPORTING,
     TOOL_CONFIG_NOTES,
     ProfileError,
-    __version__,
     disposition_problems,
-    env,
     evidence_writable,
     guard_host,
     human_seconds,
@@ -59,6 +57,7 @@ from squawk.core import (
     sync_root,
     tool_path,
     tool_version,
+    version_text,
     vuln_db_ages,
 )
 from squawk.decisions import (
@@ -99,6 +98,7 @@ from squawk.installer import (
     run_installer,
 )
 from squawk.probes import self_audit_checks
+from squawk.proc import env
 from squawk.report import (
     AUDIENCES,
     SHARE_FORMATS,
@@ -776,7 +776,8 @@ def _edit(text: str) -> Optional[str]:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
-        code = subprocess.call([*shlex.split(editor), path])
+        # The user's own $EDITOR on a file Squawk just made; a list, no shell.
+        code = subprocess.call([*shlex.split(editor), path])  # noqa: S603
         if code != 0:
             sys.stderr.write("%s exited %d; nothing was written.\n"
                              % (editor, code))
@@ -1450,7 +1451,7 @@ def build_parser() -> argparse.ArgumentParser:
                                      "(default %d)" % DEFAULT_DROP_DAYS)
     p.add_argument("--open", action="store_true",
                    help="open the browser once the server is up")
-    p.add_argument("--version", action="version", version="squawk %s" % __version__)
+    p.add_argument("--version", action="version", version="squawk %s" % version_text())
     p.add_argument("--daemon", action="store_true",
                    help="start the web UI in the background (pid file under the "
                         "evidence root; output to squawk-serve.log)")
@@ -1668,13 +1669,6 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 __all__ = [
     'SUBCOMMANDS',
-    '_compare_lines',
-    '_edit',
-    '_notes_from_file',
-    '_raw_of',
-    '_share_report',
-    '_short',
-    '_translate_argv',
     'build_parser',
     'cmd_config',
     'cmd_disposition',

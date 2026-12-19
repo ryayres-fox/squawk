@@ -5,7 +5,7 @@ import json
 import os
 import re
 import socket
-from typing import Callable, Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple, Union
 from urllib.parse import urlparse
 
 from squawk.core import (
@@ -17,11 +17,9 @@ from squawk.core import (
     RunContext,
     Skipped,
     _report,
-    env,
     is_contaminated,
     make_asset,
     redact_identifiers,
-    run_cmd,
     semgrep_rule_files,
     tool_path,
 )
@@ -43,6 +41,7 @@ from squawk.probes import (
     skill_audit,
     webauth_probe,
 )
+from squawk.proc import env, run_cmd
 
 
 def stage_gitleaks(ctx: RunContext) -> Tuple[List[str], int]:
@@ -252,7 +251,10 @@ def _scan_yaml_line(s: str, state: Optional[str]) -> Tuple[int, Optional[str]]:
 
     A quote opens a quoted scalar only where a scalar can START: at the start of
     the content, after a `- `, `? ` or `: ` indicator, after `key: `, or after
-    `[`, `{` or `,` inside a flow collection. Anywhere else it is a character of
+    `[`, `{` or `,` inside a flow collection, or after a `:` there that directly
+    follows a quoted key or a closing bracket (`{"a":"b"}`); a `:` inside a
+    plain value (`{token: aa:"}`) is a character of it. Anywhere else it is a
+    character of
     a plain scalar: `description: The build's name` holds an apostrophe, not the
     start of a string that runs to the end of the file. Reading it as a quote
     once swallowed every line after it, so the detectors saw nothing and said
@@ -266,19 +268,21 @@ def _scan_yaml_line(s: str, state: Optional[str]) -> Tuple[int, Optional[str]]:
     at_start = state is None     # a scalar may start here
     depth = 0                    # flow `[`/`{` nesting
     prev_ws = True               # line start counts as after whitespace
+    json_end = False             # the last token closed a quote or a bracket
     while i < n:
         c = s[i]
         follow = s[i + 1:i + 2]
+        closed = False
         if state == '"':
             if c == "\\":
                 i += 1
             elif c == '"':
-                state = None
+                state, closed = None, True
         elif state == "'":
             if c == "'" and follow == "'":
                 i += 1
             elif c == "'":
-                state = None
+                state, closed = None, True
         elif c in " \t":
             prev_ws = True
             i += 1
@@ -295,14 +299,15 @@ def _scan_yaml_line(s: str, state: Optional[str]) -> Tuple[int, Optional[str]]:
             at_start = True
         elif depth and c in "]}":
             depth -= 1
-            at_start = False
+            at_start, closed = False, True
         elif depth and c == ",":
             at_start = True
-        elif c == ":" and (depth or follow in ("", " ", "\t")):
+        elif c == ":" and (follow in ("", " ", "\t") or (depth and json_end)):
             at_start = True      # `key: ` -- the value may be quoted
         else:
             at_start = False     # inside a plain scalar: a quote is literal
         prev_ws = False
+        json_end = closed
         i += 1
     return n, state
 
@@ -360,6 +365,33 @@ def _unquote_yaml_key(key: str) -> str:
     return k
 
 
+def _seq_item_body(content: str) -> str:
+    """A line's content with its sequence markers (`- `, `- - `) removed, so a
+    step's first key reads `uses`, not `- uses`."""
+    bare = content.lstrip()
+    while bare[:2] == "- ":
+        bare = bare[2:].lstrip(" ")
+    return bare
+
+
+def _in_flow_collection(content: str, word: str) -> bool:
+    """Whether `word` appears after a `{` or `[` on this line: a key that may
+    sit inside a flow collection the line scan does not read into."""
+    starts = [i for i in (content.find("{"), content.find("[")) if i >= 0]
+    return bool(starts) and word in content[min(starts):]
+
+
+def _input_map(content: str) -> Optional[str]:
+    """For a `with:` or `env:` line, whose keys are inputs or variables of the
+    author's choosing (an input named `permissions` or `uses` is not one):
+    `"block"` when the map follows on deeper lines, `"flow"` when it is a
+    `{...}` on this line. `None` for any other line."""
+    key, val = _split_yaml_kv(_seq_item_body(content))
+    if val is None or _unquote_yaml_key(key) not in ("with", "env"):
+        return None
+    return "block" if val.strip() == "" else "flow"
+
+
 def _inline_permissions_grant(value: str) -> Optional[str]:
     """A flow map `{...}` as the `permissions:` value: `"declared"` when it
     grants `id-token: write`, else `None`."""
@@ -371,7 +403,7 @@ def _inline_permissions_grant(value: str) -> Optional[str]:
     for part in inner.split(","):
         key, val = _split_yaml_kv(part.strip())
         if val is not None and _unquote_yaml_key(key) == "id-token" \
-                and val.strip() == "write":
+                and _unquote_yaml_key(val) == "write":
             return "declared"
     return None
 
@@ -433,6 +465,24 @@ def _yaml_logical_lines(
     return logical, ""
 
 
+def _permissions_key(content: str, val: str) -> Tuple[Optional[Tuple[str, str]], bool]:
+    """A `permissions:` key's own line, as `(grant, opens_a_block)`.
+
+    `grant` is what the line resolves by itself: a value the scan cannot read
+    (`unresolved`), `write-all`, or an inline map that grants the token. A
+    bare `permissions:` opens a block of entries on the lines below; any
+    other value (read-all, `{}`, a scalar) is not a grant and opens nothing."""
+    if _perm_line_unresolvable(content):
+        return ("unresolved", "permissions"), False
+    v = _unquote_yaml_key(val.strip())
+    if v == "write-all":
+        return ("declared", "write-all"), False
+    if v.startswith("{"):
+        inline = _inline_permissions_grant(v)
+        return ((inline, "id-token:write") if inline else None), False
+    return None, v == ""
+
+
 def _oidc_grant(data: bytes) -> Tuple[str, str]:
     """Whether a workflow's bytes grant the OIDC token, in three states.
 
@@ -440,12 +490,18 @@ def _oidc_grant(data: bytes) -> Tuple[str, str]:
       - `("declared", "id-token:write")` or `("declared", "write-all")` -- a
         grant the scan resolved.
       - `("unresolved", <reason>)` -- a `permissions:` construct the scan cannot
-        read (see `_perm_line_unresolvable` and the module comment). A grant may
-        be present; the scan will not call it absent.
+        read (see `_perm_line_unresolvable` and the module comment), or
+        `permissions` inside a flow collection on another key's line (a
+        flow-style job or jobs map: `flow-permissions`). A grant may be
+        present; the scan will not call it absent.
       - `("none", "")` -- no grant the scan is confident of.
 
-    Operates on bytes decoded leniently, so a file that is not valid UTF-8 is
-    still scanned and never raises. CR, LF and CRLF line endings are all read.
+    A quoted value is the same value (`"write-all"`, `'write'`). The keys under
+    a `with:` or `env:` map are inputs and variables of the author's choosing,
+    so a `permissions` among them is not a grant. Operates on bytes decoded
+    leniently, so a file that is not valid UTF-8 is still scanned and never
+    raises. CR, LF and CRLF line endings are all read. Checked against PyYAML
+    on generated workflows in `tests/test_yaml_oracle.py`.
     """
     logical, why = _yaml_logical_lines(data.decode("utf-8", "replace"))
     if logical is None:
@@ -454,41 +510,44 @@ def _oidc_grant(data: bytes) -> Tuple[str, str]:
     in_perm = False
     perm_indent = -1
     pending = None            # indent of an `id-token:` awaiting a next-line value
+    skip_indent: Optional[int] = None   # inside `with:`/`env:`: free-form keys
     for indent, content in logical:
+        if skip_indent is not None:
+            if indent > skip_indent:
+                continue
+            skip_indent = None
         if pending is not None:
             if indent > pending:
                 v = content.strip()
-                if v == "write":
+                if _unquote_yaml_key(v) == "write":
                     return ("declared", "id-token:write")
                 if v[:1] in ("|", ">") or _perm_line_unresolvable(content):
                     return ("unresolved", "id-token-value")
             pending = None
         if in_perm and indent <= perm_indent:
             in_perm = False
+        inputs = None if in_perm else _input_map(content)
+        if inputs:
+            if inputs == "block":
+                skip_indent = indent
+            continue
         key, val = _split_yaml_kv(content)
         name = _unquote_yaml_key(key)
+        if name != "permissions" and _in_flow_collection(content, "permissions"):
+            # A flow-style job or jobs map: a grant inside it is not read.
+            return ("unresolved", "flow-permissions")
         if name == "permissions" and val is not None:
-            if _perm_line_unresolvable(content):
-                return ("unresolved", "permissions")
-            v = val.strip()
-            if v == "":
-                in_perm, perm_indent = True, indent
-            elif v == "write-all":
-                return ("declared", "write-all")
-            elif v.startswith("{"):
-                inline = _inline_permissions_grant(v)
-                if inline:
-                    return (inline, "id-token:write")
-                in_perm = False
-            else:
-                in_perm = False       # read-all, {}, a scalar: not a grant
+            got, in_perm = _permissions_key(content, val)
+            if got:
+                return got
+            perm_indent = indent
             continue
         if in_perm and indent > perm_indent:
             if _perm_line_unresolvable(content):
                 return ("unresolved", "permissions-entry")
             if name == "id-token":
                 v = (val or "").strip()
-                if v == "write":
+                if _unquote_yaml_key(v) == "write":
                     return ("declared", "id-token:write")
                 if v[:1] in ("|", ">"):
                     return ("unresolved", "id-token-value")
@@ -521,36 +580,40 @@ def _cloud_cred_use(data: bytes) -> Tuple[str, str]:
       - `("unresolved", "dynamic-uses")` -- a `uses:` whose action NAME is a
         `${{ }}` expression (it could be a credential action; the scan cannot
         tell) and no step resolved to a known one. Never called `none`.
+      - `("unresolved", "flow-style")` -- `uses` inside a flow collection (a
+        flow-style step, steps list or job) that the line scan does not read
+        into, and no step resolved to a known one.
       - `("none", "")` -- no `uses:` resolves to a known credential action.
 
     A targeted text scan, not a YAML parse (I13). A local `./` action or a
     reusable workflow is not read into, so a credential action buried in one is
     unseen -- a stated limit, like the OIDC detector's reusable-workflow limit.
-    A `uses:` nested under a step's `with:` is a step INPUT named `uses`, not a
-    step action, so it is skipped.
+    A `uses` key under a step's `with:` or an `env:` map is an input or a
+    variable, not a step action, so it is skipped. Checked against PyYAML on
+    generated workflows in `tests/test_yaml_oracle.py`.
     """
     logical, why = _yaml_logical_lines(data.decode("utf-8", "replace"))
     if logical is None:
         return ("unresolved", why)
-    saw_dynamic = False
+    saw_dynamic = saw_flow = False
     with_indent: Optional[int] = None
     for indent, content in logical:
         if with_indent is not None and indent <= with_indent:
-            with_indent = None            # left the `with:` block
-        # A step is a sequence item, so `uses:` usually arrives as `- uses: ...`
-        # (and `- - ` in a nested sequence). Strip the indentation and the dash
-        # markers so the key reads `uses`, not `- uses`.
-        bare = content.lstrip()
-        while bare[:2] == "- ":
-            bare = bare[2:].lstrip(" ")
-        key, val = _split_yaml_kv(bare)
-        keyname = _unquote_yaml_key(key)
-        if keyname == "with" and (val is None or val.strip() == ""):
-            with_indent = indent          # a `uses` under here is an input
-            continue
+            with_indent = None            # left the `with:`/`env:` block
         if with_indent is not None:
-            continue                       # inside `with:`: not a step action
+            continue                       # inside `with:`/`env:`: not an action
+        inputs = _input_map(content)
+        if inputs:
+            if inputs == "block":
+                with_indent = indent       # a `uses` under here is an input
+            continue
+        # A step is a sequence item, so `uses:` usually arrives as `- uses: ...`
+        # (and `- - ` in a nested sequence); read the key without the dashes.
+        key, val = _split_yaml_kv(_seq_item_body(content))
+        keyname = _unquote_yaml_key(key)
         if val is None or keyname != "uses":
+            if _in_flow_collection(content, "uses"):
+                saw_flow = True            # a flow-style step or job: not read
             continue
         ref = _unquote_yaml_key(val.strip())
         name_part = ref.split("@", 1)[0]
@@ -561,7 +624,9 @@ def _cloud_cred_use(data: bytes) -> Tuple[str, str]:
         label = _CLOUD_CRED_ACTIONS.get(owner_repo)
         if label:
             return ("declared", label)
-    return ("unresolved", "dynamic-uses") if saw_dynamic else ("none", "")
+    if saw_dynamic:
+        return ("unresolved", "dynamic-uses")
+    return ("unresolved", "flow-style") if saw_flow else ("none", "")
 
 
 # A job that `runs-on:` a self-hosted runner runs on infrastructure the operator
@@ -611,6 +676,43 @@ def _flow_labels(value: str) -> Optional[List[str]]:
     if "]" not in v:
         return None
     return [x for x in v[1:v.index("]")].split(",") if x.strip()]
+
+
+def _flow_map_items(value: str) -> Optional[Dict[str, str]]:
+    """A one-line flow map `{k: v, ...}` as `{key: raw value}`, keys unquoted,
+    split at top-level commas (not those inside `[]`, `{}` or quotes). `None`
+    when the map does not close on this line or a part is not `key: value`."""
+    v = value.strip()
+    if not (v.startswith("{") and v.endswith("}")):
+        return None
+    parts: List[str] = []
+    cur: List[str] = []
+    depth = 0
+    quote: Optional[str] = None
+    for ch in v[1:-1]:
+        if quote:
+            quote = None if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+            continue
+        cur.append(ch)
+    parts.append("".join(cur))
+    out: Dict[str, str] = {}
+    for part in (x.strip() for x in parts):
+        key, val = _split_yaml_kv(part)
+        if val is None:
+            if part:
+                return None
+            continue
+        out[_unquote_yaml_key(key)] = val
+    return out
 
 
 def _group_self_hosted(labels_value: str) -> str:
@@ -666,21 +768,27 @@ def _runner_use(data: bytes) -> Tuple[str, str]:
       - `("none", "")` -- a job's `runs-on:` was read and every label is a
         published GitHub-hosted name, with nothing left in doubt.
       - `("unresolved", <reason>)` -- otherwise: a custom label, a `${{ }}`
-        expression that is not a resolvable matrix key, a wrapped or next-line
-        flow list, an anchor/tag/explicit key, a flow-style or JSON job, a
-        `runs-on` under `env:`/`with:`, a job with only a reusable-workflow
-        `uses:`, or a file that is not readable UTF-8. `none` requires a hosted
-        runner actually read, so a self-hosted job the scan cannot see is never
-        called absent (§21-O, I8).
+        expression that is not a resolvable matrix key, a matrix entry the
+        scan cannot read for that key (a `${{ }}` value, a flow-style
+        `include:`), a wrapped or next-line flow list, an anchor/tag/explicit
+        key, a flow-style or JSON job, `runs-on` text anywhere but a job's own
+        key (under `env:`/`with:`, or inside a value), a job that calls a
+        reusable workflow (it picks its own runner, so a hosted job beside it
+        does not make the file clean), or a file that is not readable UTF-8.
+        `none` requires a hosted runner actually read, so a self-hosted job the
+        scan cannot see is never called absent (§21-O, I8).
 
     A targeted text scan, not a YAML parse (I13). `declared` wins over
     `unresolved`, which wins over `none`: one self-hosted job makes the workflow
     a runner whatever the others say, and one doubt keeps it from reading clean.
     `runs-on:` is matched only as a direct key of a job (grandparent `jobs:`), so
-    an input or variable named `runs-on` elsewhere is not a job runner. A
+    an input or variable named `runs-on` elsewhere is never read as a job's
+    runner (it is doubt, above). A `- ` item at its key's own indent is that
+    key's child (`include:` then `- os: x` directly below). A
     `runs-on: ${{ matrix.K }}` is resolved against the SAME job's
     `strategy.matrix` (the direct list, a block list, or `include:` entries) when
     those are literal; a matrix the scan cannot read is doubt, not clean.
+    Checked against PyYAML on generated workflows in `tests/test_yaml_oracle.py`.
     """
     if data[:2] in (b"\xff\xfe", b"\xfe\xff") or b"\x00" in data[:400]:
         return ("unresolved", "unreadable")      # UTF-16/32 or binary, not UTF-8
@@ -688,77 +796,104 @@ def _runner_use(data: bytes) -> Tuple[str, str]:
     if logical is None:
         return ("unresolved", why)
     stack: List[Tuple[int, str, bool]] = []      # (indent, keyname, is_jobid)
-    matrices: Dict[str, Dict[str, List[str]]] = {}   # job -> key -> [labels]
-    pending: List[Tuple[str, str]] = []              # (job, matrix key) from runs-on
-    saw_jobs = saw_sh = saw_hosted = saw_doubt = False
-    n = len(logical)
-    i = 0
-    while i < n:
-        indent, content = logical[i]
-        i += 1
-        while stack and stack[-1][0] >= indent:
-            stack.pop()
+    matrices = _JobMatrices()
+    pending: List[Tuple[str, str]] = []          # (job, matrix key) from runs-on
+    seen: Set[str] = set()                       # declared / hosted / doubt
+    saw_jobs = False
+    for nxt, (indent, content) in enumerate(logical, 1):
         stripped = content.lstrip()
-        body = stripped
-        while body[:2] == "- ":
-            body = body[2:].lstrip(" ")
+        # A `- ` item may sit at its key's own indent (`include:` then `- os:`
+        # directly below): it is that key's child, not its sibling.
+        item = stripped.startswith("- ")
+        while stack and (stack[-1][0] > indent
+                         or (stack[-1][0] == indent and not item)):
+            stack.pop()
+        body = _seq_item_body(content)
         key, val = _split_yaml_kv(body)
         keyname = _unquote_yaml_key(key)
         parent = stack[-1][1] if stack else None
         job = next((kn for (_in, kn, jid) in reversed(stack) if jid), "")
-        job_level = bool(stack) and stack[-1][2]
+        job_level = bool(stack) and stack[-1][2] and not item
         if keyname == "jobs":
             saw_jobs = True
-        if keyname == "runs-on" and job_level and not stripped.startswith("- "):
+        if (parent == "jobs" and val is not None and val.strip()) \
+                or (keyname == "uses" and job_level):
+            seen.add("doubt")    # a flow-style job; or a called workflow, which
+            #                      picks its own runner in its own file
+        if keyname == "runs-on" and job_level:
             m = _MATRIX_EXPR_RE.fullmatch(_unquote_yaml_key((val or "").strip()))
             if m:
                 pending.append((job, m.group(1)))   # resolve against the matrix
             else:
-                cls = _classify_runs_on(val, indent, logical, i)
-                if cls == "declared":
-                    saw_sh = True
-                elif cls == "hosted":
-                    saw_hosted = True
-                else:
-                    saw_doubt = True
+                seen.add(_classify_runs_on(val, indent, logical, nxt))
         elif "runs-on" in content:
             # `runs-on` text that is not a clean job-level key: a flow-style or
-            # JSON job, an anchored or explicit key, or one under env:/with:.
-            saw_doubt = True
-        # Collect a job's matrix: a key directly under `matrix:`, or a `key: val`
-        # inside a `matrix.include:` list entry.
-        if job and parent == "matrix" and keyname \
-                and keyname != "include":
-            lits = _literal_list(val, indent, logical, i)
-            if lits is not None:
-                matrices.setdefault(job, {}).setdefault(keyname, []).extend(lits)
-        elif job and parent == "include" and keyname \
-                and val is not None:
-            iv = val.strip()
-            if iv and "${{" not in iv and not iv.startswith(("[", "{")):
-                matrices.setdefault(job, {}).setdefault(keyname, []).append(iv)
+            # JSON job, an anchored or explicit key, one under env:/with:, or
+            # the words inside a value.
+            seen.add("doubt")
+        matrices.collect(job, parent, keyname, val, indent, logical, nxt)
         if val is None or val.strip() == "":
             is_jobid = bool(stack) and stack[-1][1] == "jobs"
-            stack.append((indent, keyname, is_jobid))
+            # A key on a `- ` line sits at its own column, past the dash.
+            stack.append((indent + len(stripped) - len(body), keyname, is_jobid))
     # Resolve the deferred matrix expressions now every matrix is collected (the
     # matrix may be written after the `runs-on:` that refers to it).
-    for job, mkey in pending:
-        labels = matrices.get(job, {}).get(mkey)
-        if not labels:
-            saw_doubt = True                     # key not a literal list we read
-            continue
-        cls = _classify_labels(labels)
-        if cls == "declared":
-            saw_sh = True
-        elif cls == "hosted":
-            saw_hosted = True
-        else:
-            saw_doubt = True
-    if saw_sh:
+    seen.update(matrices.resolve(job, mkey) for job, mkey in pending)
+    return _runner_verdict(seen, saw_jobs)
+
+
+class _JobMatrices:
+    """Each job's `strategy.matrix`, as far as the line scan reads it: the
+    literal values under each key, and the keys it could not read whole (a
+    `${{ }}` value, a flow-style `include:`, an entry with no plain
+    `key: value`). `runs-on: ${{ matrix.K }}` resolves only from a key read
+    whole; one unread entry for K makes it doubt, because the entry the scan
+    skipped may be the self-hosted one."""
+
+    def __init__(self) -> None:
+        self.values: Dict[str, Dict[str, List[str]]] = {}
+        self.unread: Set[Tuple[str, str]] = set()    # (job, key); key "*" = any
+
+    def collect(self, job: str, parent: Optional[str], keyname: str,
+                val: Optional[str], indent: int,
+                logical: List[Tuple[int, str]], nxt: int) -> None:
+        """Read one line: a key directly under `matrix:`, or a `key: val` in a
+        `matrix.include:` entry."""
+        if not job:
+            return
+        if parent == "matrix" and keyname == "include":
+            if val is not None and val.strip():
+                self.unread.add((job, "*"))          # a flow-style include list
+        elif parent == "matrix" and keyname:
+            lits = _literal_list(val, indent, logical, nxt)
+            if lits is None:
+                self.unread.add((job, keyname))
+            else:
+                self.values.setdefault(job, {}).setdefault(keyname, []).extend(lits)
+        elif parent == "include":
+            iv = (val or "").strip()
+            if keyname and iv and "${{" not in iv and not iv.startswith(("[", "{")):
+                self.values.setdefault(job, {}).setdefault(keyname, []).append(iv)
+            else:
+                self.unread.add((job, keyname if val is not None else "*"))
+
+    def resolve(self, job: str, key: str) -> str:
+        """`declared`, `hosted` or `doubt` for `runs-on: ${{ matrix.<key> }}`."""
+        labels = self.values.get(job, {}).get(key)
+        if not labels or {(job, key), (job, "*")} & self.unread:
+            return "doubt"
+        return _classify_labels(labels)
+
+
+def _runner_verdict(seen: Set[str], saw_jobs: bool) -> Tuple[str, str]:
+    """One workflow's answer from the classes its `runs-on` values got:
+    `declared` wins over doubt, which wins over a hosted runner read; jobs with
+    no `runs-on` read at all are doubt, not clean."""
+    if "declared" in seen:
         return ("declared", "self-hosted")
-    if saw_doubt:
+    if seen - {"hosted"}:
         return ("unresolved", "runs-on")
-    if saw_hosted:
+    if seen:
         return ("none", "")
     if saw_jobs:
         return ("unresolved", "runs-on")         # jobs, but no runs-on was read
@@ -811,9 +946,10 @@ def _classify_runs_on(val: Optional[str], indent: int,
     if "${{" in v:
         return "doubt"
     if v.startswith("{"):
-        if "labels:" in v:
-            return _group_self_hosted(v[1:v.rindex("}")].split("labels:", 1)[-1])
-        return "doubt"
+        fmap = _flow_map_items(v)
+        if fmap is None or "labels" not in fmap:
+            return "doubt"
+        return _group_self_hosted(fmap["labels"])
     if v.startswith("["):
         flow = _flow_labels(v)
         return _classify_labels(flow) if flow is not None else "doubt"
@@ -1201,7 +1337,11 @@ def stage_grype(ctx: RunContext) -> Tuple[List[str], int]:
     return ["grype", "-q", "-o", "json", "sbom:%s" % sbom], 900
 
 
-ZAP_IMAGE = "ghcr.io/zaproxy/zaproxy:stable"
+# The ZAP image by digest, not by the `stable` tag, which was a different
+# image week to week, and the scan it performs changed with it. The same
+# reference is the image pin in install-tools.sh; a test holds them equal.
+ZAP_IMAGE = ("ghcr.io/zaproxy/zaproxy@sha256:"
+             "d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c")
 
 
 # ZAP flags that decide whether a scan sees the app at all.
@@ -1697,7 +1837,13 @@ SERVICES: Dict[str, Service] = {
         "disclosure. It does not attack, so injectable flaws (SQLi, XSS) and "
         "business logic are not tested — their absence here is a coverage "
         "limit, not a clean result. The URL count on the run says how much of "
-        "the app it reached. Point it at a target you own on a private network."),
+        "the app it reached. Its crawl drives a browser, which loads what each "
+        "page loads (a CDN's script, say), so traffic can reach hosts outside "
+        "the target; the run names each one ZAP has traffic for. ZAP's passive "
+        "results vary between runs on an "
+        "unchanged target: an instance seen in one run may be absent in the "
+        "next, so compare two runs with that in mind. Point it at a target "
+        "you own on a private network."),
     "cveprobe": Service(
         "cveprobe", "Known-vulnerability probe", "web", "url", ("nuclei",),
         "~5-10min", "Sends nuclei's public templates for known CVEs, "
@@ -1756,7 +1902,10 @@ SERVICES: Dict[str, Service] = {
         "anything behind a login is untested. It is only as good as its crawl: "
         "check the URL count on the run, because an injectable parameter the "
         "crawl never reached cannot be attacked, and finding none of them is "
-        "then a coverage limit rather than a clean result. It attacks, so it "
+        "then a coverage limit rather than a clean result. Its crawl drives a "
+        "browser, which loads what each page loads (a CDN's script, say), so "
+        "traffic can reach hosts outside the target; the run names each one "
+        "ZAP has traffic for. It attacks, so it "
         "runs only against a private address, or a public one you have "
         "acknowledged with SQUAWK_DAST_ACK. It cannot tell whether you own "
         "the target; nothing can. That part is on you."),
@@ -1839,7 +1988,7 @@ SUBTITLES: Dict[str, str] = {
 
 #: The scan page groups tiles by what you point them at (their scope), so the
 #: services for one kind of target sit together instead of interleaved. Order is
-#: live-target first (the DAST/HTB workflow), then local, build, cloud. Each
+#: live-target first (the DAST workflow), then local, build, cloud. Each
 #: entry: (heading, one-line hint, the scopes it holds).
 SCAN_GROUPS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ("A live target", "A URL or IP you own or are cleared to test — a staging "
@@ -1866,7 +2015,7 @@ def classify_target(target: Optional[str]) -> str:
         http:// or https://       -> url    (an explicit live target)
         a filesystem path (/ ~ .) -> repo   (source code: the repo+dir group)
         a 12-digit account id     -> aws
-        a bare host or ip[:port]  -> url    (the HTB/DAST case this exists for)
+        a bare host or ip[:port]  -> url    (the DAST case this exists for)
         anything else             -> ""     (unknown; show every group)
     """
     t = (target or "").strip()
@@ -2124,42 +2273,8 @@ __all__ = [
     'ZAP_JVM_PROPS',
     'ZAP_SPIDER_MINS',
     'ZAP_STARTUP_WAIT',
-    '_BLOCK_INDICATOR_RE',
-    '_CLOUD_CRED_ACTIONS',
-    '_HOSTED_RUNNER_RE',
-    '_MATRIX_EXPR_RE',
-    '_NOT_A_DOCKERFILE',
-    '_OIDC_SPLIT_RE',
-    '_SCHEMA_SUFFIXES',
-    '_WORKFLOW_SUFFIXES',
     'Service',
     'StageSpec',
-    '_attached_policies',
-    '_classify_labels',
-    '_classify_runs_on',
-    '_cloud_cred_use',
-    '_ends_block_scalar',
-    '_flow_labels',
-    '_group_self_hosted',
-    '_in_root_workflows',
-    '_inline_permissions_grant',
-    '_inside_a_repository',
-    '_literal_list',
-    '_oidc_grant',
-    '_perm_line_unresolvable',
-    '_quote_span',
-    '_repo_relative_name',
-    '_role_or_user',
-    '_runner_label_class',
-    '_runner_use',
-    '_scan_workflows',
-    '_scan_yaml_line',
-    '_split_yaml_kv',
-    '_strip_yaml_comment',
-    '_under_root',
-    '_unquote_yaml_key',
-    '_workflow_kind',
-    '_yaml_logical_lines',
     'aws_identity',
     'aws_identity_readonly',
     'classify_target',
