@@ -445,8 +445,11 @@ class TestPackageShape:
         assert pin, "mypy is not pinned in CI"
         assert int(pin.group(1)) == 1, \
             "mypy 2.x refuses --python-version 3.9; the pin must stay on 1.x"
-        assert re.search(r"^\s*- run: mypy --python-version 3\.9 .*\bsquawk\s*$",
-                         ci, re.M), "CI does not run the type gate against the floor"
+        # The monorepo's step names Squawk's pyproject.toml, which it would not
+        # read from the repository root; tools/test_gate_copies.py pins it.
+        assert re.search(r"^\s*- run: mypy (?:--config-file \S+ )?--python-version 3\.9 "
+                         r".*\bsquawk\s*$", ci, re.M), \
+            "CI does not run the type gate against the floor"
 
 
 class TestFunctionLength:

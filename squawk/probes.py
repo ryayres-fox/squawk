@@ -134,7 +134,7 @@ class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
     not followed: urllib then raises it as an HTTPError, and `_http_probe`
     reports the status and where it pointed."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         here = (urlparse(req.full_url).hostname or "").lower()
         there = (urlparse(newurl).hostname or "").lower()
         if there != here:
