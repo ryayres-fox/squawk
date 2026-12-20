@@ -3,6 +3,7 @@ run ids.
 """
 
 import builtins
+import hashlib
 import json
 import os
 import shutil
@@ -14,6 +15,8 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import squawk
+
+from support import _patch_all
 
 
 class TestRemediationTimeline:
@@ -356,6 +359,27 @@ class TestTamperEvidence:
         for rel in [*squawk.run_file_names(run_dir), "digest.json"]:
             mode = os.stat(os.path.join(run_dir, rel.replace("/", os.sep))).st_mode & 0o777
             assert mode == 0o400, "%s is %o, not sealed" % (rel, mode)
+
+    def test_every_folder_in_a_sealed_run_is_owner_only(self, tmp_path):
+        """seal_run made files 0400 and left folders as the umask made them:
+        under `umask 002` a note's run folder, and the `.hypothesis` cache
+        schemathesis leaves in raw/, were drwxrwxr-x (found 2026-12-19). A
+        folder anyone can write is one rename away from a different run."""
+        d = tmp_path / "20260104T000000Z-url"
+        old = os.umask(0o002)
+        try:
+            (d / "raw" / ".hypothesis" / "examples").mkdir(parents=True, mode=0o775)
+            (d / "raw" / ".hypothesis" / "examples" / "a").write_text("x")
+            (d / "manifest.json").write_text("{}")
+        finally:
+            os.umask(old)
+        assert (d / "raw" / ".hypothesis").stat().st_mode & 0o777 == 0o775
+        squawk.seal_run(str(d))
+        for cur, _dirs, files in os.walk(d):
+            assert os.stat(cur).st_mode & 0o777 == 0o700, "%s is %o" % (
+                cur, os.stat(cur).st_mode & 0o777)
+            for name in files:
+                assert os.stat(os.path.join(cur, name)).st_mode & 0o777 == 0o400
 
     def test_an_aborted_run_gets_a_digest_too(self, tmp_path):
         """A run that never finished is still evidence, and evidence that
@@ -1073,6 +1097,21 @@ class TestTheEvidenceLocker:
             squawk.parse_note(self.FILLED),
             attachments=attach, session=session)
 
+    def test_a_note_written_under_a_loose_umask_is_owner_only(self, tmp_path):
+        """A scan's run folder is chmodded 0700 when it starts; a note's was
+        not, so on a box with `umask 002` the note's folder was drwxrwxr-x
+        (found 2026-12-19, and on 0.15.0 in a throwaway root)."""
+        src = tmp_path / "proof.txt"
+        src.write_text("seen")
+        old = os.umask(0o002)
+        try:
+            out = self._write(tmp_path, attach=[str(src)])
+        finally:
+            os.umask(old)
+        d = out["run_dir"]
+        assert os.stat(d).st_mode & 0o777 == 0o700
+        assert os.stat(os.path.join(d, "attachments")).st_mode & 0o777 == 0o700
+
     def test_a_note_is_a_sealed_run_like_any_other(self, tmp_path):
         out = self._write(tmp_path)
         d = out["run_dir"]
@@ -1143,6 +1182,38 @@ class TestTheEvidenceLocker:
         assert att["sha256"] == squawk.sha256_file(str(shot)), \
             "the recorded hash must be the hash of what was attached"
         assert att["bytes"] == len(b"proof bytes")
+
+    def test_two_attachments_with_one_name_are_refused_and_nothing_is_written(self, tmp_path):
+        """Every attachment is copied into one folder under its own name, so
+        `a/shot.png` then `b/shot.png` kept only the second, and the run
+        recorded the first one's hash for a file no longer there (found
+        2026-12-20). Refused before a run is claimed."""
+        (tmp_path / "a").mkdir()
+        (tmp_path / "b").mkdir()
+        first, second = tmp_path / "a" / "shot.png", tmp_path / "b" / "shot.png"
+        first.write_bytes(b"first screenshot")
+        second.write_bytes(b"second screenshot")
+        with pytest.raises(ValueError) as got:
+            self._write(tmp_path, attach=[str(first), str(second)])
+        said = str(got.value)
+        assert "shot.png" in said and str(first) in said and str(second) in said, said
+        root = tmp_path / "ev"
+        assert not root.exists() or os.listdir(str(root)) == [], \
+            "a refused note must leave no run behind"
+
+    def test_attachments_with_different_names_each_keep_their_own_hash(self, tmp_path):
+        """The refusal is for a shared name only; the hash recorded for each
+        file is the hash of that file as it sits in the run."""
+        one, two = tmp_path / "one.png", tmp_path / "two.png"
+        one.write_bytes(b"first screenshot")
+        two.write_bytes(b"second screenshot")
+        out = self._write(tmp_path, attach=[str(one), str(two)])
+        (f,) = json.load(open(os.path.join(out["run_dir"], "findings.json")))
+        kept = {a["name"]: a["sha256"] for a in f["detail"]["attachments"]}
+        assert sorted(kept) == ["one.png", "two.png"], kept
+        for name, digest in kept.items():
+            path = os.path.join(out["run_dir"], "attachments", name)
+            assert hashlib.sha256(open(path, "rb").read()).hexdigest() == digest, name
 
     def test_a_swapped_attachment_is_caught_by_verify(self, tmp_path):
         """The claim the locker rests on, exercised rather than asserted."""
@@ -1273,3 +1344,63 @@ class TestTheLockerKeepsWhatWasTyped:
         # ...and saying so must not add a required field or a section.
         bad = squawk.note_problems(squawk.parse_note(squawk.NOTE_TEMPLATE))
         assert len(bad) == 3, bad
+
+
+class TestAFormatNewerThanThisSquawkIsNotReadAsThisOne:
+    """Every manifest and digest records `schema_version`, and nothing read it
+    (found 2026-12-20): a run whose manifest said schema 7 was listed as a
+    normal run. A newer version, or one that is not a whole number, is now
+    refused with the reason: the run is named as unreadable, and verify
+    calls it unverifiable rather than checking it by rules it may not follow."""
+
+    @staticmethod
+    def _run(tmp_path, monkeypatch):
+        _patch_all(monkeypatch, "tool_path", lambda _name: None)
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        svc = squawk.Service("t", "T", "code", "dir", ("bandit",), "instant", "")
+        root = tmp_path / "ev"
+        out = squawk.execute_service(svc, str(tree), str(root), str(tree))
+        return root, out["run_id"]
+
+    @staticmethod
+    def _set(root, rid, name, version):
+        path = root / rid / name
+        path.chmod(0o600)
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        if version is None:
+            doc.pop("schema_version", None)
+        else:
+            doc["schema_version"] = version
+        path.write_text(json.dumps(doc), encoding="utf-8")
+
+    def test_a_newer_manifest_is_named_not_listed(self, tmp_path, monkeypatch):
+        root, rid = self._run(tmp_path, monkeypatch)
+        self._set(root, rid, "manifest.json", squawk.evidence.SCHEMA_VERSION + 1)
+        assert [m["run_id"] for m in squawk.list_runs(str(root))] == []
+        [(name, why)] = squawk.evidence.unreadable_runs(str(root))
+        assert name == rid and "newer than this Squawk reads" in why, why
+
+    @pytest.mark.parametrize("version", ["2", 1.5, True, [2]])
+    def test_a_version_that_is_not_a_whole_number_is_named(self, version, tmp_path,
+                                                           monkeypatch):
+        root, rid = self._run(tmp_path, monkeypatch)
+        self._set(root, rid, "manifest.json", version)
+        [(_name, why)] = squawk.evidence.unreadable_runs(str(root))
+        assert "not a whole number" in why, why
+
+    @pytest.mark.parametrize("version", [None, 1])
+    def test_this_version_and_none_at_all_are_read(self, version, tmp_path,
+                                                  monkeypatch):
+        """The control: today's runs, and runs from before the field."""
+        root, rid = self._run(tmp_path, monkeypatch)
+        self._set(root, rid, "manifest.json", version)
+        assert [m["run_id"] for m in squawk.list_runs(str(root))] == [rid]
+        assert squawk.evidence.unreadable_runs(str(root)) == []
+
+    def test_verify_calls_a_newer_digest_unverifiable(self, tmp_path, monkeypatch):
+        root, rid = self._run(tmp_path, monkeypatch)
+        self._set(root, rid, "digest.json", squawk.evidence.SCHEMA_VERSION + 1)
+        row = squawk.evidence.verify_run(str(root), rid, {})
+        assert row["state"] == "unverifiable", row
+        assert "digest.json is schema" in row["detail"], row

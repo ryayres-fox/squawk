@@ -224,6 +224,9 @@ be shown to have fired, by anyone, including whoever wrote it.
 The log carries tool names, statuses and counts. It does **not** carry finding
 detail or anything credential-shaped.
 
+Every line a run writes starts with `run=<run id>`, so one run's lines can be
+pulled out even when the web UI ran two scans at once.
+
 **Verify:** `--doctor` prints the log path. If it prints `Logging: OFF` the
 evidence root is not writable — fix that before trusting a run, because nothing
 it does is being recorded.
@@ -231,6 +234,7 @@ it does is being recorded.
 ```bash
 tail -f ~/scan-evidence/squawk.log        # watch it while you work
 grep REFUSED ~/scan-evidence/squawk.log   # every time a control said no
+grep "run=$(ls ~/scan-evidence | grep -E '^[0-9]{8}T' | tail -1) " ~/scan-evidence/squawk.log   # the newest run's lines
 ```
 
 ## Keeping it current

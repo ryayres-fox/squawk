@@ -39,7 +39,7 @@ from squawk.core import (
     tool_path,
 )
 from squawk.engagements import engagement_for, load_engagements
-from squawk.evidence import list_runs, load_findings
+from squawk.evidence import list_runs, load_findings, load_verify
 from squawk.feeds import EPSS_HOT, cve_of, exploitability, load_feeds
 from squawk.proc import run_cmd
 from squawk.stages import DISPOSITION_SERVICE
@@ -65,6 +65,7 @@ __all__ = [
     'SHARE_JS',
     'SHARE_PREAMBLE',
     'TRACKING_STATES',
+    'VERIFY_NAMES_SHOWN',
     'Redactor',
     'decision_for',
     'distinct_findings',
@@ -86,6 +87,8 @@ __all__ = [
     'share_model',
     'today_utc',
     'tracked_keys',
+    'verify_for_runs',
+    'verify_for_session',
     'write_share',
 ]
 
@@ -127,6 +130,74 @@ def runs_for_session(root: str, session: str) -> List[dict]:
            or engagement_for(m, data) == want]
     return sorted(out, key=lambda m: str(m.get("run_id") or ""))
 
+
+
+#: How many run ids a verify line names before it says "and N more".
+VERIFY_NAMES_SHOWN = 5
+
+
+def _named(ids: List[str]) -> str:
+    """Run ids for a sentence: the first few, then how many more."""
+    shown = ", ".join("`%s`" % i for i in ids[:VERIFY_NAMES_SHOWN])
+    more = len(ids) - VERIFY_NAMES_SHOWN
+    return shown + (" and %d more" % more if more > 0 else "")
+
+
+def verify_for_runs(doc: Optional[dict], run_ids: List[str]) -> dict:
+    """The last `squawk verify`, judged for the runs one report lists.
+
+    The reports printed the saved verify's status as it stood, with no date,
+    whatever runs it had covered: found 2026-12-19, when both said `ok` from
+    a verify nine days older than every run in the engagement. A run no
+    verify has seen has not been checked, so it can never read `ok`. The
+    result says when the verify ran and names the runs it did not cover or
+    that did not verify.
+
+    `status`, worst first: `never` (no verify on record), `failed` (a covered
+    run did not verify), `unverifiable` (a covered run could not be checked),
+    `not verified` (a run was written after the verify), `ok` (every run here
+    was covered and verified)."""
+    ids = [str(r) for r in run_ids]
+    n = len(ids)
+    if not doc:
+        return {"status": "never", "at": "", "total": n, "covered": 0,
+                "summary": "`squawk verify` has never run on this evidence root, so "
+                           "none of these %d run(s) has been checked." % n}
+    at = str(doc.get("at") or "")
+    when = _when(at) if at else "an unknown time"
+    seen = {str(r.get("run_id")): str(r.get("state") or "")
+            for r in doc.get("runs") or [] if isinstance(r, dict)}
+    missing = [i for i in ids if i not in seen]
+    failed = [i for i in ids if i in seen and seen[i] not in ("ok", "unverifiable")]
+    unknown = [i for i in ids if seen.get(i) == "unverifiable"]
+    out = {"at": at, "total": n, "covered": n - len(missing)}
+    if failed:
+        out["status"] = "failed"
+        out["summary"] = ("%d of these %d run(s) did not verify on %s: %s. Run "
+                          "`squawk verify` for the detail." % (
+                              len(failed), n, when, "; ".join(
+                                  "`%s` %s" % (i, seen[i]) for i in
+                                  failed[:VERIFY_NAMES_SHOWN])))
+    elif unknown:
+        out["status"] = "unverifiable"
+        out["summary"] = ("%d of these %d run(s) could not be checked on %s: %s." % (
+            len(unknown), n, when, _named(unknown)))
+    elif missing:
+        out["status"] = "not verified"
+        out["summary"] = ("%d of these %d run(s) were written after the last verify "
+                          "(%s) and have not been checked: %s. Run `squawk verify`, "
+                          "then this report again." % (len(missing), n, when,
+                                                        _named(missing)))
+    else:
+        out["status"] = "ok"
+        out["summary"] = "all %d run(s) here verified unaltered on %s." % (n, when)
+    return out
+
+
+def verify_for_session(root: str, session: str) -> dict:
+    """`verify_for_runs` for the runs `runs_for_session` puts in this report."""
+    return verify_for_runs(load_verify(root), [str(m.get("run_id") or "")
+                                               for m in runs_for_session(root, session)])
 
 def _severity_table(findings: List[dict]) -> str:
     counts: Dict[str, int] = {s: 0 for s in SEVERITY_ORDER}
@@ -344,9 +415,10 @@ def report_markdown(root: str, session: str,
             "",
             "Every run above is a sealed directory whose digest covers each file "
             "in it, including attached evidence, and each run records the digest "
-            "of the one before it. This proves the evidence has not changed since "
-            "it was written. It does not prove who wrote it: there are no "
-            "signatures here.", "",
+            "of the one before it. `squawk verify` recomputes them; the line above "
+            "says when it last did, and for which of these runs. A run it has not "
+            "checked is not shown to be unchanged. It does not prove who wrote "
+            "it: there are no signatures here.", "",
         ]
 
     lines += ["## Findings", ""]
@@ -1136,9 +1208,10 @@ def _coverage_markdown(model: dict, v: dict) -> List[str]:
     out += ["", "## Evidence integrity", "",
             "`%s` — %s" % (v.get("status", "not run"), v.get("summary", "")), "",
             "Every run is a sealed directory whose digest covers each file in it, attached "
-            "evidence included, and each run records the digest of the one before it. This "
-            "shows the evidence has not changed since it was written; it does not prove who "
-            "wrote it.", ""]
+            "evidence included, and each run records the digest of the one before it. "
+            "`squawk verify` recomputes them; the line above says when it last did, and for "
+            "which of these runs. A run it has not checked is not shown to be unchanged. It "
+            "does not prove who wrote it.", ""]
     return out
 
 
@@ -1409,8 +1482,9 @@ have found is not in this report, so their targets were not fully tested by them
 <section class="keep"><div class="head"><h2>Evidence integrity</h2></div><p id="integrity"></p>
 <p class="muted">Every run is a sealed directory whose digest covers each file in it,
 attached evidence included, and each run records the digest of the one before it.
-This shows the evidence has not changed since it was written. It does not prove who
-wrote it.</p>
+<code>squawk verify</code> recomputes them; the line above says when it last did, and for
+which of these runs. A run it has not checked is not shown to be unchanged. It does not
+prove who wrote it.</p>
 <footer id="footer"></footer></section>
 </main>
 """

@@ -1131,3 +1131,97 @@ class TestRemediationDeadlines:
             squawk.engine.write_disposition(
                 str(root), "eng-1", [{"finding": "x", "state": "in progress", "by": "r"}], {})
         assert sorted(p.name for p in root.iterdir()) == before
+
+
+class TestTheIntegrityLineCoversTheReportedRuns:
+    """Both reports say whether the evidence was checked. They printed the last
+    `squawk verify`'s status as it stood, with no date, whatever runs it had
+    covered: found 2026-12-19, when both said `ok` from a verify nine days
+    older than every run in the engagement. A run no verify has seen is not
+    checked, and a report must not call it `ok`.
+
+    The fixture's verify ran at 2026-12-10 20:51 UTC and covered the two older
+    runs; the third was written after it."""
+
+    OLD = ("20261201T100000Z-url", "20261202T100000Z-url")
+    NEW = "20261219T233826Z-url"
+    AT = "20261210T205105Z"
+
+    def _run(self, root, rid, session="eng-1"):
+        d = root / rid
+        d.mkdir(parents=True)
+        (d / "manifest.json").write_text(json.dumps({
+            "run_id": rid, "session": session, "service": "recon", "scope": "url",
+            "service_label": "Recon", "target": "http://192.0.2.18",
+            "not_covered": "No active scan.", "ledger": [
+                {"tool": "recon", "status": "ok", "detail": "1 finding(s)",
+                 "coverage": {"examined": 3, "unit": "probes"}}]}))
+        (d / "findings.json").write_text("[]")
+
+    def _root(self, tmp_path, states=None, newer=True):
+        root = tmp_path / "ev"
+        for rid in self.OLD + ((self.NEW,) if newer else ()):
+            self._run(root, rid)
+        states = states or {}
+        runs = [{"run_id": rid, "state": states.get(rid, "ok")} for rid in self.OLD]
+        bad = sum(1 for r in runs if r["state"] != "ok")
+        squawk.evidence.save_verify(str(root), {
+            "at": self.AT, "status": "failed" if bad else "ok", "runs": runs,
+            "total": len(runs), "summary": "%d run(s) verified unaltered since they "
+            "were written; no decisions recorded." % len(runs)})
+        return root
+
+    def _report(self, root, capsys, *extra):
+        rc = squawk.cli.main(["report", "eng-1", "--evidence", str(root), *extra])
+        assert rc == 0
+        return capsys.readouterr().out
+
+    @staticmethod
+    def _integrity(text):
+        return text.split("## Evidence integrity", 1)[1].strip().split("\n\n")[0]
+
+    def test_a_run_written_after_the_verify_is_not_called_ok(self, tmp_path, capsys):
+        line = self._integrity(self._report(self._root(tmp_path), capsys))
+        assert not line.startswith("`ok`"), line
+        assert line.startswith("`not verified`"), line
+        assert "2026-12-10 20:51 UTC" in line
+        assert "1 of these 3 run(s)" in line and self.NEW in line
+
+    def test_the_share_copy_says_the_same_in_its_header_and_its_section(
+            self, tmp_path, capsys):
+        out = tmp_path / "share"
+        self._report(self._root(tmp_path), capsys, "--share", "--out", str(out),
+                     "--format", "md")
+        text = next(out.glob("*.md")).read_text()
+        assert "evidence check: **ok**" not in text
+        assert "evidence check: **not verified**" in text
+        assert self._integrity(text).startswith("`not verified`")
+        assert "This shows the evidence has not changed" not in text
+
+    def test_the_web_share_page_carries_the_judged_result(self, tmp_path):
+        root = self._root(tmp_path)
+        with _serve(str(root), str(tmp_path)) as base:
+            status, body = _get(base + "/report?session=eng-1")
+        assert status == 200
+        data = json.loads(body.split("id='report-data'>", 1)[1]
+                          .split("</script>", 1)[0])
+        assert data["verify"]["status"] == "not verified"
+        assert self.NEW in data["verify"]["summary"]
+
+    def test_every_run_covered_and_ok_reads_ok_with_its_date(self, tmp_path, capsys):
+        line = self._integrity(self._report(self._root(tmp_path, newer=False), capsys))
+        assert line.startswith("`ok`"), line
+        assert "all 2 run(s)" in line and "2026-12-10 20:51 UTC" in line
+
+    def test_a_covered_run_that_did_not_verify_fails_and_is_named(self, tmp_path, capsys):
+        root = self._root(tmp_path, states={self.OLD[0]: "altered"}, newer=False)
+        line = self._integrity(self._report(root, capsys))
+        assert line.startswith("`failed`"), line
+        assert self.OLD[0] in line and "altered" in line
+
+    def test_no_verify_at_all_reads_never(self, tmp_path, capsys):
+        root = self._root(tmp_path)
+        os.remove(root / squawk.evidence.VERIFY_FILE)
+        line = self._integrity(self._report(root, capsys))
+        assert line.startswith("`never`"), line
+        assert "3 run(s)" in line

@@ -662,7 +662,8 @@ def check_target(t: dict, lab: str, ev: str, host: str = LOOPBACK) -> None:
                  rc == 0 and man is not None and finds is not None,
                  "rc=%d %s" % (rc, d or "no run")):
         return
-    assert man is not None and finds is not None
+    if man is None or finds is None:      # check() above has said so
+        return
     ledger = {r["tool"]: r for r in man.get("ledger", [])}
     gaps = {tool: r.get("detail", "") for tool, r in ledger.items()
             if r.get("status") in ("gap", "error", "skipped")}
@@ -830,7 +831,8 @@ def check_cloud_target(t: dict, ev: str, aws: Optional[Dict[str, str]]) -> None:
         for tool in t["stages"]:
             CLOUD_RESULTS.append((tool, "failed", "the run did not complete (rc=%d)" % rc))
         return
-    assert d is not None and man is not None and finds is not None
+    if d is None or man is None or finds is None:      # check() above has said so
+        return
     ledger = {r.get("tool"): r for r in man.get("ledger", [])}
     usable = set()
     for tool, names in t["stages"].items():

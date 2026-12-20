@@ -131,7 +131,7 @@ sha256 of every release download.
 ### Pinned versions
 
 Every scanner the installer fetches is pinned in one table at the top of
-`install-tools.sh`: the eight release binaries by version and by the sha256 of
+`install-tools.sh`: the nine release binaries by version and by the sha256 of
 each platform's asset, the five pipx scanners by version, and the ZAP image by
 digest. A download whose sha256 is not the pinned one is refused and nothing is
 installed. `--install` fetches what is missing at its pin and names a tool that
@@ -327,8 +327,8 @@ script serves **apt** (Debian, Kali, Ubuntu), **dnf** and **yum** (Fedora, RHEL,
 Rocky, Alma), **apk** (Alpine), **pacman** (Arch), **zypper** (openSUSE) and
 **brew** (macOS). Distribution knowledge is confined to one table and one
 dispatch; everything after it is shared. The heavy tools need no package manager
-at all — syft, grype, trivy, trufflehog, hadolint, osv-scanner, dockle and
-nuclei come from their GitHub releases, and semgrep, bandit, checkov, zizmor and
+at all — gitleaks, syft, grype, trivy, trufflehog, hadolint, osv-scanner,
+dockle and nuclei come from their GitHub releases, and semgrep, bandit, checkov, zizmor and
 schemathesis from pipx, each at a pinned version (above) — so most of the
 toolbench lands even on a system it does not recognise.
 
@@ -383,6 +383,7 @@ on a command line, where shell history keeps it.
 | `SQUAWK_GARAK_BIN` | yes | no | The garak executable, for an install that is not on `PATH`. |
 | `SQUAWK_GH_REPO` | yes | no | The GitHub repository (`owner/name`) for baselines when `--gh-repo` is not given. |
 | `SQUAWK_INSTALL_FACTS` | no | no | Set by Squawk for `install-tools.sh`: the file the installer writes what it fetched to. Do not set it yourself. |
+| `SQUAWK_DOCTOR_COMMAND` | no | no | Set by Squawk for `install-tools.sh`: the command its last line tells you to run next. Do not set it yourself. |
 | `SQUAWK_NVD_API_KEY` | no | yes | An NVD API key. Without it, NVD requests are spaced out. |
 | `SQUAWK_PROFILE` | yes | no | The `squawk.toml` to run under when `--profile` is not given. |
 | `SQUAWK_REPO` | yes | no | The repository to scan when `--repo` is not given. |

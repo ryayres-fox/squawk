@@ -23,6 +23,88 @@ Where a decision looks arbitrary, one of four documents says why:
 [`CORRELATION-DESIGN.md`](docs/CORRELATION-DESIGN.md) for how findings are
 joined across layers.
 
+## 0.15.1 — 2026-12-20
+
+### Fixed
+
+- **A report no longer calls unchecked evidence `ok`.** Both reports, the
+  Markdown and the share copy (its header and its integrity section, and the
+  web page's), printed the last `squawk verify` result as it stood, with no
+  date, whatever runs that verify had covered: an engagement whose every run
+  was written after the last verify read `ok`. The line now judges the runs
+  in the report: `not verified` when any was written after the verify,
+  `failed` or `unverifiable` when one covered run did not check out, `ok`
+  only when every run was covered and verified. It names when the verify
+  ran and the runs it did not cover. The sentence under it no longer says the
+  evidence has not changed; it says what `squawk verify` checks.
+- **Every folder in a run is owner-only once it is sealed.** Sealing made
+  each file 0400 and left folders as the umask made them, so under `umask
+  002` a note's run folder, its attachments folder, and the cache folders a
+  scanner leaves in `raw/` (schemathesis's `.hypothesis`) were
+  `drwxrwxr-x`, which doctor's instrument check reports as a high gap. A
+  sealed run's folders, its own included, are now 0700.
+- **A Ctrl-C on a CLI run ends in one line, not a traceback.** One Ctrl-C
+  printed a full Python traceback and two printed two chained ones, so a stop
+  the engine had recorded right (aborted, session kept, scanner and container
+  gone) read as a crash.
+  `squawk run` now prints one line on stderr and exits 130. The line is read
+  from the run's own manifest: it says the run is recorded as aborted only
+  when it is, and says so when the record could not be written. `squawk.log`
+  now also says whether a stopped scanner's container was stopped, which was
+  a `docker ps` by hand.
+- **Two note attachments with the same file name are refused.** Every
+  attachment is copied into one folder under its own name, so `a/shot.png`
+  then `b/shot.png` kept only the second, and the note recorded the first
+  one's hash for a file no longer there. `squawk note` now refuses before
+  the editor opens and writes nothing; the engine refuses too, before a run
+  is claimed.
+- **The systemd unit quotes its arguments.** `install-service` wrote
+  `ExecStart=` with the paths bare, so an evidence folder with a space was
+  split in two, `%d` in it became the credentials folder, and `$HOME` was
+  expanded when the service started. Each argument is now quoted, with
+  `%` and `$` doubled, and a test has systemd read the line back.
+- **An image target that starts with `-` is refused.** The target goes to
+  trivy, syft and dockle as a positional argument, so `--target=--help`
+  was read as their option and recorded a run of four help texts.
+  The command line and the web UI now refuse it before anything runs; the
+  web UI also refuses a path on this machine, as the command line did.
+- **gitleaks is pinned, and a version that is not one says so.** gitleaks
+  came from the OS package at whatever version that was, and Debian's
+  build answers `gitleaks version` with "version is set by build
+  process", which doctor showed as the version. It is now a
+  release row in `install-tools.sh` at 8.30.1, checked by sha256, and
+  `--update` moves an OS copy to the pin. Doctor and the install
+  inventory show a version line with no number in it as "version not
+  reported". A test fails when a scanner the registry runs is neither
+  pinned nor named with the reason it is not.
+- **The commands Squawk prints for itself run this copy.** Doctor said
+  `python3 squawk.py --run selfaudit` on a zipapp install, where there is
+  no squawk.py; eight more strings in the server, the
+  installer, the self-audit and the web UI were written the same way.
+  Each now names the file that runs this copy, the `.pyz` or `squawk.py`,
+  by its absolute path. A structure test refuses a command for Squawk
+  written out by hand.
+- **Every line a run logs names the run.** GAP and DRIFT lines carried no
+  run id, and the web UI runs scans on threads, so two runs' lines mixed in
+  `squawk.log` with nothing to tell them apart. The run id is now
+  bound once when a run starts, and every line the run writes begins
+  `run=<run id>`.
+- **A run in a newer format is not read as this one.** Manifests and
+  digests record `schema_version`, and nothing read it: a run whose
+  manifest said schema 7 was listed as a normal run. A newer
+  version, or one that is not a whole number, is now named as unreadable
+  with the reason, and `verify` calls such a digest unverifiable. A run
+  from before the field is read as version 1.
+- **The install summary survives a record it cannot read.** The
+  installer's facts file is read after the install has run; a line that
+  was JSON but not an object crashed the summary there, and a file that
+  could not be read looked like nothing was downloaded. Both are now
+  notes, printed under their own heading and kept in `install.json`.
+- **The installer's last line names a command that runs.** `install-tools.sh`
+  ended with `python3 squawk.py --doctor`, which a zipapp install
+  has no file for. Squawk now passes its own command, and the script run
+  by hand names the `squawk.py` beside it by its full path.
+
 ## 0.15.0 — 2026-12-19
 
 A hardening release. Two reviews of the code before it, and what they

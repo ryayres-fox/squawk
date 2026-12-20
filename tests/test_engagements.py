@@ -93,7 +93,6 @@ class TestEngagements:
         assert self.E.load_engagements(root)["assignments"] == []
 
     def test_assign_rejects_an_empty_name_or_no_patterns(self, tmp_path):
-        import pytest
         with pytest.raises(ValueError):
             self.E.assign(str(tmp_path), "", ["x"])
         with pytest.raises(ValueError):
@@ -117,7 +116,6 @@ class TestEngagements:
         assert self.E.hidden_reports(root) == {"old-session"}
         self.E.unhide_report(root, "old-session")
         assert self.E.hidden_reports(root) == set()
-        import pytest
         with pytest.raises(ValueError):
             self.E.hide_report(root, "")
 
@@ -284,8 +282,7 @@ class TestAStoppedRunStaysInItsEngagement:
         def ctrl_c(cmd, cwd, timeout):
             raise KeyboardInterrupt
         _patch_all(monkeypatch, "run_cmd", ctrl_c)
-        with pytest.raises(KeyboardInterrupt):
-            squawk.cli.main(args)
+        assert squawk.cli.main(args) == 130, "a Ctrl-C ends the command with 130"
         stopped = [m for m in squawk.list_runs(root) if m.get("aborted")]
         assert len(stopped) == 1, stopped
         return root, str(stopped[0]["run_id"])

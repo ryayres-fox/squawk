@@ -17,6 +17,7 @@ import squawk
 
 from support import (
     _patch_all,
+    assert_version_line,
 )
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -38,11 +39,10 @@ class TestFieldReports20260905:
                              capture_output=True, text=True, cwd=parent, timeout=120)
         assert res.returncode == 0, res.stdout + res.stderr
         assert "ModuleNotFoundError" not in (res.stdout + res.stderr)
-        assert res.stdout.strip() == "squawk %s" % squawk.core.version_text()
+        assert_version_line(res.stdout)
         res = subprocess.run([sys.executable, "-m", "squawk", "--version"],
                              capture_output=True, text=True, cwd=parent, timeout=120)
-        assert res.stdout.strip() == "squawk %s" % squawk.core.version_text(), \
-            "-m still has to work"
+        assert_version_line(res.stdout)     # -m still has to work
 
     def test_status_names_the_service_it_generated(self, tmp_path, monkeypatch):
         """After a reboot, `status` said only "stale pid file" while the unit
@@ -277,7 +277,24 @@ class TestLifecycle:
         import sys
         res = subprocess.run([sys.executable, ENTRY, "--version"],
                              capture_output=True, text=True, timeout=20)
-        assert res.stdout.strip() == "squawk %s" % squawk.core.version_text()
+        assert_version_line(res.stdout)
+
+    def test_the_version_check_holds_when_the_cached_build_is_stale(self, monkeypatch):
+        """A commit while the suite runs leaves this process's cached build
+        behind the one a fresh `--version` reads. The check must still pass
+        for a right line, and still refuse a wrong one."""
+        import subprocess
+        import sys
+        monkeypatch.setattr(squawk.core, "_BUILD", ["000000000000"])
+        res = subprocess.run([sys.executable, ENTRY, "--version"],
+                             capture_output=True, text=True, timeout=20)
+        assert_version_line(res.stdout)
+        for wrong in ("squawk 0.0.1 (build %s)" % ("a" * 12),
+                      "squawk %s" % squawk.__version__,
+                      "squawk %s (build )" % squawk.__version__,
+                      "squawk %s (build abc)" % squawk.__version__):
+            with pytest.raises(AssertionError):
+                assert_version_line(wrong)
 
     def test_install_service_writes_a_unit_or_declines_honestly(self, tmp_path, monkeypatch):
         import argparse
@@ -289,8 +306,15 @@ class TestLifecycle:
         assert squawk.cmd_install_service(args, str(tmp_path / "ev")) == 0
         unit = tmp_path / ".config" / "systemd" / "user" / "squawk.service"
         body = unit.read_text()
-        assert "ExecStart=" in body and "--evidence %s" % (tmp_path / "ev") in body
-        assert "Restart=on-failure" in body and "--host 127.0.0.1" in body
+        # Read as arguments: the unit quotes each one (a path with a space
+        # was split). No `%` or `$` in these paths, so shlex reads them as
+        # systemd does; test_installer checks that with systemd itself.
+        import shlex
+        line = next(ln for ln in body.splitlines() if ln.startswith("ExecStart="))
+        argv = shlex.split(line[len("ExecStart="):])
+        assert argv[argv.index("--evidence") + 1] == str(tmp_path / "ev"), argv
+        assert argv[argv.index("--host") + 1] == "127.0.0.1", argv
+        assert "Restart=on-failure" in body
         assert oct(unit.stat().st_mode & 0o777) == "0o600"
 
 
@@ -380,6 +404,31 @@ class TestStopStopsTheScanner:
             "a second Ctrl-C skipped stopping the container"
         assert took < squawk.CHILD_GRACE_SECONDS + 3, \
             "the second Ctrl-C should cut the grace wait short, took %.1fs" % took
+
+    @pytest.mark.parametrize("record,said", [
+        ({"container": "squawk-zap-active-x", "stopped": True, "detail": ""},
+         "container squawk-zap-active-x stopped"),
+        ({"container": "squawk-zap-active-x", "stopped": None,
+          "detail": "docker did not answer"},
+         "container squawk-zap-active-x NOT stopped: docker did not answer"),
+    ])
+    def test_the_log_says_whether_the_container_was_stopped(self, tmp_path, monkeypatch,
+                                                           caplog, record, said):
+        """squawk.log said a stopped run was aborted, and not whether its
+        container was stopped; the check was `docker ps` by hand (found
+        2026-12-19). The Ctrl-C path now logs the stop's own record."""
+        import logging
+        monkeypatch.setattr(squawk.proc, "container_of", lambda cmd: "squawk-zap-active-x")
+        monkeypatch.setattr(squawk.proc, "stop_container", lambda name: dict(record))
+        monkeypatch.setattr(logging.getLogger("squawk"), "propagate", True)
+        pidfile = str(tmp_path / "pids")
+        presser = self._ctrl_c_twice(pidfile, gap=0.0)
+        with caplog.at_level(logging.WARNING, logger="squawk"):
+            with pytest.raises(KeyboardInterrupt):
+                squawk.run_cmd(["sh", "-c", self.TERM_DEAF, "sh", pidfile], None, 600)
+        presser.join(10)
+        lines = [r.getMessage() for r in caplog.records]
+        assert any(said in ln and "stopped by KeyboardInterrupt" in ln for ln in lines), lines
 
     def test_a_ctrl_c_during_the_timeout_cleanup_still_kills_the_scanner(self, tmp_path):
         """The timeout path had the same hole: a Ctrl-C inside its grace

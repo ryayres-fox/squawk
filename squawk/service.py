@@ -10,22 +10,21 @@ import time
 import urllib.error
 import urllib.request
 import webbrowser
-import zipfile
 from http.server import ThreadingHTTPServer
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 from squawk.core import (
     ABORT_SWEEP_AGE,
-    APP_DIR,
     DEFAULT_EVIDENCE,
-    ENTRY_PATH,
     LOG,
     SERVE_LOG,
     __version__,
     _report,
     build_id,
+    entry_file,
     evidence_writable,
     resolve_repo,
+    self_command,
     tool_path,
     version_text,
 )
@@ -53,14 +52,8 @@ def unit_path() -> str:
 
 
 def unit_entry() -> str:
-    """The file a unit's ExecStart runs: `squawk.py` in a checkout, the
-    archive itself in a zipapp. From a zipapp, APP_DIR is the `.pyz` and
-    ENTRY_PATH names a member inside it (`…/squawk.pyz/squawk.py`), which no
-    interpreter can open: a unit written from the release restarted on that
-    path every 3 s until stopped by hand (Kali, 2026-10-13, restart 7,281)."""
-    if os.path.isfile(APP_DIR) and zipfile.is_zipfile(APP_DIR):
-        return APP_DIR
-    return ENTRY_PATH
+    """The file a unit's ExecStart runs: `core.entry_file`."""
+    return entry_file()
 
 
 def _service_state() -> Optional[str]:
@@ -274,7 +267,8 @@ def start_daemon(args: argparse.Namespace, root: str) -> int:
                 print("  URL      : %s" % rec.get("url", ""))
                 print("  PID      : %s" % rec["pid"])
                 print("  Log      : %s" % log_path)
-                print("  Stop     : squawk.py --stop   ·   Status: squawk.py --status")
+                print("  Stop     : %s" % self_command("--stop"))
+                print("  Status   : %s" % self_command("--status"))
                 if args.open:
                     webbrowser.open(str(rec.get("url", "")))
                 return 0
@@ -313,6 +307,25 @@ def start_daemon(args: argparse.Namespace, root: str) -> int:
     os._exit(rc)
 
 
+def systemd_arg(arg: str) -> str:
+    """One argument as a systemd command line reads it back unchanged:
+    double-quoted, with `\\` and `"` escaped, `%` written `%%` (a specifier
+    otherwise) and `$` written `$$` (a variable otherwise).
+
+    The unit wrote its paths bare. An evidence path with a space became two
+    arguments, and one with `%d` in it was rewritten by systemd to its
+    credentials directory, so the service would have written its evidence
+    somewhere else and said nothing (found 2026-12-20, read back from a
+    loaded unit with `systemctl --user show`)."""
+    quoted = '"%s"' % arg.replace("\\", "\\\\").replace('"', '\\"')
+    return quoted.replace("%", "%%").replace("$", "$$")
+
+
+def exec_line(argv: List[str]) -> str:
+    """An ExecStart value: each argument through `systemd_arg`."""
+    return " ".join(systemd_arg(a) for a in argv)
+
+
 def cmd_install_service(args: argparse.Namespace, root: str) -> int:
     """Write a systemd user unit so Squawk starts at login and restarts on
     failure. The unit is generated, not described; enabling it is left to you
@@ -337,10 +350,11 @@ def cmd_install_service(args: argparse.Namespace, root: str) -> int:
             "After=network.target\n"
             "StartLimitIntervalSec=60\nStartLimitBurst=5\n\n"
             "[Service]\nType=simple\n"
-            "ExecStart=%s %s --host %s --port %d --evidence %s\n"
+            "ExecStart=%s\n"
             "Restart=on-failure\nRestartSec=3\nEnvironment=PYTHONUNBUFFERED=1\n\n"
             "[Install]\nWantedBy=default.target\n"
-            % (sys.executable, script, args.host, args.port, root))
+            % exec_line([sys.executable, script, "--host", args.host,
+                         "--port", str(args.port), "--evidence", root]))
     with open(unit, "w", encoding="utf-8") as fh:
         fh.write(body)
     os.chmod(unit, 0o600)
@@ -414,7 +428,7 @@ def serve_web(args: argparse.Namespace) -> int:
         LOG.error("abort sweep failed at start: %s", exc)
         print("  Note     : could not sweep for unfinished runs (%s); "
               "see `squawk verify`" % exc)
-    print("Ctrl-C to stop; or from another shell: squawk.py --stop | --status | --restart")
+    print("Ctrl-C to stop, or from another shell: %s" % self_command("--stop"))
     # SIGTERM (from --stop, systemd, or a kill) ends the serve loop cleanly.
     # shutdown() must run on a thread other than the one in serve_forever().
     if threading.current_thread() is threading.main_thread():
@@ -469,10 +483,12 @@ __all__ = [
     'cmd_install_service',
     'cmd_status',
     'cmd_stop',
+    'exec_line',
     'port_is_free',
     'report_no_start',
     'serve_web',
     'start_daemon',
+    'systemd_arg',
     'unit_entry',
     'unit_path',
 ]

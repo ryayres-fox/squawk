@@ -9,9 +9,6 @@ target-version = "py311"
 
 [lint]
 select = ["E", "F", "I", "UP", "B", "S", "RUF"]
-ignore = [
-  "S101",  # assert is the point of a test file
-]
 
 [lint.isort]
 # squawk's test-only helper module (tests/workflow_shapes.py), imported by the
@@ -21,7 +18,11 @@ ignore = [
 known-local-folder = ["workflow_shapes", "support"]
 
 [lint.per-file-ignores]
-"**/test_*.py" = ["S105", "S106"]  # fixtures name tokens that are not secrets
+# S105/S106: fixtures name tokens that are not secrets. S101: assert is the
+# point of a test file. Outside the tests an assert is a guard that `python -O`
+# removes, so S101 holds there: it was ignored for every file, and a guard
+# written as an assert passed lint (found 2026-12-18).
+"**/test_*.py" = ["S105", "S106", "S101"]
 
 # Squawk deliberately targets Python 3.9, so it stands up on a bare machine's
 # system Python. The pyupgrade (UP) rules are off for it: UP045 would rewrite
@@ -39,7 +40,7 @@ known-local-folder = ["workflow_shapes", "support"]
 "squawk-dashboard.py" = ["UP"]
 "squawk/*.py" = ["UP"]
 "squawk/proc.py" = ["S603", "S607"]
-"tests/*.py" = ["UP", "S603", "S607"]
+"tests/*.py" = ["UP", "S603", "S607", "S101"]
 "dev/*.py" = ["UP", "S603", "S607"]
 
 # S310/S323 for the probes only: they send http/https requests to test targets

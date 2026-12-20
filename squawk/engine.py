@@ -22,6 +22,7 @@ from squawk.core import (
     DISPOSITIONS_FILE,
     LOG,
     NOTE_SECTIONS,
+    RUN_ID,
     SCANNERS,
     SEVERITY_ORDER,
     TOOL_CONFIG_NOTES,
@@ -898,6 +899,9 @@ def execute_service(service: Service, target: str, evidence_root: str,
     already created is written up as aborted, under its target, rather than
     left as a nameless directory that no page can see."""
     seen: Dict[str, str] = {}
+    # _execute_service_inner binds the run id once it has one; this puts back
+    # what the thread had before, however the run ends.
+    outside = RUN_ID.set("")
 
     def _capture(ev: dict) -> None:
         if ev.get("phase") == "run":
@@ -914,6 +918,8 @@ def execute_service(service: Service, target: str, evidence_root: str,
             record_aborted_run(seen["run_dir"],
                                "interrupted: %s" % (str(exc) or type(exc).__name__))
         raise
+    finally:
+        RUN_ID.reset(outside)
 
 
 def which_squawk() -> Dict[str, str]:
@@ -953,6 +959,21 @@ def _ledger_rows(results: List[StageResult]) -> List[dict]:
     ]
 
 
+def _owner_only(*dirs: str) -> None:
+    """Owner-only, explicitly, rather than whatever the ambient umask allows.
+    The evidence root is already 0700, and under `umask 000` the run
+    directories inside it were created 0777 — world-writable directories
+    holding findings.json, protected only by the parent's mode. That is one
+    permission change away from evidence anyone can edit, and evidence that
+    can be edited is not evidence. Measured in a container, not assumed. A
+    failure is reported by the host self-audit instead."""
+    for d in dirs:
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+
+
 def _execute_service_inner(service: Service, target: str, evidence_root: str,
                            base: str,
                            progress: Optional[Callable[[dict], None]] = None,
@@ -964,22 +985,13 @@ def _execute_service_inner(service: Service, target: str, evidence_root: str,
         profile = profile_for(evidence_root)
     os.makedirs(evidence_root, exist_ok=True)
     rid, run_dir = claim_run_dir(evidence_root, service.scope)
+    RUN_ID.set(rid)
     raw_dir = os.path.join(run_dir, "raw")
     os.makedirs(raw_dir, exist_ok=True)
     _write_started(run_dir, rid, service, target, session)
     if progress:
         progress({"phase": "run", "run_dir": run_dir, "run_id": rid})
-    # Owner-only, explicitly, rather than whatever the ambient umask allows.
-    # The evidence root is already 0700, and under `umask 000` the run
-    # directories inside it were created 0777 — world-writable directories
-    # holding findings.json, protected only by the parent's mode. That is one
-    # permission change away from evidence anyone can edit, and evidence that
-    # can be edited is not evidence. Measured in a container, not assumed.
-    for d in (run_dir, raw_dir):
-        try:
-            os.chmod(d, 0o700)
-        except OSError:
-            pass                      # reported by the host self-audit instead
+    _owner_only(run_dir, raw_dir)
 
     LOG.info("run start: id=%s service=%s scope=%s target=%s",
              rid, service.key, service.scope, target)
@@ -1003,8 +1015,8 @@ def _execute_service_inner(service: Service, target: str, evidence_root: str,
         ledger_rows.append("%s\t%s\t%s\t%s\t%s" % (
             res.tool, res.mode, res.status, res.detail, res.raw_file or "-"))
         LOG.log(logging.WARNING if res.status == "error" else logging.INFO,
-                "stage: run=%s tool=%s mode=%s status=%s detail=%s",
-                rid, res.tool, res.mode, res.status, res.detail)
+                "stage: tool=%s mode=%s status=%s detail=%s",
+                res.tool, res.mode, res.status, res.detail)
         if progress:
             progress({"phase": "done", "i": idx, "n": total, "tool": res.tool,
                       "mode": res.mode, "status": res.status, "detail": res.detail,
@@ -1064,6 +1076,19 @@ def _collect_identities(results: List[StageResult]) -> Dict[str, List[str]]:
 # --------------------------------------------------------------------------- #
 
 
+def attachment_clashes(paths: List[str]) -> List[str]:
+    """The attachments that share a file name with another, as
+    "name (path, path)", in the order given. Every attachment is copied into
+    one folder under its own name, so a second `shot.png` would overwrite the
+    first: the evidence lost, and its hash still recorded for a file that is
+    no longer there (found 2026-12-20)."""
+    by_name: Dict[str, List[str]] = {}
+    for src in paths:
+        by_name.setdefault(os.path.basename(src), []).append(src)
+    return ["%s (%s)" % (name, ", ".join(srcs))
+            for name, srcs in by_name.items() if len(srcs) > 1]
+
+
 def write_note(evidence_root: str, target: str, fields: Dict[str, str],
                attachments: Optional[List[str]] = None,
                session: str = "") -> Dict[str, object]:
@@ -1081,6 +1106,10 @@ def write_note(evidence_root: str, target: str, fields: Dict[str, str],
     did not run reading like a clean one.
     """
     problems = note_problems(fields)
+    clashes = attachment_clashes(attachments or [])
+    if clashes:
+        problems.append("two attachments share a name, and one would overwrite "
+                        "the other: %s" % "; ".join(clashes))
     if problems:
         raise ValueError("; ".join(problems))
 
@@ -1520,6 +1549,7 @@ __all__ = [
     'ARTIFACT_TOOLS',
     'FINDING_EXIT_CODES',
     'STOP_SLACK_SECONDS',
+    'attachment_clashes',
     'claim_run_dir',
     'execute_service',
     'profile_for',

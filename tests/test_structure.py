@@ -1,9 +1,11 @@
 """The package's shape: layering, exports, docstrings, and where a patch lands.
 """
 
+import ast
 import os
+import re
 import sys
-from typing import ClassVar, Dict
+from typing import ClassVar, Dict, Tuple
 
 import pytest
 
@@ -113,10 +115,21 @@ class TestPackageShape:
 
     # What makes a module one that runs programs: the imports and calls that
     # start or signal another process. They all live in `proc`.
-    PROCESS_IMPORTS = frozenset({"subprocess", "signal", "multiprocessing", "pty"})
-    PROCESS_CALLS = frozenset({"os.system", "os.popen", "os.kill", "os.killpg",
-                               "os.fork", "os.spawnv", "os.spawnvp", "os.execv",
-                               "os.execvp", "os.posix_spawn", "os.posix_spawnp"})
+    # `asyncio` and `concurrent` start processes too (`create_subprocess_exec`,
+    # `ProcessPoolExecutor`); a planted `create_subprocess_exec` passed the
+    # old list (found 2026-12-18). Neither is used, so either now needs a
+    # listed reason.
+    PROCESS_IMPORTS = frozenset({"subprocess", "signal", "multiprocessing", "pty",
+                                 "asyncio", "concurrent", "_posixsubprocess"})
+    # `os` functions that start, replace, signal or wait on a process, by
+    # prefix, so a variant the list never named (`os.execvpe`, `os.spawnlp`,
+    # `os.forkpty`) is caught without an edit here.
+    PROCESS_CALL_PREFIXES = ("system", "popen", "kill", "fork", "spawn", "exec",
+                             "posix_spawn", "wait", "startfile", "pidfd")
+
+    @classmethod
+    def _starts_a_process(cls, os_name):
+        return os_name.startswith(cls.PROCESS_CALL_PREFIXES)
 
     # The process work outside `proc`, by function, each on purpose. Squawk
     # runs its scanners through `proc`; these are the few places that start or
@@ -125,7 +138,7 @@ class TestPackageShape:
     # (`None`) means the `import subprocess` the listed function needs.
     PROCESS_EXCEPTIONS = frozenset({
         ("cli", None), ("cli", "_edit"),                      # the user's $EDITOR
-        ("installer", None), ("installer", "run_installer"),  # install-tools.sh
+        ("installer", None), ("installer", "_run_script"),  # install-tools.sh
         ("probes", None), ("probes", "_aws_json_env"),        # the AWS CLI, read-only
         ("runtime", "_alive"),                                # os.kill(pid, 0): alive?
         ("service", "cmd_stop"),                              # signal the daemon
@@ -151,9 +164,13 @@ class TestPackageShape:
                 elif isinstance(child, ast.ImportFrom) and not child.level:
                     if (child.module or "").split(".")[0] in cls.PROCESS_IMPORTS:
                         found.append((child.lineno, "from %s import" % child.module, fn))
+                    elif child.module == "os":
+                        found.extend((child.lineno, "from os import " + a.name, fn)
+                                     for a in child.names if cls._starts_a_process(a.name))
                 elif isinstance(child, ast.Attribute) and isinstance(child.value, ast.Name):
                     dotted = "%s.%s" % (child.value.id, child.attr)
-                    if dotted in cls.PROCESS_CALLS or child.value.id in cls.PROCESS_IMPORTS:
+                    if ((child.value.id == "os" and cls._starts_a_process(child.attr))
+                            or child.value.id in cls.PROCESS_IMPORTS):
                         found.append((child.lineno, dotted, fn))
                 visit(child, inner)
 
@@ -178,6 +195,26 @@ class TestPackageShape:
             (3, "from subprocess import", None), (5, "import multiprocessing.pool", "f"),
             (6, "os.killpg", "f"), (7, "os.system", "f"), (11, "subprocess.run", "g")]
 
+    def test_the_process_walk_sees_asyncio_and_os_variants(self):
+        """`asyncio.create_subprocess_exec` passed this test, and so would an
+        `os` variant the old list never named."""
+        src = ("import asyncio\n"
+               "def f():\n"
+               "    return asyncio.create_subprocess_exec('id')\n"
+               "from concurrent.futures import ProcessPoolExecutor\n"
+               "def g():\n"
+               "    os.execvpe('x', [], {})\n"
+               "    os.spawnlp(0, 'x')\n"
+               "    os.forkpty()\n"
+               "from os import system, path\n"
+               "def h():\n"
+               "    return os.path.join('a')\n")
+        assert self._process_io(src) == [
+            (1, "import asyncio", None), (3, "asyncio.create_subprocess_exec", "f"),
+            (4, "from concurrent.futures import", None), (6, "os.execvpe", "g"),
+            (7, "os.spawnlp", "g"), (8, "os.forkpty", "g"),
+            (9, "from os import system", None)]
+
     def test_only_proc_does_process_io_but_where_listed(self):
         """`core` is the domain model, and Squawk runs its scanners through
         `proc`, so a reader can reason about `Finding` without process
@@ -200,6 +237,59 @@ class TestPackageShape:
         assert not found, "process work outside proc, not listed: %s" % found
         assert used == self.PROCESS_EXCEPTIONS, \
             "stale process exceptions: %s" % sorted(self.PROCESS_EXCEPTIONS - used)
+
+    # Ways to run or import code that no static walk can follow: the layer
+    # test above reads `import` statements, and `importlib.import_module(
+    # "squawk.web")` passed it (found 2026-12-18). None is used, so none is
+    # allowed. `pkgutil.get_data` reads a file the zipapp carries; any other
+    # `pkgutil` name can import.
+    DYNAMIC_IMPORTS = frozenset({"importlib", "imp", "runpy", "zipimport"})
+    DYNAMIC_CALLS = frozenset({"__import__", "exec", "eval", "compile"})
+
+    @classmethod
+    def _dynamic_code(cls, src):
+        """Each import of, or call to, something that loads code by a name
+        built at run time, as `(line, what)`."""
+        import ast
+        found = []
+        for node in ast.walk(ast.parse(src)):
+            if isinstance(node, ast.Import):
+                found.extend((node.lineno, "import " + a.name) for a in node.names
+                             if a.name.split(".")[0] in cls.DYNAMIC_IMPORTS)
+            elif isinstance(node, ast.ImportFrom) and not node.level:
+                if (node.module or "").split(".")[0] in cls.DYNAMIC_IMPORTS:
+                    found.append((node.lineno, "from %s import" % node.module))
+            elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                  and node.func.id in cls.DYNAMIC_CALLS):
+                found.append((node.lineno, node.func.id + "()"))
+            elif (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                  and node.value.id == "pkgutil" and node.attr != "get_data"):
+                found.append((node.lineno, "pkgutil." + node.attr))
+        return sorted(found)
+
+    def test_the_dynamic_code_walk_sees_each_spelling(self):
+        src = ("import importlib\n"
+               "def f():\n"
+               "    importlib.import_module('squawk.web')\n"
+               "    __import__('squawk.web')\n"
+               "    exec('import squawk.web')\n"
+               "from importlib import import_module\n"
+               "x = re.compile('a')\n"
+               "b = pkgutil.get_data('squawk', 'x')\n"
+               "m = pkgutil.iter_modules()\n")
+        assert self._dynamic_code(src) == [
+            (1, "import importlib"), (4, "__import__()"), (5, "exec()"),
+            (6, "from importlib import"), (9, "pkgutil.iter_modules")]
+
+    def test_no_module_loads_code_by_a_name_built_at_run_time(self):
+        """So the layer and process tests see every import there is."""
+        found = []
+        for name in sorted(os.listdir(self._pkg())):
+            if name.endswith(".py"):
+                with open(os.path.join(self._pkg(), name), encoding="utf-8") as fh:
+                    found += ["%s:%d %s" % (name, line, what)
+                              for line, what in self._dynamic_code(fh.read())]
+        assert found == [], found
 
     @staticmethod
     def _module_patches(src):
@@ -452,6 +542,128 @@ class TestPackageShape:
             "CI does not run the type gate against the floor"
 
 
+class TestEveryCommandForSquawkComesFromOnePlace:
+    """Doctor told a zipapp install to run `python3 squawk.py --run
+    selfaudit`, and there is no squawk.py there (found 2026-12-20). Nine
+    strings spelled a command for Squawk by hand. `core.self_command` names
+    the file that runs this copy; a string in the package that writes
+    `squawk.py` or `squawk.pyz` followed by an option or a subcommand is
+    refused. Docstrings and comments may still name the files."""
+
+    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    # Built from the CLI's own table, so a new subcommand is covered with
+    # nothing to update here.
+    _PATTERN = re.compile(r"\bsquawk\.pyz?\s+(?:-|(?:%s)\b)" % "|".join(
+        re.escape(c) for c in squawk.cli.SUBCOMMANDS))
+
+    @classmethod
+    def _spelled(cls, source):
+        """Line numbers of string constants, not docstrings, that spell a
+        command for Squawk. Adjacent literals are one constant in the tree,
+        so a command split across two lines is still seen."""
+        tree = ast.parse(source)
+        docs = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef,
+                                 ast.AsyncFunctionDef)) and node.body:
+                first = node.body[0]
+                if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
+                    docs.add(id(first.value))
+        return sorted(n.lineno for n in ast.walk(tree)
+                      if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                      and id(n) not in docs and cls._PATTERN.search(n.value))
+
+    def test_the_check_sees_each_spelling(self):
+        source = ('"""Run `squawk.py --run x` to see."""\n'
+                  'a = "python3 squawk.py --run selfaudit"\n'
+                  'b = ("run <span>squawk.py --feeds"\n'
+                  '     "</span>")\n'
+                  'c = "SQUAWK_CLOUD_ACK=1 squawk.pyz serve"\n'
+                  'd = "squawk.pyz run cloudinventory"\n'
+                  'e = "the squawk.py beside this package"\n'
+                  'f = "squawk.py"\n'
+                  '# python3 squawk.py --update\n')
+        assert self._spelled(source) == [2, 3, 5, 6]
+
+    @classmethod
+    def _spelled_in_shell(cls, text):
+        """Line numbers of shell lines, not comments, that spell a command
+        for Squawk."""
+        return [i for i, line in enumerate(text.splitlines(), 1)
+                if not line.lstrip().startswith("#") and cls._PATTERN.search(line)]
+
+    def test_the_shell_check_skips_comments(self):
+        text = ('# python3 squawk.py --doctor\n'
+                'echo "Next: python3 squawk.py --doctor"\n'
+                'echo "Next: $NEXT"\n')
+        assert self._spelled_in_shell(text) == [2]
+
+    def test_no_command_for_squawk_is_spelled_by_hand(self):
+        found = []
+        pkg = os.path.join(self.ROOT, "squawk")
+        for name in sorted(os.listdir(pkg)):
+            if name.endswith(".py"):
+                with open(os.path.join(pkg, name), encoding="utf-8") as fh:
+                    found += ["squawk/%s:%d" % (name, n) for n in self._spelled(fh.read())]
+        # install-tools.sh ships with the app and prints a next step too.
+        with open(os.path.join(self.ROOT, "install-tools.sh"), encoding="utf-8") as fh:
+            found += ["install-tools.sh:%d" % n for n in self._spelled_in_shell(fh.read())]
+        assert not found, "use core.self_command: %s" % found
+
+
+class TestEverySecuritySuppressionSaysWhy:
+    """Build fundamental 6: a security lint suppression is one line, with
+    its reason beside it. A `# noqa: S603` with no reason was found in review
+    and fixed by hand (2026-12-18); nothing held it, so the next one would
+    pass. The reason may follow the codes on the line, or sit in the comment
+    lines directly above it."""
+
+    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    @classmethod
+    def _bare(cls, text):
+        """Line numbers of each `# noqa: S...` with no reason on the line and
+        no comment on the line above."""
+        import re
+        pattern = re.compile(r"#\s*noqa:\s*((?:S\d+[,\s]*)+)(.*)$")
+        lines = text.splitlines()
+        bare = []
+        for i, line in enumerate(lines):
+            m = pattern.search(line)
+            if not m:
+                continue
+            said_here = m.group(2).strip(" -:()")
+            said_above = i > 0 and lines[i - 1].strip().startswith("#")
+            if not said_here and not said_above:
+                bare.append(i + 1)
+        return bare
+
+    def test_the_check_sees_a_bare_suppression(self):
+        text = ("x = run(a)  # noqa: S603\n"
+                "y = run(b)  # noqa: S603, S607\n"
+                "z = run(c)  # noqa: S603 our own script\n"
+                "w = run(d)  # noqa: S310 -- https only\n"
+                "# The user's editor; a list, no shell.\n"
+                "v = run(e)  # noqa: S603\n"
+                "u = run(f)  # noqa: E501\n")
+        assert self._bare(text) == [1, 2]
+
+    def test_no_security_suppression_is_bare(self):
+        found = []
+        for sub in ("squawk", "dev", "tests"):
+            for cur, _dirs, files in os.walk(os.path.join(self.ROOT, sub)):
+                for name in sorted(files):
+                    if name.endswith(".py"):
+                        path = os.path.join(cur, name)
+                        with open(path, encoding="utf-8") as fh:
+                            found += ["%s:%d" % (os.path.relpath(path, self.ROOT), n)
+                                      for n in self._bare(fh.read())]
+        for name in ("squawk.py", "squawk-dashboard.py"):
+            with open(os.path.join(self.ROOT, name), encoding="utf-8") as fh:
+                found += ["%s:%d" % (name, n) for n in self._bare(fh.read())]
+        assert found == [], "a security noqa with no reason beside it: %s" % found
+
+
 class TestFunctionLength:
     """No function grows past about 80 lines; a change that would take one
     there extracts a named step instead.
@@ -460,10 +672,11 @@ class TestFunctionLength:
     changes made in the next two days took a function past 80 with nobody
     noticing. The table is
     every function over 80 lines on 2026-12-18 with its length then. It is a
-    ceiling and a ratchet: a listed function may not grow, one not listed may
-    not pass 80, and an entry must match the function as it is, so a function
-    that shrinks takes its lower number (or leaves the table) in the same
-    change, and cannot quietly grow back."""
+    ceiling: a listed function may not grow past it, and one not listed may
+    not pass 80. Only growth fails. A function that shrinks keeps its entry
+    until someone lowers it; the ratchet that made every shrink a hand edit
+    was dropped on 2026-12-20. An entry for a function that no longer
+    exists still fails, so a new function cannot inherit a stale ceiling."""
 
     LIMIT = 80
     CEILINGS: ClassVar[Dict[str, int]] = {
@@ -480,7 +693,7 @@ class TestFunctionLength:
         "analysis.storage_findings": 144,
         "cli.build_parser": 153,
         "cli.cmd_disposition": 81,
-        "cli.cmd_run": 203,
+        "cli.cmd_run": 188,
         "cli.doctor": 184,
         "cli.main": 147,
         "engine._execute_service_inner": 82,
@@ -488,7 +701,7 @@ class TestFunctionLength:
         "engine._write_evidence": 190,
         "evidence.record_aborted_run": 83,
         "evidence.verify_run": 87,
-        "installer.run_installer": 135,
+        "installer.run_installer": 124,
         "probes._audit_evidence": 112,
         "probes._audit_integrity": 100,
         "probes._federated_reach": 99,
@@ -588,14 +801,9 @@ class TestFunctionLength:
             elif ceiling is not None and n > ceiling:
                 problems.append("%s grew from %d to %d lines: extract a named step"
                                 % (name, ceiling, n))
-        for name, ceiling in sorted(self.CEILINGS.items()):
-            n = lengths.get(name)
-            if n is None:
+        for name in sorted(self.CEILINGS):
+            if name not in lengths:
                 problems.append("%s is listed and no longer exists: remove it" % name)
-            elif n <= self.LIMIT:
-                problems.append("%s is %d lines now: remove it from the table" % (name, n))
-            elif n < ceiling:
-                problems.append("%s shrank from %d to %d: lower its ceiling" % (name, ceiling, n))
         assert not problems, "\n".join(problems)
 
 
@@ -697,6 +905,86 @@ class TestEveryEnvironmentNameIsDocumented:
         wrong = {n: col for n, col in self._table().items()
                  if col != ("yes" if n in named else "no")}
         assert wrong == {}, "the Also TOWER_ column is wrong for: %s" % wrong
+
+    # The reads whose variable name is not a literal, by function, with how
+    # many each has. The table check above finds a name written out, an
+    # `env()` argument, or a webauth lookup; a name built anywhere else is
+    # invisible to it (a planted `os.environ.get("SQUAWK_" + x)` passed,
+    # found 2026-12-18). A new such read fails until it is listed here, and a
+    # listed function that gains one fails too, because its count changes.
+    BUILT_NAME_READS: ClassVar[Dict[Tuple[str, str], int]] = {
+        ("proc", "env"): 2,              # SQUAWK_/TOWER_ + a literal env() argument
+        ("decisions", "who"): 2,         # USER, LOGNAME: not Squawk's names
+        ("probes", "_authz_headers"): 1,  # AUTHZ_ENV: both names written out
+        ("probes", "_webauth_config"): 1,  # recorded as it runs, _webauth_asks
+    }
+
+    @staticmethod
+    def _built_name_reads(src):
+        """Each read of one environment variable whose name is not a string
+        literal, as `(line, function)`: `os.environ.get/pop/setdefault(x)`,
+        `os.environ[x]`, `os.getenv(x)`, and the same through `from os import
+        environ, getenv`."""
+        import ast
+
+        def is_environ(node):
+            return ((isinstance(node, ast.Attribute) and node.attr == "environ"
+                     and isinstance(node.value, ast.Name) and node.value.id == "os")
+                    or (isinstance(node, ast.Name) and node.id == "environ"))
+
+        def literal(node):
+            return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+        found = []
+
+        def visit(node, fn):
+            for child in ast.iter_child_nodes(node):
+                inner = child.name if isinstance(
+                    child, (ast.FunctionDef, ast.AsyncFunctionDef)) else fn
+                name = None
+                if isinstance(child, ast.Call):
+                    f = child.func
+                    if (isinstance(f, ast.Attribute) and f.attr in ("get", "pop", "setdefault")
+                            and is_environ(f.value)) or (
+                            isinstance(f, ast.Attribute) and f.attr == "getenv"
+                            and isinstance(f.value, ast.Name) and f.value.id == "os") or (
+                            isinstance(f, ast.Name) and f.id == "getenv"):
+                        name = child.args[0] if child.args else child
+                elif isinstance(child, ast.Subscript) and is_environ(child.value):
+                    name = child.slice
+                if name is not None and not literal(name):
+                    found.append((child.lineno, fn))
+                visit(child, inner)
+
+        visit(ast.parse(src), None)
+        return found
+
+    def test_the_built_name_walk_sees_each_spelling(self):
+        src = ("def f(x):\n"
+               "    a = os.environ.get('SQUAWK_' + 'PLANTED_HIDDEN')\n"
+               "    b = os.environ[x]\n"
+               "    c = os.getenv(x)\n"
+               "    d = environ.pop(x, None)\n"
+               "    e = getenv(x)\n"
+               "    ok = os.environ.get('SQUAWK_FINE')\n"
+               "    ok2 = os.environ['HOME']\n"
+               "    whole = dict(os.environ)\n"
+               "g = lambda k: os.environ.get('P_' + k)\n")
+        assert self._built_name_reads(src) == [
+            (2, "f"), (3, "f"), (4, "f"), (5, "f"), (6, "f"), (10, None)]
+
+    def test_every_built_environment_name_is_listed(self):
+        counts = {}
+        for path in self._sources():
+            if not path.endswith(".py"):
+                continue
+            module = os.path.basename(path)[:-3]
+            with open(path, encoding="utf-8") as fh:
+                for _line, fn in self._built_name_reads(fh.read()):
+                    counts[(module, fn)] = counts.get((module, fn), 0) + 1
+        assert counts == self.BUILT_NAME_READS, (
+            "environment reads with a built name, by function, differ from "
+            "BUILT_NAME_READS: found %s" % sorted(counts.items()))
 
     def test_the_oracle_sees_the_names_a_grep_misses(self, monkeypatch):
         """Three names never appear written out in the source. If the oracle

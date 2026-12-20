@@ -2155,6 +2155,31 @@ def aws_identity_readonly(arn: str, timeout: int = 20) -> Tuple[str, str]:
                        "write is not established" % (kind, name))
 
 
+def image_target_problem(key: str, target: str) -> Optional[str]:
+    """Why `target` cannot be the image a `key` run scans, or None.
+
+    The target goes to trivy, syft and dockle as a positional argument, so a
+    target that starts with `-` is read as one of their options: `--help`
+    gave four reports of help text and a recorded run (found 2026-12-20),
+    and an option that writes a file would write it. A path on this machine
+    is refused too: `syft <path>` scans the file, and an operator who
+    pointed this at Docker's own VM disk got an SBOM of a raw disk with CVEs
+    read out of it, labelled a container scan (2026-09-15). There is no path
+    this service can scan; `baggage` scans a directory."""
+    if target.startswith("-"):
+        return ("Service %r scans a container image, and %s starts with `-`, "
+                "which the scanners would read as one of their own options.\n"
+                "Pass a reference instead — `alpine:3.19`, "
+                "`ghcr.io/owner/app:tag`." % (key, target))
+    if os.path.exists(os.path.expanduser(target)):
+        return ("Service %r scans a container image, and %s is a path on this "
+                "machine.\n"
+                "Pass a reference instead — `alpine:3.19`, "
+                "`ghcr.io/owner/app:tag` — or use `--run baggage --target` to "
+                "scan a directory." % (key, target))
+    return None
+
+
 def dast_target_ok(url: str) -> Tuple[bool, str]:
     """DAST sends real attack traffic, so this refuses a public address unless
     SQUAWK_DAST_ACK is set — the same 'small, local, deliberate' stance as the
@@ -2285,6 +2310,7 @@ __all__ = [
     'dast_target_live',
     'dast_target_ok',
     'dockerfiles_in',
+    'image_target_problem',
     'is_dockerfile',
     'knob',
     'memory_args',

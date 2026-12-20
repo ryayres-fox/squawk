@@ -44,6 +44,7 @@ from squawk.core import (
     mask_email,
     nmap_report,
     redact_identifiers,
+    self_command,
     tool_path,
     vuln_db_ages,
 )
@@ -1048,21 +1049,21 @@ def _audit_freshness(out: List[dict]) -> None:
                         "No vulnerability database could be checked",
                         "Neither trivy nor grype is installed, so CVE stages "
                         "cannot run at all.",
-                        "python3 squawk.py --install"))
+                        self_command("--install")))
         return
     for name, age, detail in ages:
         if age is None:
             out.append(_chk("vuln-db-%s" % name, "freshness", "gap", "high",
                             "%s has no usable vulnerability database" % name,
                             detail or "No database date could be read.",
-                            "python3 squawk.py --update"))
+                            self_command("--update")))
         elif age > DB_STALE_DAYS:
             out.append(_chk("vuln-db-%s" % name, "freshness", "gap", "medium",
                             "%s vulnerability database is %d days old"
                             % (name, age),
                             "Vulnerability data is published daily. A stale "
                             "database reports fewer CVEs and still looks clean.",
-                            "python3 squawk.py --update"))
+                            self_command("--update")))
         else:
             out.append(_chk("vuln-db-%s" % name, "freshness", "ok", "info",
                             "%s database is current" % name,

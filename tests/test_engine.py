@@ -1394,3 +1394,92 @@ class TestTheExplainFailureStep:
         detail = E._explain_failure("zap did not report", "zap", 60,
                                     {"command": ["docker", "-v", mount]})
         assert detail.endswith("ZAP ran with -Xmx512m, from zap_memory_mb"), detail
+
+
+class TestEveryLineOfARunNamesIt:
+    """GAP and DRIFT lines carried no run id, and the web server runs jobs on
+    threads, so two runs' lines interleaved in one log with nothing to tell
+    them apart (found 2026-12-20). The run id is bound once when a run starts,
+    and a filter on the logger stamps it on every record the run writes."""
+
+    @staticmethod
+    def _gap_run(tmp_path, monkeypatch):
+        """A real run whose one stage's tool is not installed: a GAP line."""
+        _patch_all(monkeypatch, "tool_path", lambda _name: None)
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        (tree / "a.py").write_text("x = 1\n")
+        svc = squawk.Service("t", "T", "code", "dir", ("bandit",), "instant", "")
+        return squawk.execute_service(svc, str(tree), str(tmp_path / "ev"), str(tree))
+
+    def test_the_log_file_names_the_run_on_its_gap_line(self, tmp_path, monkeypatch):
+        """Through the real file handler setup_logging attaches, read back."""
+        import logging
+        log = logging.getLogger("squawk")
+        monkeypatch.setattr(log, "handlers", [])
+        monkeypatch.setattr(log, "_squawk_path", None, raising=False)
+        path = squawk.core.setup_logging(str(tmp_path / "ev"))
+        out = self._gap_run(tmp_path, monkeypatch)
+        for handler in log.handlers:
+            handler.close()
+        lines = pathlib.Path(path).read_text(encoding="utf-8").splitlines()
+        gaps = [ln for ln in lines if " GAP " in ln]
+        assert gaps, lines
+        assert all(" run=%s GAP " % out["run_id"] in ln for ln in gaps), gaps
+
+    def test_a_line_outside_a_run_has_no_run(self, tmp_path, monkeypatch, caplog):
+        """The control: the binding ends with the run."""
+        import logging
+        self._gap_run(tmp_path, monkeypatch)
+        with caplog.at_level(logging.INFO, logger="squawk"):
+            logging.getLogger("squawk").propagate = True
+            try:
+                logging.getLogger("squawk").info("after the run")
+            finally:
+                logging.getLogger("squawk").propagate = False
+        [rec] = [r for r in caplog.records if r.getMessage() == "after the run"]
+        assert getattr(rec, "run_tag", None) == "", rec.__dict__
+
+    def test_a_run_that_fails_still_ends_its_binding(self, tmp_path, monkeypatch):
+        def boom(*_a, **_k):
+            raise RuntimeError("a stage crashed")
+        _patch_all(monkeypatch, "_run_one_stage", boom)
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        svc = squawk.Service("t", "T", "code", "dir", ("bandit",), "instant", "")
+        with pytest.raises(RuntimeError):
+            squawk.execute_service(svc, str(tree), str(tmp_path / "ev"), str(tree))
+        assert squawk.core.RUN_ID.get() == ""
+
+    def test_two_threads_keep_their_own_run(self):
+        """Two jobs on two threads, logging in lockstep: each record carries
+        its own thread's run, never the other's."""
+        import logging
+        import threading
+        log = logging.getLogger("squawk")
+        seen = []
+
+        class Keep(logging.Handler):
+            def emit(self, record):
+                seen.append((record.getMessage(), record.run_tag))
+
+        keep = Keep()
+        log.addHandler(keep)
+        gate = threading.Barrier(2)
+
+        def job(rid):
+            squawk.core.RUN_ID.set(rid)
+            for i in range(20):
+                gate.wait(timeout=10)
+                log.warning("GAP %s line %d", rid, i)
+
+        threads = [threading.Thread(target=job, args=(r,)) for r in ("A-run", "B-run")]
+        try:
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30)
+        finally:
+            log.removeHandler(keep)
+        assert len(seen) == 40
+        assert all(tag == "run=%s " % msg.split()[1] for msg, tag in seen), seen

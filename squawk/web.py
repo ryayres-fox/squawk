@@ -95,6 +95,7 @@ from squawk.core import (
     mask_account,
     redact_identifiers,
     resolve_repo,
+    self_command,
     show_setting,
     tool_path,
     version_text,
@@ -157,6 +158,7 @@ from squawk.report import (
     share_file_name,
     share_html,
     share_model,
+    verify_for_session,
 )
 from squawk.retention import prune_record
 from squawk.runtime import (
@@ -182,6 +184,7 @@ from squawk.stages import (
     cloud_target_ok,
     dast_target_live,
     dast_target_ok,
+    image_target_problem,
     probes_a_named_port,
 )
 
@@ -3119,8 +3122,8 @@ def view_priority(root: str, run_id: Optional[str],
                      "var(--gap)'><b>Exploitability feeds not fetched.</b> "
                      "<span class='muted'>Nothing below is ranked by whether it "
                      "is exploited; the tiers fall back to severity and each "
-                     "item says so. Run <span class='mono'>squawk.py --feeds"
-                     "</span> to fetch CISA KEV and EPSS.</span></div>")
+                     "item says so. Run <span class='mono'>%s</span> to fetch "
+                     "CISA KEV and EPSS.</span></div>" % E(self_command("--feeds")))
     else:
         stale = [n for n, (a, _d) in ages.items()
                  if a is not None and a > FEED_STALE_DAYS]
@@ -5360,9 +5363,9 @@ def _reading_header(summary: dict, man: dict) -> str:
                  "margin:.5rem 0'><b>This reading is %s old.</b> "
                  "<span class='muted'>An estate changes; a stale snapshot "
                  "describes the estate that was. Take a fresh one with "
-                 "<span class='mono'>SQUAWK_CLOUD_ACK=1 squawk.pyz run "
-                 "cloudinventory</span>, or with the button above.</span></div>"
-                 % E(human_hours(age)))
+                 "<span class='mono'>SQUAWK_CLOUD_ACK=1 %s</span>, or with "
+                 "the button above.</span></div>"
+                 % (E(human_hours(age)), E(self_command("--run cloudinventory"))))
     return ("<h2 style='margin:0'>What is in this account</h2>"
             "<p class='muted' style='font-size:.82rem;margin:.25rem 0 0'>%s.<br>"
             "Every figure below is from that one saved reading — a page load "
@@ -5579,8 +5582,8 @@ def view_cloud(root: str) -> str:
                 # is the process that needs it -- setting it in the shell that
                 # runs the CLI does nothing for a server started without it.
                 hint = ("<br>The server process is the one that needs it: "
-                        "<span class='mono'>SQUAWK_CLOUD_ACK=1 python3 "
-                        "squawk.pyz serve</span>, or run it from the terminal.")
+                        "<span class='mono'>SQUAWK_CLOUD_ACK=1 %s</span>, or "
+                        "run it from the terminal." % E(self_command("serve")))
             return ("<p class='muted' style='font-size:.82rem;margin-top:.6rem'>A "
                     "read needs both an identity and the acknowledgement above.%s"
                     "</p>" % hint)
@@ -6271,7 +6274,7 @@ class SquawkHandler(BaseHTTPRequestHandler):
                        "text/csv; charset=utf-8", attachment("csv"))
             return
         doc = share_html(share_model(self.evidence_root, session),
-                         verify_state(self.evidence_root), audience)
+                         verify_for_session(self.evidence_root, session), audience)
         if path == "/report":
             self._send(doc.encode("utf-8"))
             return
@@ -6720,6 +6723,12 @@ class SquawkHandler(BaseHTTPRequestHandler):
         if not target:
             self._refuse_run("%s needs a target" % service.key,
                              "A target is required for this service.", "")
+            return None
+        problem = (image_target_problem(service.key, target)
+                   if service.scope == "image" else None)
+        if problem:
+            self._refuse_run("image target %s" % target, "Image target refused",
+                             problem.replace("\n", " "))
             return None
         # A rescan of a directory that no longer exists (a temp dir from an
         # earlier run, say) must be refused here, not launched. Launching it
