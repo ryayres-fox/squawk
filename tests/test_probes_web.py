@@ -5,6 +5,7 @@ garak, TLS and the self-audit.
 import json
 import os
 import pathlib
+import re
 import shutil
 import sys
 import types
@@ -261,8 +262,12 @@ class TestNmapRecon:
         src = open(os.path.join(os.path.dirname(os.path.abspath(squawk.ENTRY_PATH)),
                                 "install-tools.sh"), encoding="utf-8").read()
         assert "apt-get:nmap)     echo nmap ;;" in src
-        assert "for logical in gitleaks pipx docker nmap; do" in src
-        assert "for logical in curl git gitleaks pipx docker gh nmap; do" in src
+        # Read the loops' word lists, not the whole line, so a tool joining or
+        # leaving a loop does not break this nmap test (it did, 2026-12-20).
+        loops = [m.split() for m in re.findall(r"(?m)^\s*for logical in (.+); do$", src)
+                 if "$" not in m]    # the release and pipx loops read the table
+        assert len(loops) >= 2, "the detect and install loops over OS tools are gone"
+        assert all("nmap" in words for words in loops), loops
 
     @pytest.mark.parametrize("given,url,note", [
         ("10.0.0.9", "http://10.0.0.9", True),

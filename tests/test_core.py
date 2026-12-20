@@ -1046,6 +1046,23 @@ class TestNotesFromAFile:
         return sorted(d for d in os.listdir(root) if "-note" in d) \
             if os.path.isdir(root) else []
 
+    def test_two_attachments_with_one_name_are_refused_before_anything(self, tmp_path):
+        """The CLI says so before the editor opens or a note is read, and
+        writes nothing."""
+        f = tmp_path / "review.md"
+        f.write_text("```\n%s```\n" % self.ONE)
+        for d in ("a", "b"):
+            (tmp_path / d).mkdir()
+            (tmp_path / d / "shot.png").write_bytes(d.encode())
+        root = tmp_path / "ev"
+        res = self._cli("--from", str(f), "--target", "app", "--evidence", str(root),
+                        "--attach", str(tmp_path / "a" / "shot.png"),
+                        "--attach", str(tmp_path / "b" / "shot.png"))
+        assert res.returncode == 2, res.stdout + res.stderr
+        assert "share a name" in res.stderr and "shot.png" in res.stderr, res.stderr
+        assert "Nothing was written" in res.stderr, res.stderr
+        assert self._runs(root) == []
+
     def test_fenced_blocks_amid_prose_are_the_notes(self):
         text = ("# A review\n\nSome prose.\n\n```\n%s```\n\nMore prose.\n\n"
                 "```python\nprint('a code sample, not a note')\n```\n\n```\n%s```\n"

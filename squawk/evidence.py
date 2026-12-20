@@ -21,6 +21,23 @@ from squawk.core import (
 # --------------------------------------------------------------------------- #
 
 
+def schema_problem(doc: dict, name: str) -> str:
+    """Why `doc` is in a format this Squawk cannot read, or "".
+
+    Every manifest and digest records `schema_version`, and nothing read it
+    (found 2026-12-20): a run written by a later Squawk in a changed format
+    was listed and verified as if it were this one's. A newer version, or one
+    that is not a whole number, is refused with the reason; a document with no
+    version is from before the field and is read as version 1."""
+    version = doc.get("schema_version", 1)
+    if isinstance(version, bool) or not isinstance(version, int):
+        return "%s has schema_version %r, not a whole number" % (name, version)
+    if version > SCHEMA_VERSION:
+        return ("%s is schema %d, newer than this Squawk reads (%d); read it "
+                "with the Squawk that wrote it" % (name, version, SCHEMA_VERSION))
+    return ""
+
+
 def _read_manifest(man_path: str) -> Tuple[Optional[dict], str]:
     """A run's manifest, or None and why it could not be read."""
     try:
@@ -32,7 +49,8 @@ def _read_manifest(man_path: str) -> Tuple[Optional[dict], str]:
         return None, "manifest.json is not valid JSON: %s" % exc
     if not isinstance(man, dict):
         return None, "manifest.json holds a %s, not an object" % type(man).__name__
-    return man, ""
+    why = schema_problem(man, "manifest.json")
+    return (None, why) if why else (man, "")
 
 
 def _manifest_paths(evidence_root: str) -> List[Tuple[str, str]]:
@@ -499,16 +517,31 @@ def chain_fields(root: str, run_id: str) -> Dict[str, Optional[str]]:
     return {"prev_run": prev, "prev_digest_sha256": sha}
 
 
+def _own_folder(path: str) -> None:
+    """chmod one folder of a run to 0700; a failure is logged, never fatal."""
+    try:
+        os.chmod(path, 0o700)
+    except OSError as exc:
+        LOG.warning("could not make %s owner-only: %s", path, exc)
+
 def seal_run(run_dir: str) -> int:
-    """Make every file in a finished run read-only to its owner (0400).
+    """Make every file in a finished run read-only to its owner (0400), and
+    every folder in it, the run's own included, owner-only (0700).
 
     This is a tripwire, not tamper evidence: anyone who can write the directory
     can chmod it back. What it buys is that no ordinary mistake — a script with
     a stray `>`, an editor saving over a manifest — can change evidence without
     a deliberate act first. The digest is what actually detects a change.
+
+    Folders kept the umask's mode until 2026-12-19: under `umask 002` a note's
+    run folder and the cache folders a scanner leaves in raw/ were
+    drwxrwxr-x. They stay 0700, not 0500, because retention trims raw/ later.
     Returns how many files were sealed; a failure is logged, never fatal."""
     n = 0
-    for cur, _dirs, files in os.walk(run_dir):
+    _own_folder(run_dir)
+    for cur, dirs, files in os.walk(run_dir):
+        for name in dirs:                   # top-down: set before it is walked
+            _own_folder(os.path.join(cur, name))
         for name in files:
             try:
                 os.chmod(os.path.join(cur, name), 0o400)
@@ -520,6 +553,17 @@ def seal_run(run_dir: str) -> int:
 
 def _accounted_for(rel: str, parts: List[str]) -> bool:
     return any(rel == part or rel.startswith(part.rstrip("/") + "/") for part in parts)
+
+
+def _unverifiable_why(run_dir: str, man: dict, doc: Optional[dict]) -> str:
+    """Why a run cannot be checked against its digest at all, or "": no
+    digest (unfinished, or missing), or a digest in a newer format."""
+    if doc is None:
+        if not man and os.path.isfile(os.path.join(run_dir, STARTED_FILE)):
+            return ("unfinished: started and never wrote a manifest — "
+                    "still running, or waiting to be recorded as aborted")
+        return "no digest.json"
+    return schema_problem(doc, "digest.json")
 
 
 def verify_run(root: str, run_id: str, dropped: Dict[str, dict],
@@ -538,13 +582,9 @@ def verify_run(root: str, run_id: str, dropped: Dict[str, dict],
            "digest_sha256": ""}
 
     doc = load_digest(run_dir)
-    if doc is None:
-        out["state"] = "unverifiable"
-        if not man and os.path.isfile(os.path.join(run_dir, STARTED_FILE)):
-            out["detail"] = ("unfinished: started and never wrote a manifest — "
-                             "still running, or waiting to be recorded as aborted")
-        else:
-            out["detail"] = "no digest.json"
+    why = _unverifiable_why(run_dir, man, doc)
+    if why or doc is None:
+        out["state"], out["detail"] = "unverifiable", why
         return out
     out["digest_sha256"] = digest_sha256(run_dir)
     files = doc.get("files")
@@ -951,6 +991,7 @@ __all__ = [
     'run_file_names',
     'run_ids',
     'save_verify',
+    'schema_problem',
     'seal_run',
     'target_key',
     'trimmed_parts',

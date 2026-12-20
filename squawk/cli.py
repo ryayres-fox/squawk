@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from squawk.analysis import (
     comparable_runs,
@@ -22,7 +22,6 @@ from squawk.analysis import (
     squawk_check,
     squawk_lines,
     verify_root,
-    verify_state,
 )
 from squawk.baselines import resolve_gh_repo, sync_baselines
 from squawk.checklist import grep_sweep
@@ -39,6 +38,7 @@ from squawk.core import (
     SEVERITY_ORDER,
     SUPPORTING,
     TOOL_CONFIG_NOTES,
+    Profile,
     ProfileError,
     disposition_problems,
     evidence_writable,
@@ -50,6 +50,7 @@ from squawk.core import (
     parse_note,
     redact_identifiers,
     resolve_repo,
+    self_command,
     setup_logging,
     show_setting,
     slug,
@@ -70,6 +71,7 @@ from squawk.decisions import (
 )
 from squawk.engagements import assign, engagements_path, load_engagements, unassign
 from squawk.engine import (
+    attachment_clashes,
     execute_service,
     profile_for,
     stage_rows,
@@ -77,6 +79,7 @@ from squawk.engine import (
     write_note,
 )
 from squawk.evidence import (
+    MANIFEST_FILE,
     estate_runs,
     list_runs,
     load_findings,
@@ -107,6 +110,7 @@ from squawk.report import (
     report_markdown,
     today_utc,
     tracked_keys,
+    verify_for_session,
     write_share,
 )
 from squawk.retention import (
@@ -123,12 +127,14 @@ from squawk.stages import (
     DOMAINS,
     SERVICES,
     ZAP_IMAGE,
+    Service,
     aws_identity,
     aws_identity_readonly,
     cloud_target_ok,
     complete_url,
     dast_target_live,
     dast_target_ok,
+    image_target_problem,
     probes_a_named_port,
 )
 
@@ -278,7 +284,7 @@ def doctor(args: argparse.Namespace) -> int:
         print("  ?    %-8s %-22s %s" % (c["severity"], c["check"], c["title"]))
     if not gaps and not unknown:
         print("  every instrument check passed")
-    print("  full detail: python3 squawk.py --run selfaudit")
+    print("  full detail: %s" % self_command("--run selfaudit"))
 
     # Doctor decides whether this machine is fit to produce evidence, and until
     # now it recorded nothing about that decision. Charter I9: nothing is done
@@ -324,6 +330,57 @@ def doctor(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 
 
+def _stopped_line(run_dir: str) -> str:
+    """What a Ctrl-C left behind, read from the run's own manifest rather than
+    assumed: the engine records the run as aborted, but that write can fail,
+    and the line must not say it happened when it did not."""
+    if not run_dir:
+        return "Stopped before a run started. Nothing was written."
+    rid = os.path.basename(run_dir.rstrip(os.sep))
+    try:
+        with open(os.path.join(run_dir, MANIFEST_FILE), encoding="utf-8") as fh:
+            aborted = bool(json.load(fh).get("aborted"))
+    except (OSError, ValueError):
+        aborted = False
+    if aborted:
+        return ("Stopped. Run %s is recorded as aborted; what it did before the "
+                "stop is in %s" % (rid, run_dir))
+    return ("Stopped. Run %s was NOT recorded as aborted (see squawk.log); the "
+            "next `squawk serve` records it. Its directory is %s" % (rid, run_dir))
+
+
+def _execute_until_stopped(service: Service, target: str, root: str, base: str,
+                           on_progress: Callable[[dict], None],
+                           profile: Optional[Profile],
+                           session: str) -> Optional[dict]:
+    """Run the service and print where its evidence went. A Ctrl-C ends here
+    with one line on stderr and None (exit 130), not a traceback.
+
+    Found 2026-12-19: one Ctrl-C printed a full traceback and two printed two
+    chained ones, so a stop the engine had recorded right read as a crash. The
+    engine has already killed the scanner, stopped its container and recorded
+    the run as aborted by the time the interrupt reaches this frame."""
+    seen = {"run_dir": ""}
+
+    def _watch(ev: dict) -> None:
+        if ev.get("phase") == "run":
+            seen["run_dir"] = str(ev.get("run_dir", ""))
+        on_progress(ev)
+
+    began = time.time()
+    try:
+        outcome = execute_service(service, target, root, base, progress=_watch,
+                                  profile=profile, session=session)
+    except KeyboardInterrupt:
+        line = _stopped_line(seen["run_dir"])
+        LOG.warning("CLI run stopped by Ctrl-C: %s", line)
+        sys.stderr.write("\n%s\n" % line)
+        return None
+    print("\nRun %s  ·  %s" % (outcome["run_id"], human_seconds(time.time() - began)))
+    print("Evidence written to %s" % outcome["run_dir"])
+    return outcome
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     service = SERVICES.get(args.run)
     if not service:
@@ -342,23 +399,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         if not target:
             print("Service %r scans an image; pass --target <image:name>." % args.run)
             return 2
-        # A path on this machine is not an image reference, and the difference
-        # is not visible in the result. `trivy image <path>` fails outright, but
-        # `syft <path>` succeeds: it scans the file. An operator who pointed
-        # this at Docker's own VM disk got a FATAL from trivy and an SBOM of a
-        # multi-gigabyte raw disk from syft, which grype then read CVEs out of
-        # — a whole run labelled as a container scan, answering a question
-        # nobody asked (2026-09-15).
-        #
-        # Refused rather than noted, because there is no path this service can
-        # scan: both commands it builds take a reference. Scanning a directory
-        # is what `baggage` is for, and the message says so.
-        if os.path.exists(os.path.expanduser(target)):
-            print("Service %r scans a container image, and %s is a path on this "
-                  "machine.\n"
-                  "Pass a reference instead — `alpine:3.19`, "
-                  "`ghcr.io/owner/app:tag` — or use `--run baggage --target` to "
-                  "scan a directory." % (args.run, target))
+        # A leading `-` or a path on this machine: image_target_problem says why.
+        problem = image_target_problem(args.run, target)
+        if problem:
+            print(problem)
             return 2
     elif service.scope == "url":
         target = args.target
@@ -484,12 +528,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "  ·  %s" % human_seconds(took) if took is not None else ""))
             sys.stdout.flush()
 
-    began = time.time()
-    outcome = execute_service(service, target, root, base, progress=on_progress,
-                              profile=profile,
-                              session=args.session)
-    print("\nRun %s  ·  %s" % (outcome["run_id"], human_seconds(time.time() - began)))
-    print("Evidence written to %s" % outcome["run_dir"])
+    outcome = _execute_until_stopped(service, target, root, base, on_progress,
+                                     profile, args.session)
+    if outcome is None:
+        return 130
 
     # The alarm. Printed after the run because that is when it is actionable,
     # and printed even when nothing fires so silence is a stated result.
@@ -861,6 +903,13 @@ def cmd_note(args: argparse.Namespace) -> int:
     if missing:
         sys.stderr.write("No such file: %s\n" % ", ".join(missing))
         return 2
+    clashes = attachment_clashes(args.attach)
+    if clashes:
+        # Before the editor opens, so nobody types a note to have it refused.
+        sys.stderr.write("Two attachments share a name, and the second would overwrite "
+                         "the first in the run: %s\nRename one. Nothing was written.\n"
+                         % "; ".join(clashes))
+        return 2
     if args.from_file:
         return _notes_from_file(args, target)
 
@@ -993,7 +1042,7 @@ def _share_report(args: argparse.Namespace, root: str, session: str) -> int:
         return 2
     try:
         paths, model = write_share(root, session, os.path.expanduser(args.out),
-                                   args.format, verify=verify_state(root),
+                                   args.format, verify=verify_for_session(root, session),
                                    audience=args.audience)
     except ValueError as exc:
         sys.stderr.write("Refused: %s.\n" % exc)
@@ -1155,7 +1204,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         return 2
     if args.share:
         return _share_report(args, root, session)
-    text, count = report_markdown(root, session, verify=verify_state(root))
+    text, count = report_markdown(root, session, verify=verify_for_session(root, session))
     sys.stdout.write(text)
     if not text.endswith("\n"):
         sys.stdout.write("\n")

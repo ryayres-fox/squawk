@@ -11,7 +11,17 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from squawk.core import APP_DIR, INSTALL_DIRNAME, LOG, SCANNERS, SUPPORTING, tool_path, vuln_db_ages
+from squawk.core import (
+    APP_DIR,
+    INSTALL_DIRNAME,
+    LOG,
+    SCANNERS,
+    SUPPORTING,
+    self_command,
+    tool_path,
+    version_reported,
+    vuln_db_ages,
+)
 from squawk.proc import run_cmd
 from squawk.stages import ZAP_IMAGE
 
@@ -32,7 +42,7 @@ def _binary_version(binary: str, args: Tuple[str, ...]) -> Optional[str]:
     if not path:
         return None
     _code, out, err = run_cmd([path, *args], None, 30)
-    return _first_line(out or err) or "(installed, version not reported)"
+    return version_reported(_first_line(out or err))
 
 
 def _pipx_venvs_dir() -> str:
@@ -262,20 +272,26 @@ def _inventory_delta(before: dict, after: dict) -> List[dict]:
 def _read_facts(path: str) -> List[dict]:
     """Facts the installer script recorded about its own actions, one JSON
     object per line. Written by the shell because only the shell knows what it
-    downloaded and from where."""
-    facts: List[dict] = []
+    downloaded and from where.
+
+    A line that is not a JSON object is kept as a note, and a file that cannot
+    be read is a note saying so (found 2026-12-20): before, a line such as `7`
+    was kept as-is and the summary crashed on it after the install had run,
+    and an unreadable file read as a script that downloaded nothing."""
     try:
         with open(path, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    facts.append(json.loads(line))
-                except json.JSONDecodeError:
-                    facts.append({"kind": "note", "text": line})
-    except OSError:
-        pass
+            lines = fh.read().splitlines()
+    except OSError as exc:
+        return [{"kind": "note",
+                 "text": "the installer's facts could not be read (%s), so what "
+                         "it downloaded is not known" % (exc.strerror or exc)}]
+    facts: List[dict] = []
+    for line in filter(None, (ln.strip() for ln in lines)):
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            doc = None
+        facts.append(doc if isinstance(doc, dict) else {"kind": "note", "text": line})
     return facts
 
 
@@ -289,6 +305,12 @@ def _print_downloads(facts: List[dict]) -> None:
     scripts; nothing fetched is run any more."""
     downloads = [f for f in facts if f.get("kind") == "download"]
     off_pin = [f for f in facts if f.get("kind") == "pin" and not f.get("at_pin")]
+    notes = [f for f in facts if f.get("kind") == "note"]
+    if notes:
+        print("\nIn the installer's record, not read as a fact")
+        print("  " + "-" * 68)
+        for f in notes:
+            print("  %s" % f.get("text", ""))
     if downloads:
         print("\nRelease downloads, each held to its pinned sha256")
         print("  " + "-" * 68)
@@ -392,6 +414,45 @@ def installer_script() -> "Tuple[str, str]":
     return path, "carried inside the app"
 
 
+def _run_script(cmd: List[str], env: Dict[str, str]) -> Optional[Tuple[int, List[str]]]:
+    """Run the installer, echo each line as it comes, and return its exit code
+    and its lines; None, said on screen and in the log, when it cannot run."""
+    lines: List[str] = []
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,  # noqa: S603 our install-tools.sh
+                                stderr=subprocess.STDOUT, text=True, env=env)
+    except OSError as exc:
+        print("Could not run the installer: %s" % exc)
+        LOG.error("installer failed to start: %s", exc)
+        return None
+    if proc.stdout is None:     # opened with stdout=PIPE above; an `assert` here
+        proc.kill()             # would vanish under `python -O`
+        print("Could not read the installer's output.")
+        LOG.error("installer started with no output pipe")
+        return None
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        lines.append(line)
+    return proc.wait(), lines
+
+
+def _print_pipx_deps(deps: dict) -> None:
+    """Each pipx-managed scanner with its Python and anything injected."""
+    if not deps:
+        return
+    print("\nDependencies of the pipx-managed scanners")
+    print("  " + "-" * 68)
+    for name in sorted(deps):
+        d = deps[name]
+        extra = ""
+        if d.get("injected"):
+            extra = "  + injected: %s" % ", ".join(
+                "%s %s" % (k, v) for k, v in sorted(d["injected"].items()))
+        print("  %-10s %-12s python %s%s"
+              % (name, d.get("version") or "?", d.get("python") or "?", extra))
+
+
 def run_installer(mode: str, evidence_root: str, script: str) -> int:
     """Run the installer with a record kept of what it did.
 
@@ -433,23 +494,13 @@ def run_installer(mode: str, evidence_root: str, script: str) -> int:
     env_copy = dict(os.environ)
     if rec_dir:
         env_copy["SQUAWK_INSTALL_FACTS"] = facts_path
+    env_copy["SQUAWK_DOCTOR_COMMAND"] = self_command("--doctor")
     cmd = ["bash", script] + (["--update"] if mode == "update" else [])
 
-    lines: List[str] = []
-    try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,  # noqa: S603 our install-tools.sh
-                                stderr=subprocess.STDOUT, text=True,
-                                env=env_copy)
-    except OSError as exc:
-        print("Could not run the installer: %s" % exc)
-        LOG.error("installer failed to start: %s", exc)
+    ran = _run_script(cmd, env_copy)
+    if ran is None:
         return 1
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-        lines.append(line)
-    code = proc.wait()
+    code, lines = ran
 
     print("\nTaking inventory after the %s..." % mode)
     after = tool_inventory()
@@ -462,18 +513,7 @@ def run_installer(mode: str, evidence_root: str, script: str) -> int:
 
     _print_downloads(facts)
 
-    deps = after.get("pipx") or {}
-    if deps:
-        print("\nDependencies of the pipx-managed scanners")
-        print("  " + "-" * 68)
-        for name in sorted(deps):
-            d = deps[name]
-            extra = ""
-            if d.get("injected"):
-                extra = "  + injected: %s" % ", ".join(
-                    "%s %s" % (k, v) for k, v in sorted(d["injected"].items()))
-            print("  %-10s %-12s python %s%s"
-                  % (name, d.get("version") or "?", d.get("python") or "?", extra))
+    _print_pipx_deps(after.get("pipx") or {})
 
     duration = time.time() - started
     record: Dict[str, Any] = {
@@ -524,8 +564,8 @@ def run_installer(mode: str, evidence_root: str, script: str) -> int:
         print("\n  The installer exited %d. Some of the above did not happen; "
               "read the transcript before trusting a scan." % code)
 
-    print("\nNext: python3 squawk.py --run selfaudit --target . "
-          "  (checks the machine, not a target)")
+    print("\nNext: %s   (checks the machine, not a target)"
+          % self_command("--run selfaudit --target ."))
     return code
 
 

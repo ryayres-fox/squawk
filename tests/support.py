@@ -71,6 +71,25 @@ def _post(url, fields):
         return e.code, e.read().decode("utf-8", "replace")
 
 
+# The build part of `--version`: a 12-digit commit, `-modified` when the
+# package had uncommitted changes, or `unknown (why)`.
+_VERSION_LINE = r"squawk %s \(build (?:[0-9a-f]{12}(?:-modified)?|unknown \(.+\))\)"
+
+
+def assert_version_line(text):
+    """`text` is the line `--version` prints, for this package's version.
+
+    Checked by its shape, not against `version_text()`: the test process reads
+    the build once and caches it, and a `--version` subprocess reads it again
+    later. A commit between the two (2026-12-20: a commit landed mid-suite)
+    failed four tests whose `--version` was right. Whether the build names
+    the right commit is tested in one place, `test_installer.py`'s
+    TestEveryBuildSaysWhichCommit."""
+    import re
+    line = text.strip()
+    assert re.fullmatch(_VERSION_LINE % re.escape(squawk.__version__), line), line
+
+
 def _patch_all(monkeypatch, name, value):
     """Monkeypatch a name in every squawk module that binds it. The app is a
     package, and a function looks a name up in its own module, so patching

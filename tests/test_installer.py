@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
+from typing import ClassVar, Dict
 
 import pytest
 
@@ -21,6 +22,7 @@ import squawk
 
 from support import (
     _patch_all,
+    assert_version_line,
 )
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -243,7 +245,7 @@ class TestTheGeneratedUnitCanStart:
         res = subprocess.run([argv[0], argv[1], "--version"],
                              capture_output=True, text=True, timeout=60)
         assert res.returncode == 0, res.stdout + res.stderr
-        assert res.stdout.strip() == "squawk %s" % squawk.core.version_text()
+        assert_version_line(res.stdout)
         return argv
 
     def test_a_checkout_unit_runs_the_checkouts_entry(self, tmp_path, monkeypatch):
@@ -274,12 +276,79 @@ class TestTheGeneratedUnitCanStart:
         assert os.path.samefile(argv[1], pyz), (
             "the zipapp's unit runs %s, not the archive" % argv[1])
 
+    # Arguments systemd would change if they were written bare: a space
+    # splits, `%` starts a specifier (`%d` is the credentials directory), `$`
+    # a variable, and `"` and `\\` are quoting.
+    ODD = ("/srv/ev dir/100%done/$HOME", 'say "hi" \\ there', "two  spaces",
+           "${HOME}", "%d%n%%", "plain")
+
+    @staticmethod
+    def _argv_as_systemd_reads(tmp_path, line):
+        """The argv systemd gives a program for the command line `line`.
+
+        A oneshot user unit runs a dumper with `line` after it, so the
+        dumper's argv past its own two arguments is `line` as systemd parsed
+        it: quotes, `%` specifiers and `$` variables applied. The dumper's
+        prefix is written by hand, not by the code under test. Needs a user
+        manager; skips where there is none. The unit file is removed and the
+        manager reloaded afterwards."""
+        import json
+        import shutil
+        import subprocess
+        runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+        if not (runtime and shutil.which("systemctl") and subprocess.run(
+                ["systemctl", "--user", "show-environment"],
+                capture_output=True, timeout=10).returncode == 0):
+            pytest.skip("no systemd user manager here")
+        out = tmp_path / "argv.json"
+        assert not set(str(out) + sys.executable) & set(' "\\%$'), (
+            "the hand-written prefix needs plain paths")
+        dumper = ('"%s" -c "import json,sys;json.dump(sys.argv[2:],'
+                  'open(sys.argv[1],\'w\'))" "%s"' % (sys.executable, out))
+        name = "squawk-argv-test-%d.service" % os.getpid()
+        unit_dir = pathlib.Path(runtime) / "systemd" / "user"
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        unit = unit_dir / name
+        unit.write_text("[Service]\nType=oneshot\nExecStart=%s %s\n" % (dumper, line),
+                        encoding="utf-8")
+        try:
+            subprocess.run(["systemctl", "--user", "daemon-reload"], check=True, timeout=30)
+            res = subprocess.run(["systemctl", "--user", "start", name],
+                                 capture_output=True, text=True, timeout=60)
+            assert res.returncode == 0, res.stderr
+            return json.loads(out.read_text(encoding="utf-8"))
+        finally:
+            unit.unlink()
+            subprocess.run(["systemctl", "--user", "reset-failed", name],
+                           capture_output=True, timeout=30)
+            subprocess.run(["systemctl", "--user", "daemon-reload"], timeout=30)
+
+    def test_systemd_reads_each_argument_back_unchanged(self, tmp_path):
+        """`exec_line` against its oracle, systemd itself."""
+        line = squawk.service.exec_line(list(self.ODD))
+        assert self._argv_as_systemd_reads(tmp_path, line) == list(self.ODD)
+
+    def test_the_units_evidence_path_reaches_squawk_unchanged(self, tmp_path,
+                                                             monkeypatch):
+        """The generated unit's ExecStart, as systemd reads it, is the argv
+        install-service meant: an evidence folder with a space, `%d` and
+        `$HOME` in it arrives whole."""
+        args = argparse.Namespace(host="127.0.0.1", port=8790)
+        _patch_all(monkeypatch, "_systemd_present", lambda: True)
+        monkeypatch.setenv("HOME", str(tmp_path))
+        root = str(tmp_path / "ev dir" / "100%done" / "$HOME")
+        assert squawk.cmd_install_service(args, root) == 0
+        cp = self._unit(tmp_path / ".config" / "systemd" / "user" / "squawk.service")
+        argv = self._argv_as_systemd_reads(tmp_path, cp["Service"]["ExecStart"])
+        assert argv == [sys.executable, squawk.service.unit_entry(), "--host",
+                        "127.0.0.1", "--port", "8790", "--evidence", root], argv
+
     def test_no_unit_for_an_entry_that_is_not_there(self, tmp_path, monkeypatch,
                                                     capsys):
         gone = tmp_path / "gone"
         _patch_all(monkeypatch, "_systemd_present", lambda: True)
-        monkeypatch.setattr(squawk.service, "APP_DIR", str(gone))
-        monkeypatch.setattr(squawk.service, "ENTRY_PATH", str(gone / "squawk.py"))
+        _patch_all(monkeypatch, "APP_DIR", str(gone))
+        _patch_all(monkeypatch, "ENTRY_PATH", str(gone / "squawk.py"))
         monkeypatch.setenv("HOME", str(tmp_path))
         args = argparse.Namespace(host="127.0.0.1", port=8790)
         assert squawk.cmd_install_service(args, str(tmp_path / "ev")) == 2
@@ -428,6 +497,36 @@ class TestTheZipappCarriesItsInstaller:
         assert 'if how.startswith("carried")' in src, \
             "the cleanup is not gated on the extracted case"
         assert "shutil.rmtree" in src
+
+
+class TestTheCommandsSquawkPrintsRunThisCopy:
+    """Doctor told a zipapp install to run `python3 squawk.py --run
+    selfaudit` (found 2026-12-20): there is no squawk.py beside a zipapp,
+    and the line only worked in a checkout from its own directory. Every
+    command Squawk prints for itself now comes from `core.self_command`,
+    which names the file that runs this copy by its absolute path."""
+
+    def test_a_zipapp_doctor_names_the_archive(self, tmp_path):
+        import shlex
+        import subprocess
+        pyz = TestTheZipappTellsTheTruthAboutExitCodes._build(tmp_path)
+        res = subprocess.run([sys.executable, pyz, "doctor",
+                              "--evidence", str(tmp_path / "ev")],
+                             capture_output=True, text=True, timeout=180)
+        lines = [ln for ln in res.stdout.splitlines() if "full detail:" in ln]
+        assert lines, res.stdout[-2000:] + res.stderr[-2000:]
+        argv = shlex.split(lines[0].split("full detail:", 1)[1])
+        assert argv[2:] == ["--run", "selfaudit"], argv
+        assert os.path.isfile(argv[1]) and os.path.samefile(argv[1], pyz), argv
+
+    def test_a_path_with_a_space_survives_the_shell(self, tmp_path, monkeypatch):
+        """The control, and the quoting: a checkout under a folder with a
+        space is one argument when the line is pasted."""
+        import shlex
+        entry = str(tmp_path / "a b" / "squawk.py")
+        _patch_all(monkeypatch, "ENTRY_PATH", entry)
+        assert shlex.split(squawk.core.self_command("--run selfaudit")) == [
+            "python3", entry, "--run", "selfaudit"]
 
 
 class TestTheZipappTellsTheTruthAboutExitCodes:
@@ -635,8 +734,7 @@ class TestEveryBuildSaysWhichCommit:
         def ctrl_c(cmd, cwd, timeout):
             raise KeyboardInterrupt
         _patch_all(monkeypatch, "run_cmd", ctrl_c)
-        with pytest.raises(KeyboardInterrupt):
-            squawk.cli.main(args)
+        assert squawk.cli.main(args) == 130, "a Ctrl-C ends the command with 130"
         return root, squawk.list_runs(root)
 
     def test_every_run_records_the_build_that_made_it(self, tmp_path, monkeypatch):
@@ -826,6 +924,51 @@ class TestTheToolbenchIsPinned:
                     "%s: the asset %s is not the pinned version's" % (tool, asset)
         assert {r[1] for r in rows} == set(self._tools("RELEASE_TOOLS"))
 
+    # A scanner the registry runs that install-tools.sh does not pin, and why.
+    # A new scanner fails the test below until it is a PINS row or a line here.
+    NOT_PINNED: ClassVar[Dict[str, str]] = {
+        "nmap": "the OS package: raw-socket scans need the capabilities it sets",
+        "awscli": "installed and configured by whoever holds the AWS credentials",
+    }
+
+    def test_every_scanner_the_registry_runs_is_pinned_or_named(self):
+        """Found 2026-12-20: gitleaks came from the OS package at whatever
+        version that was, and Debian's build cannot say which. A registry
+        entry with a binary of its own is a release or pipx row, an image row
+        (ZAP runs through docker), or named in NOT_PINNED with its reason."""
+        pinned = set(self._tools("RELEASE_TOOLS")) | set(self._tools("PIPX_TOOLS"))
+        pinned |= {r[1] for r in self._rows("image")}
+        external = {sc.name for sc in squawk.SCANNERS.values()
+                    if sc.binary and not sc.internal}
+        loose = sorted(external - pinned - set(self.NOT_PINNED))
+        assert not loose, "not in PINS and not named in NOT_PINNED: %s" % loose
+        stale = sorted(set(self.NOT_PINNED) - external)
+        assert not stale, "NOT_PINNED names what the registry does not run: %s" % stale
+        both = sorted(set(self.NOT_PINNED) & pinned)
+        assert not both, "pinned and named as not pinned: %s" % both
+
+    def test_the_readme_names_the_pinned_tools_as_the_table_does(self):
+        """README says which tools come from releases and which from pipx, and
+        how many. Read against the table, so a pin added or dropped there
+        fails here until the README says so too."""
+        text = " ".join(pathlib.Path(squawk.__file__).resolve().parent.parent
+                        .joinpath("README.md").read_text(encoding="utf-8").split())
+        listed = re.search(r"at all — (.+?) come from their GitHub releases, "
+                           r"and (.+?) from pipx", text)
+        assert listed, "README's sentence naming the release and pipx tools is gone"
+
+        def names(phrase):
+            return set(re.split(r",\s*(?:and\s+)?|\s+and\s+", phrase))
+        assert names(listed.group(1)) == set(self._tools("RELEASE_TOOLS"))
+        assert names(listed.group(2)) == set(self._tools("PIPX_TOOLS"))
+        counted = re.search(r"the (\w+) release binaries by version .*? the (\w+) "
+                            r"pipx scanners by version", text)
+        assert counted, "README's count of the pinned tools is gone"
+        words = ("zero one two three four five six seven eight nine ten eleven "
+                 "twelve thirteen fourteen fifteen").split()
+        assert words.index(counted.group(1)) == len(self._tools("RELEASE_TOOLS"))
+        assert words.index(counted.group(2)) == len(self._tools("PIPX_TOOLS"))
+
     def test_the_shell_lookup_reads_the_table_as_python_does(self):
         """The oracle for the awk lookups: every row, read back through the
         script's own pin_release and pin_version, as split() reads it."""
@@ -950,3 +1093,165 @@ class TestTheDownloadSummary:
     def test_nothing_fetched_prints_nothing(self, capsys):
         squawk.installer._print_downloads([{"kind": "vulndb", "tool": "trivy", "ok": True}])
         assert capsys.readouterr().out == ""
+
+
+class TestAVersionWithNoNumberIsNotShownAsOne:
+    """Found 2026-12-20: Debian's gitleaks answers `gitleaks version` with
+    "version is set by build process", and doctor and the install inventory
+    showed that sentence as its version. Each test runs a stand-in binary
+    through the real subprocess path."""
+
+    LINE = "version is set by build process"
+
+    @staticmethod
+    def _stand_in(tmp_path, monkeypatch, text):
+        binary = tmp_path / "stand-in"
+        binary.write_text("#!/bin/sh\necho '%s'\n" % text, encoding="utf-8")
+        binary.chmod(0o755)
+        _patch_all(monkeypatch, "tool_path", lambda _name: str(binary))
+
+    def test_doctor_says_the_version_was_not_reported(self, tmp_path, monkeypatch):
+        self._stand_in(tmp_path, monkeypatch, self.LINE)
+        got = squawk.core.tool_version(squawk.SCANNERS["gitleaks"])
+        assert got == "(installed, version not reported: %s)" % self.LINE, got
+
+    def test_the_install_inventory_says_so_too(self, tmp_path, monkeypatch):
+        self._stand_in(tmp_path, monkeypatch, self.LINE)
+        got = squawk.installer._binary_version("gitleaks", ("version",))
+        assert got == "(installed, version not reported: %s)" % self.LINE, got
+
+    @pytest.mark.parametrize("line", ["8.30.1", "v8.30.1", "Version 3.11.1"])
+    def test_a_line_with_a_version_is_kept(self, line, tmp_path, monkeypatch):
+        """The control: a real version line passes through unchanged."""
+        self._stand_in(tmp_path, monkeypatch, line)
+        assert squawk.core.tool_version(squawk.SCANNERS["gitleaks"]) == line
+        assert squawk.installer._binary_version("gitleaks", ("version",)) == line
+
+
+class TestTheInstallRecordReadsWhatTheScriptWrote:
+    """install-tools.sh records what it downloaded, refused and left off its
+    pin as JSON lines; `run_installer` reads them into install.json and the
+    summary. The reader and the summary had no direct test (found
+    2026-12-20), and two failing cases were open: a line that is JSON but not
+    an object crashed the summary after the install had run, and a facts
+    file that could not be read looked like a script that downloaded
+    nothing."""
+
+    @staticmethod
+    def _fact_fn() -> str:
+        return re.search(r"(?ms)^fact\(\) \{.*?^\}\n", _installer_src()).group(0)
+
+    def test_every_fact_the_script_writes_is_read_as_a_fact(self, tmp_path):
+        """The oracle is the producer: every `fact "..."` line in the script,
+        run by bash through the script's own fact(), with sample values. A
+        template added to the script is covered here with no edit."""
+        src = _installer_src()
+        calls = [ln.strip() for ln in src.splitlines() if re.match(r'\s*fact "', ln)]
+        assert len(calls) >= 10, calls
+        out = tmp_path / "facts.jsonl"
+        script = "\n".join([
+            self._fact_fn(),
+            "set -- syft https://example.invalid/syft.tar.gz 0123abcd syft",
+            "OSNAME='Debian GNU/Linux 12 (bookworm)'; PM=apt-get; PRIV=sudo; "
+            "PENDING=3; REMAIN=0; pkg=curl; want=1.2.3; got=0123abcd; bytes=42; "
+            "ZAP_REF=ghcr.io/zaproxy/zaproxy@sha256:00",
+            *calls])
+        # fact() writes only when SQUAWK_INSTALL_FACTS is set
+        res = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                             timeout=60, env=dict(os.environ, SQUAWK_INSTALL_FACTS=str(out)))
+        assert res.returncode == 0, res.stderr
+        facts = squawk.installer._read_facts(str(out))
+        assert len(facts) == len(calls), facts
+        assert not [f for f in facts if f["kind"] == "note"], facts
+        assert {"system", "download", "pin", "pipx", "image"} <= {f["kind"] for f in facts}
+
+    def test_a_line_that_is_not_an_object_is_a_note(self, tmp_path, capsys):
+        path = tmp_path / "facts.jsonl"
+        path.write_text('7\n"x"\n[1]\nnot json\n\n'
+                        '{"kind":"download","url":"https://example.invalid/a",'
+                        '"sha256":"ab","ok":true}\n', encoding="utf-8")
+        facts = squawk.installer._read_facts(str(path))
+        assert [f["kind"] for f in facts] == ["note"] * 4 + ["download"], facts
+        squawk.installer._print_downloads(facts)
+        out = capsys.readouterr().out
+        assert "https://example.invalid/a" in out
+        assert "not read as a fact" in out and "not json" in out, out
+
+    def test_a_facts_file_that_cannot_be_read_says_so(self, tmp_path):
+        [fact] = squawk.installer._read_facts(str(tmp_path / "missing.jsonl"))
+        assert fact["kind"] == "note" and "could not be read" in fact["text"], fact
+
+    def test_run_installer_records_what_the_script_did(self, tmp_path, monkeypatch,
+                                                       capsys):
+        """End to end, with a stand-in script that writes a fact through the
+        real fact() and exits 3: the record, the transcript and the summary
+        all say what happened, and the exit code is not swallowed."""
+        script = tmp_path / "stand-in.sh"
+        script.write_text(
+            "#!/usr/bin/env bash\n" + self._fact_fn()
+            + "fact '{\"kind\":\"download\",\"tool\":\"syft\",\"url\":"
+              "\"https://example.invalid/syft.tar.gz\",\"sha256\":\"ab\","
+              "\"bytes\":1,\"ok\":false}'\n"
+            + "echo 'fetching syft'\nexit 3\n", encoding="utf-8")
+        inventories = iter([
+            {"tools": {"syft": {"version": "1.0", "path": "/x/syft"}}},
+            {"tools": {"syft": {"version": "1.1", "path": "/x/syft"}}},
+        ])
+        _patch_all(monkeypatch, "tool_inventory", lambda: next(inventories))
+        _patch_all(monkeypatch, "host_facts", lambda: {})
+        root = tmp_path / "ev"
+        root.mkdir()
+        code = squawk.installer.run_installer("update", str(root), str(script))
+        out = capsys.readouterr().out
+        assert code == 3
+        [rec_dir] = list((root / squawk.core.INSTALL_DIRNAME).iterdir())
+        record = json.loads((rec_dir / "install.json").read_text(encoding="utf-8"))
+        assert record["exit_code"] == 3 and record["ok"] is False
+        assert [f["tool"] for f in record["installer_facts"]] == ["syft"]
+        assert [(r["name"], r["state"]) for r in record["changes"]
+                if r["state"] != "unchanged"] == [("syft", "updated")], record["changes"]
+        assert "fetching syft" in (rec_dir / "transcript.log").read_text(encoding="utf-8")
+        assert "REFUSED  https://example.invalid/syft.tar.gz" in out, out
+        assert "The installer exited 3" in out, out
+
+
+class TestTheInstallersNextStepRunsThisCopy:
+    """install-tools.sh ended with "Next: python3 squawk.py --doctor", which
+    names no file a zipapp has and works from a checkout only in its own
+    folder (found 2026-12-20). Squawk passes its own command as
+    SQUAWK_DOCTOR_COMMAND; run by hand, the script names the squawk.py
+    beside it by its full path."""
+
+    @staticmethod
+    def _next(script_path, env_extra):
+        line = re.search(r"(?m)^NEXT=.*$", _installer_src()).group(0)
+        env = {k: v for k, v in os.environ.items() if k != "SQUAWK_DOCTOR_COMMAND"}
+        env.update(env_extra)
+        res = subprocess.run(["bash", "-c", line + '\necho "$NEXT"', str(script_path)],
+                             capture_output=True, text=True, timeout=30, env=env)
+        assert res.returncode == 0, res.stderr
+        return res.stdout.strip()
+
+    def test_run_by_hand_it_names_the_squawk_py_beside_it(self, tmp_path):
+        import shlex
+        checkout = tmp_path / "a checkout"
+        checkout.mkdir()
+        got = self._next(checkout / "install-tools.sh", {})
+        assert shlex.split(got) == ["python3", str(checkout / "squawk.py"), "--doctor"], got
+
+    def test_run_by_squawk_it_names_squawks_command(self, tmp_path):
+        got = self._next(tmp_path / "install-tools.sh",
+                         {"SQUAWK_DOCTOR_COMMAND": "python3 /opt/squawk.pyz --doctor"})
+        assert got == "python3 /opt/squawk.pyz --doctor"
+
+    def test_run_installer_passes_its_own_command(self, tmp_path, monkeypatch, capsys):
+        script = tmp_path / "stand-in.sh"
+        script.write_text('#!/usr/bin/env bash\necho "Next: $SQUAWK_DOCTOR_COMMAND"\n',
+                          encoding="utf-8")
+        _patch_all(monkeypatch, "tool_inventory", lambda: {"tools": {}})
+        _patch_all(monkeypatch, "host_facts", lambda: {})
+        root = tmp_path / "ev"
+        root.mkdir()
+        assert squawk.installer.run_installer("install", str(root), str(script)) == 0
+        out = capsys.readouterr().out
+        assert "Next: %s" % squawk.core.self_command("--doctor") in out, out

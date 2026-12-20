@@ -1,6 +1,7 @@
 """Constants, logging, the finding model, and the small helpers everything else uses."""
 
 import calendar
+import contextvars
 import datetime
 import hashlib
 import json
@@ -8,10 +9,12 @@ import logging
 import logging.handlers
 import os
 import re
+import shlex
 import shutil
 import sys
 import threading
 import time
+import zipfile
 from typing import Callable, Dict, List, Mapping, NamedTuple, Optional, Tuple
 
 # The process code (the scanner subprocess, the children registry, stopping
@@ -38,6 +41,27 @@ LOG_KEEP = 5
 # by anyone, including the person who wrote it. So every refusal is logged at
 # WARNING with the reason, alongside the ordinary lifecycle events.
 LOG = logging.getLogger("squawk")
+
+# The run this thread is in, "" outside one. Set once when a run starts
+# (engine.execute_service), so every line the run logs carries it and no line
+# has to remember to: the web server runs jobs on threads, and their GAP and
+# DRIFT lines interleaved in one log with nothing to tell them apart (found
+# 2026-12-20). A new thread starts with an empty context, so two jobs never
+# see each other's run.
+RUN_ID: "contextvars.ContextVar[str]" = contextvars.ContextVar("squawk_run", default="")
+LOG_FORMAT = "%(asctime)s %(levelname)-7s %(run_tag)s%(message)s"
+
+
+class _RunTag(logging.Filter):
+    """Stamp each record with `run=<id> `, or nothing outside a run."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        rid = RUN_ID.get()
+        record.run_tag = "run=%s " % rid if rid else ""
+        return True
+
+
+LOG.addFilter(_RunTag())
 
 
 def setup_logging(evidence_root, verbose=False):
@@ -74,8 +98,7 @@ def setup_logging(evidence_root, verbose=False):
                          "Actions will not be recorded and cannot be audited.\n"
                          % (path, exc))
         return None
-    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s",
-                            datefmt="%Y-%m-%dT%H:%M:%SZ")
+    fmt = logging.Formatter(LOG_FORMAT, datefmt="%Y-%m-%dT%H:%M:%SZ")
     fmt.converter = time.gmtime          # UTC, to match run ids
     handler.setFormatter(fmt)
     LOG.addHandler(handler)
@@ -967,7 +990,7 @@ SUPPORTING = {
 
 DB_STALE_DAYS = 7          # vulnerability data is published daily
 STALE_SCAN_DAYS = 7        # the overview's own words: a week with no scan is a gap
-__version__ = "0.15.0"
+__version__ = "0.15.1"
 PID_FILENAME = "squawk.pid"      # under the evidence root; who is serving, where
 SERVE_LOG = "squawk-serve.log"   # stdout/stderr of a background (--daemon) server
 ABORT_SWEEP_AGE = 3 * 3600       # an unfinished run older than this is recorded aborted
@@ -975,6 +998,28 @@ ABORT_SWEEP_AGE = 3 * 3600       # an unfinished run older than this is recorded
 # used to hang off __file__ hang off the entry's directory instead.
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENTRY_PATH = os.path.join(APP_DIR, "squawk.py")
+
+
+def entry_file() -> str:
+    """The file that runs this copy: `squawk.py` in a checkout, the archive
+    itself in a zipapp. From a zipapp, APP_DIR is the `.pyz` and ENTRY_PATH
+    names a member inside it (`…/squawk.pyz/squawk.py`), which no
+    interpreter can open: a unit written from the release restarted on that
+    path every 3 s until stopped by hand (Kali, 2026-10-13, restart 7,281)."""
+    if os.path.isfile(APP_DIR) and zipfile.is_zipfile(APP_DIR):
+        return APP_DIR
+    return ENTRY_PATH
+
+
+def self_command(args: str) -> str:
+    """The command that runs this copy with `args`, to print for a reader.
+
+    It names the file by its absolute path, so it runs as pasted from any
+    directory. Doctor said `python3 squawk.py --run selfaudit` on a zipapp
+    install, where there is no squawk.py (found 2026-12-20); every command
+    Squawk prints for itself comes from here, and a structure test refuses
+    one written out by hand."""
+    return "python3 %s %s" % (shlex.quote(entry_file()), args)
 
 
 def app_sources() -> List[str]:
@@ -1312,6 +1357,18 @@ def tool_path(binary: str) -> Optional[str]:
     return shutil.which(binary)
 
 
+def version_reported(line: str) -> str:
+    """`line` as a tool's version, or a note that it gave none.
+
+    A line with no digit in it is not a version. Debian's gitleaks answers
+    `gitleaks version` with "version is set by build process" (found
+    2026-12-20), and doctor and the install inventory showed that sentence
+    as the version."""
+    if re.search(r"\d", line):
+        return line
+    return "(installed, version not reported: %s)" % (line or "nothing printed")
+
+
 def tool_version(sc: Scanner) -> Optional[str]:
     path = tool_path(sc.binary)
     if not path:
@@ -1334,7 +1391,7 @@ def tool_version(sc: Scanner) -> Optional[str]:
                        None)
             if row:
                 return "%s %s" % (app.group(1), row.group(1))
-        return re.sub(r"^\[(?:INF|WRN|ERR|DBG)\]\s*", "", first) or "(installed)"
+        return version_reported(re.sub(r"^\[(?:INF|WRN|ERR|DBG)\]\s*", "", first))
     except Exception:
         return "(installed)"
 
@@ -2478,6 +2535,7 @@ __all__ = [
     'GO_ZERO_TIME',
     'INSTALL_DIRNAME',
     'LOG',
+    'LOG_FORMAT',
     'LOG_KEEP',
     'LOG_MAX_BYTES',
     'LOG_NAME',
@@ -2499,6 +2557,7 @@ __all__ = [
     'REMEDIATION_DAYS',
     'REMEDIATION_KEV_DAYS',
     'REMEDIATION_KEYS',
+    'RUN_ID',
     'SCANNERS',
     'SECRET_KEY_WORDS',
     'SECRET_SHAPES',
@@ -2531,6 +2590,7 @@ __all__ = [
     'asset_identity',
     'build_id',
     'disposition_problems',
+    'entry_file',
     'evidence_writable',
     'fingerprint',
     'guard_host',
@@ -2557,6 +2617,7 @@ __all__ = [
     'resolve_repo',
     'result_kind',
     'running_as_root',
+    'self_command',
     'semgrep_rule_files',
     'setup_logging',
     'sha256_file',
@@ -2566,6 +2627,7 @@ __all__ = [
     'sync_root',
     'tool_path',
     'tool_version',
+    'version_reported',
     'version_text',
     'vuln_db_ages',
     'walk_chain',

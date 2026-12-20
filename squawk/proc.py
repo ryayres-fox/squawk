@@ -160,6 +160,17 @@ def _end_child(proc: "subprocess.Popen[str]", cmd: List[str]
     return record, late
 
 
+def _stop_note(res: Optional[Dict[str, object]]) -> str:
+    """`_end_child`'s container record as a clause, or "" when it started none.
+    The Ctrl-C path logs it: squawk.log said a run was aborted and not whether
+    its container was stopped, so the check was `docker ps` by hand (found
+    2026-12-19)."""
+    if res is None:
+        return ""
+    return "; container %s %s" % (res.get("container"), "stopped" if res["stopped"]
+                                  else "NOT stopped: %s" % res["detail"])
+
+
 def _attach_output(exc: BaseException, proc: "subprocess.Popen[str]") -> None:
     """Hang what a stopped scanner printed on the interrupt, as
     `exc.squawk_output = (stdout, stderr)`, for the engine to keep in raw/.
@@ -347,15 +358,13 @@ def run_cmd(cmd: List[str], cwd: Optional[str], timeout: int) -> Tuple[int, str,
             result = (proc.returncode, out, err)
         except subprocess.TimeoutExpired:
             res, late = _end_child(proc, cmd)
-            note = ""
-            if res is not None:
-                note = ("; container %s %s" % (res.get("container"), "stopped" if res["stopped"]
-                                               else "NOT stopped: %s" % res["detail"]))
             if late is not None:
                 raise late from None    # the scanner is gone; now honour the Ctrl-C
-            result = (124, "", "timed out after %ss%s" % (timeout, note))
+            result = (124, "", "timed out after %ss%s" % (timeout, _stop_note(res)))
         except BaseException as exc:    # Ctrl-C, or the server going down
-            _end_child(proc, cmd)
+            res, _late = _end_child(proc, cmd)
+            if res is not None:
+                LOG.warning("%s stopped by %s%s", cmd[0], type(exc).__name__, _stop_note(res))
             _attach_output(exc, proc)
             raise
         if STOP_REQUESTED.is_set():

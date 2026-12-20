@@ -45,6 +45,20 @@ class TestAnImageScanNeedsAnImageReference:
         assert rc == 2, "a refusal must not exit 0"
         assert "is a path on this machine" in out, out
 
+    @pytest.mark.parametrize("target", ["--help", "-h", "--version"])
+    def test_a_target_that_starts_with_a_dash_is_refused(self, target, tmp_path,
+                                                         capsys):
+        """The target is a positional argument to trivy, syft and dockle, so
+        `--help` was read as their option: four reports of help text and a
+        recorded run. Refused before anything runs or is written."""
+        ev = tmp_path / "ev"
+        rc, out = self._run(capsys, ["--run", "cargo", "--target=" + target,
+                                     "--evidence", str(ev)])
+        assert rc == 2, out
+        assert "starts with `-`" in out, out
+        # squawk.log may be there: the log starts before the target is read.
+        assert not [p for p in ev.glob("*") if p.is_dir()], "a run was written"
+
     def test_the_refusal_names_what_to_pass_instead(self, capsys, tmp_path):
         """A refusal that does not say what would have worked costs the reader
         the same time it just saved them."""
@@ -150,9 +164,9 @@ class TestAStoppedRunKeepsWhatItSaw:
             exc.squawk_output = ("partial report line\n", "requests 445 of 12581\n")
             raise exc
         _patch_all(monkeypatch, "run_cmd", ctrl_c)
-        with pytest.raises(KeyboardInterrupt):
-            squawk.cli.main(["--run", "compliance", "--repo", str(tmp),
-                             "--evidence", root, "--session", "eng-1"])
+        rc = squawk.cli.main(["--run", "compliance", "--repo", str(tmp),
+                              "--evidence", root, "--session", "eng-1"])
+        assert rc == 130, "a Ctrl-C ends the command with 130, as a shell expects"
         (man,) = [m for m in squawk.list_runs(root) if m.get("aborted")]
         raw = os.path.join(str(man["_dir"]), "raw")
         said = ""
@@ -165,6 +179,110 @@ class TestAStoppedRunKeepsWhatItSaw:
             "stdout must not be written as the report itself"
         v = squawk.verify_root(root)
         assert v.get("status") == "ok", v
+
+
+class TestACtrlCEndsInOneLine:
+    """One Ctrl-C on a CLI run printed a full traceback, and two printed two
+    chained ones (found 2026-12-19). The run underneath was recorded right,
+    aborted with its session and no scanner left, but the screen read as a
+    crash. A stop now ends in one line on stderr that says what was recorded,
+    read from the run itself, and exit 130."""
+
+    SLOW_SCANNER = (
+        "#!%s\n"
+        "import os, sys, time\n"
+        "if '--version' in sys.argv:\n"
+        "    print('3.2.0')\n"
+        "    sys.exit(0)\n"
+        "with open(%r, 'w') as fh:\n"
+        "    fh.write(str(os.getpid()))\n"
+        "time.sleep(120)\n")
+
+    def _stop_a_real_run(self, tmp_path, presses):
+        """`squawk run compliance` in its own process, with a fake checkov that
+        writes its pid and sleeps; real SIGINTs once it is scanning."""
+        import signal
+        import subprocess
+        import time
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        pidfile = tmp_path / "scanner.pid"
+        fake = bin_dir / "checkov"
+        fake.write_text(self.SLOW_SCANNER % (sys.executable, str(pidfile)), encoding="utf-8")
+        fake.chmod(0o755)
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / "a.tf").write_text('resource "x" "y" {}\n', encoding="utf-8")
+        ev = tmp_path / "ev"
+        proc = subprocess.Popen(
+            [sys.executable, ENTRY, "run", "compliance", "--repo", str(repo),
+             "--evidence", str(ev), "--session", "eng-1"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=dict(os.environ, PATH=str(bin_dir)))
+        deadline = time.time() + 60
+        while not (pidfile.exists() and pidfile.read_text()):
+            if proc.poll() is not None or time.time() > deadline:
+                proc.kill()
+                out, err = proc.communicate()
+                raise AssertionError("the fake scanner never started:\n%s%s" % (out, err))
+            time.sleep(0.05)
+        for _ in range(presses):
+            proc.send_signal(signal.SIGINT)
+            time.sleep(0.1)
+        out, err = proc.communicate(timeout=60)
+        return proc.returncode, out, err, str(ev), int(pidfile.read_text())
+
+    def _assert_one_line(self, rc, out, err, root, scanner_pid):
+        both = out + err
+        assert "Traceback" not in both and "KeyboardInterrupt" not in both, both[-1500:]
+        assert rc == 130, both[-1500:]
+        (man,) = squawk.list_runs(root)
+        assert man.get("aborted") and man.get("session") == "eng-1", man
+        assert ("Stopped. Run %s is recorded as aborted" % man["run_id"]) in err, err
+        try:
+            os.kill(scanner_pid, 0)
+            alive = True
+        except ProcessLookupError:
+            alive = False
+        assert not alive, "the scanner outlived the stop"
+
+    def test_one_ctrl_c(self, tmp_path):
+        self._assert_one_line(*self._stop_a_real_run(tmp_path, presses=1))
+
+    def test_two_ctrl_c(self, tmp_path):
+        self._assert_one_line(*self._stop_a_real_run(tmp_path, presses=2))
+
+    def test_a_stop_before_any_run_says_nothing_was_written(self, tmp_path, monkeypatch, capsys):
+        def stopped(*_a, **_k):
+            raise KeyboardInterrupt
+        monkeypatch.setattr(squawk.cli, "execute_service", stopped)
+        root = str(tmp_path / "ev")
+        rc = squawk.cli.main(["run", "compliance", "--repo", str(tmp_path),
+                              "--evidence", root])
+        assert rc == 130
+        assert "Stopped before a run started. Nothing was written." in capsys.readouterr().err
+        assert squawk.list_runs(root) == []
+
+    def test_a_stop_that_was_not_recorded_does_not_say_it_was(self, tmp_path, monkeypatch, capsys):
+        """The line is read from the run's manifest. When the abort record
+        could not be written, it must say so, not repeat what should have
+        happened."""
+        tmp = tmp_path / "t"
+        tmp.mkdir()
+        (tmp / "a.tf").write_text('resource "x" "y" {}\n', encoding="utf-8")
+        _patch_all(monkeypatch, "tool_path", lambda name: "/usr/bin/" + name)
+
+        def ctrl_c(cmd, cwd, timeout):
+            raise KeyboardInterrupt
+        _patch_all(monkeypatch, "run_cmd", ctrl_c)
+        monkeypatch.setattr(squawk.engine, "record_aborted_run", lambda run_dir, reason: False)
+        root = str(tmp_path / "ev")
+        rc = squawk.cli.main(["run", "compliance", "--repo", str(tmp),
+                              "--evidence", root])
+        assert rc == 130
+        err = capsys.readouterr().err
+        assert "was NOT recorded as aborted" in err, err
+        assert "is recorded as aborted" not in err, err
 
 
 class TestTheFloorIsSaidOnEveryCommand:

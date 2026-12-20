@@ -80,14 +80,12 @@ fi
 
 pkg_name() { # logical-name -> package name for this manager, or empty
   case "$PM:$1" in
-    apt-get:gitleaks) echo gitleaks ;;
     apt-get:pipx)     echo pipx ;;
     apt-get:docker)   echo docker.io ;;
     apt-get:curl)     echo curl ;;
     apt-get:git)      echo git ;;
     apt-get:nmap)     echo nmap ;;
     apt-get:ca)       echo ca-certificates ;;
-    dnf:gitleaks|yum:gitleaks) echo gitleaks ;;
     dnf:pipx|yum:pipx)         echo pipx ;;
     dnf:docker|yum:docker)     echo docker ;;
     dnf:gh|yum:gh)             echo gh ;;
@@ -116,7 +114,6 @@ pkg_name() { # logical-name -> package name for this manager, or empty
     zypper:git)    echo git ;;
     zypper:nmap)   echo nmap ;;
     zypper:ca)     echo ca-certificates ;;
-    brew:gitleaks) echo gitleaks ;;
     brew:pipx)     echo pipx ;;
     brew:gh)       echo gh ;;
     brew:nmap)     echo nmap ;;
@@ -212,6 +209,12 @@ okv() { ok "$(printf '%-9s %s' "$1" "$(ver "$1" "${2:---version}")")"; }
 
 export PATH="$HOME/.local/bin:$PATH"   # pipx installs here
 
+# The command that runs the Squawk this belongs to. Squawk passes its own,
+# because a zipapp has no squawk.py beside this script; run by hand from a
+# checkout, it is the squawk.py beside it, by its full path. "python3
+# squawk.py --doctor" was printed either way (found 2026-12-20).
+NEXT="${SQUAWK_DOCTOR_COMMAND:-python3 \"$(cd "$(dirname "$0")" && pwd)/squawk.py\" --doctor}"
+
 # --- pins -------------------------------------------------------------------
 # The toolbench Squawk is tested with. Nothing here fetches "latest": a
 # release or a script on a vendor's main branch changes under you, so two
@@ -229,6 +232,10 @@ export PATH="$HOME/.local/bin:$PATH"   # pipx installs here
 #          pipx     tool version
 #          image    name reference
 PINS='
+release gitleaks    gitleaks/gitleaks          8.30.1  linux-x86_64 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb gitleaks_8.30.1_linux_x64.tar.gz       gitleaks
+release gitleaks    gitleaks/gitleaks          8.30.1  linux-arm64  e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080 gitleaks_8.30.1_linux_arm64.tar.gz     gitleaks
+release gitleaks    gitleaks/gitleaks          8.30.1  macos-x86_64 dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709 gitleaks_8.30.1_darwin_x64.tar.gz      gitleaks
+release gitleaks    gitleaks/gitleaks          8.30.1  macos-arm64  b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5 gitleaks_8.30.1_darwin_arm64.tar.gz    gitleaks
 release syft        anchore/syft               1.58.0  linux-x86_64 8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8 syft_1.58.0_linux_amd64.tar.gz         syft
 release syft        anchore/syft               1.58.0  linux-arm64  3d9c44f7ce58599d3bd81461dfec1db79d0df5590485376831b079896448b1e2 syft_1.58.0_linux_arm64.tar.gz         syft
 release syft        anchore/syft               1.58.0  macos-x86_64 2c9a9b71cc4437e3cf32a4f1ff05867cb4afc8a8f7fa93ee1dc4dcd6de632cc4 syft_1.58.0_darwin_amd64.tar.gz        syft
@@ -268,7 +275,7 @@ pipx    zizmor       1.31.1
 pipx    schemathesis 4.36.3
 image   zap          ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c
 '
-RELEASE_TOOLS="syft grype trivy trufflehog hadolint osv-scanner dockle nuclei"
+RELEASE_TOOLS="gitleaks syft grype trivy trufflehog hadolint osv-scanner dockle nuclei"
 PIPX_TOOLS="semgrep bandit checkov zizmor schemathesis"
 
 REL_OS=""; REL_ARCH=""
@@ -290,7 +297,7 @@ pin_image() { # name -> the image reference, by digest
   printf '%s\n' "$PINS" | awk -v t="$1" '$1 == "image" && $2 == t {print $3; exit}'
 }
 
-ver_arg() { case "$1" in syft|grype) echo version ;; *) echo --version ;; esac; }
+ver_arg() { case "$1" in gitleaks|syft|grype) echo version ;; *) echo --version ;; esac; }
 
 at_pin() { # tool version: does the installed tool report this version?
   local v="${2//./\\.}"
@@ -312,7 +319,7 @@ if [ "$MODE" = detect ]; then
   # Reports and exits. Worth having on its own: the answer to "what will this
   # do on my machine" should not require running it on your machine.
   echo "Would use:"
-  for logical in curl git gitleaks pipx docker gh nmap; do
+  for logical in curl git pipx docker gh nmap; do
     pkg="$(pkg_name "$logical")"
     if have "$logical"; then
       printf '  %-9s present   %s\n' "$logical" "$(ver "$logical")"
@@ -446,9 +453,8 @@ elif [ "$MODE" = update ]; then
   fi
 else
   WANT=()
-  for logical in gitleaks pipx docker nmap; do
+  for logical in pipx docker nmap; do
     case "$logical" in
-      gitleaks) have gitleaks && continue ;;
       pipx)     have pipx     && continue ;;
       docker)   have docker   && continue ;;
       nmap)     have nmap     && continue ;;
@@ -457,7 +463,7 @@ else
     if [ -n "$pkg" ]; then
       WANT+=("$pkg")
     else
-      # Named rather than skipped in silence. gitleaks has no package on some
+      # Named rather than skipped in silence. A tool with no package on some
       # managers, and "we did not try" is a different statement from "it failed".
       add "$logical: no $PM package known — install it by hand if you need it"
     fi
@@ -689,7 +695,7 @@ if [ "$FAILURES" -gt 0 ]; then
   echo "$FAILURES step(s) failed. This script now exits non-zero so the caller"
   echo "records the failure rather than treating a partial update as a clean one."
   echo
-  echo "Next: python3 squawk.py --doctor"
+  echo "Next: $NEXT"
   exit 1
 fi
-echo "Next: python3 squawk.py --doctor"
+echo "Next: $NEXT"

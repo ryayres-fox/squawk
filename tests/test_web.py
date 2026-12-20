@@ -72,6 +72,9 @@ class TestARefusedRunSaysWhyInTheLog:
         ({"service": "liveprobe", "target": ""}, "liveprobe needs a target"),
         ({"service": "liveprobe", "target": "http:///x"}, "no host in target URL"),
         ({"service": "cloudinventory", "target": "credential-chain"}, "cloud"),
+        # An image target is a positional argument to trivy, syft and dockle.
+        ({"service": "cargo", "target": "--help"}, "image target --help"),
+        ({"service": "cargo", "target": "/"}, "image target /"),
     ])
     def test_each_refusal_is_logged_with_its_reason(self, fields, said, tmp_path,
                                                     monkeypatch, caplog):
