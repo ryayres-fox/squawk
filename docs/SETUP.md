@@ -30,6 +30,33 @@ git -C squawk pull        # later, to update
 **Verify:** the clone lands `squawk.py` and `squawk-dashboard.py` together at
 its root.
 
+### The one-file release, and checking it
+
+`squawk.pyz` is the whole app in one file, for a machine that cannot clone:
+
+```bash
+curl -LO https://github.com/ryayres-fox/squawk/releases/latest/download/squawk.pyz
+curl -LO https://github.com/ryayres-fox/squawk/releases/latest/download/squawk.pyz.sha256
+sha256sum -c squawk.pyz.sha256
+gh attestation verify squawk.pyz --repo ryayres-fox/squawk --signer-workflow ryayres-fox/squawk/.github/workflows/release.yml
+```
+
+The two checks answer different questions:
+
+- **`sha256sum`** says the download is whole. The checksum is published beside
+  the file, so someone who could replace one could replace both.
+- **`gh attestation verify`** says this exact file was built by this
+  repository's release workflow. Add `--source-ref refs/tags/vX.Y.Z` to hold it
+  to one release's tag. It does not say the code is free of faults.
+
+The second needs the [GitHub CLI](https://cli.github.com) logged in (without a
+login it exits 4) and the network. On a machine with neither, check the file on
+one that has both and carry it over. Releases up to 0.15.2 have no attestation,
+so the command fails on them.
+
+**Verify:** `sha256sum` prints `squawk.pyz: OK`, and `gh attestation verify`
+exits 0 (`echo $?`).
+
 ### If the repository you are cloning is private
 
 This box runs offensive tooling near deliberately-vulnerable targets — treat it
