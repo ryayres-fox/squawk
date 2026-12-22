@@ -124,6 +124,32 @@ _OWN_CONFIG_FIX = {
 }
 
 
+#: The heading ZAP's packaged scans print on stdout above why their plan failed.
+_ZAP_PLAN_FAILED = "Automation plan failures:"
+
+
+def _plan_failure(tool: str, stdout: str) -> str:
+    """ZAP's own reason a run failed, from its stdout, or "".
+
+    Whatever goes wrong, ZAP's stderr says only "Failed to access summary file
+    /home/zap/zap_out.json". The reason is on stdout: the heading
+    `_ZAP_PLAN_FAILED`, then one tab-indented line per failed job. A liveprobe
+    of a page that redirected to a name that did not resolve showed only the
+    stderr line (found 2026-12-21)."""
+    if tool != "zap":
+        return ""
+    lines = (stdout or "").splitlines()
+    if _ZAP_PLAN_FAILED not in (line.strip() for line in lines):
+        return ""
+    start = [line.strip() for line in lines].index(_ZAP_PLAN_FAILED) + 1
+    why: List[str] = []
+    for line in lines[start:]:
+        if not line[:1].isspace() or not line.strip():
+            break
+        why.append(line.strip())
+    return "; ".join(why)
+
+
 def _refusal(err: str, cmd: "Optional[List[str]]" = None) -> str:
     """The line where a tool says it would not take the command, or "".
 
@@ -455,7 +481,7 @@ def _run_one_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
     if scrub is not None and not spec.writes_report:
         out = scrub(out)
     _keep_stderr(err, cmd, raw_file, run_dir, ran)
-    out, stdout = _read_report(spec, out, raw_file, scrub)
+    out, stdout = _read_report(spec, out, raw_file, scrub, ran)
 
     if spec.produces and out.strip():
         # syft's stdout IS the SBOM; nmap's XML is the port list recon reads.
@@ -696,11 +722,13 @@ def _keep_stderr(err: str, cmd: List[str], raw_file: str, run_dir: str,
 
 
 def _read_report(spec: StageSpec, out: str, raw_file: str,
-                 scrub: Optional[Callable[[str], str]]) -> Tuple[str, str]:
+                 scrub: Optional[Callable[[str], str]],
+                 ran: Optional[dict] = None) -> Tuple[str, str]:
     """The report and the scanner's stdout, as `(report, stdout)`. A scanner
     that prints its report has it written to `raw_file` and `stdout` is "". One
     that writes its own report has the report read back from `raw_file` and its
-    stdout kept beside it."""
+    stdout kept beside it, and the reason it gives there for failing, if any,
+    recorded in `ran` as `cause`."""
     stdout = ""
     if spec.writes_report:
         # The scanner wrote its own report to raw_file; read it back. Its
@@ -709,6 +737,9 @@ def _read_report(spec: StageSpec, out: str, raw_file: str,
         # nowhere else, and for weeks it was discarded on this line while the
         # coverage extractor guessed from where the alerts were seen.
         stdout = out
+        cause = _plan_failure(spec.tool, stdout)
+        if cause and ran is not None:
+            ran["cause"] = cause
         if stdout.strip():
             log_file = os.path.splitext(raw_file)[0] + ".log"
             with open(log_file, "w", encoding="utf-8") as fh:
@@ -866,6 +897,11 @@ def _explain_failure(detail: str, tool: str, timeout: int, ran: dict) -> str:
     refusal = str(ran.get("refusal") or "")
     if refusal:
         detail = refusal
+    # ZAP's stderr says only that its summary file is missing, whatever went
+    # wrong; its reason, read from stdout by `_read_report`, goes first.
+    cause = str(ran.get("cause") or "")
+    if cause:
+        detail = "%s  ·  %s" % (cause, detail)
     # The detail is otherwise the FIRST line of stderr, which is a poor
     # summary when a scanner is verbose: with ZAP's `-d` on, the first line
     # is a debug message and the run read "zap did not report (Trigger

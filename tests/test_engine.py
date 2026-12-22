@@ -1396,6 +1396,41 @@ class TestTheExplainFailureStep:
         assert detail.endswith("ZAP ran with -Xmx512m, from zap_memory_mb"), detail
 
 
+class TestAFailedZapRunSaysWhy:
+    """Found 2026-12-21: a liveprobe of a page that redirected to a name that
+    did not resolve failed, and the run said only ZAP's stderr, "Failed to
+    access summary file /home/zap/zap_out.json". ZAP put the reason on stdout,
+    under "Automation plan failures:". The fixture is ZAP's own output from
+    that run, the address and name replaced with documentation ones."""
+
+    DIR = os.path.join(os.path.dirname(__file__), "fixtures", "zap")
+    WHY = ("Job spider failed to access URL http://192.0.2.10:80 check that it "
+           "is valid : app.example: Name or service not known")
+
+    def _read(self, name):
+        with open(os.path.join(self.DIR, name), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_zap_s_own_reason_is_read_from_its_output(self):
+        assert E._plan_failure("zap", self._read("unresolved-baseline.log")) == self.WHY
+
+    def test_output_without_a_failure_has_none(self):
+        assert E._plan_failure("zap", self._read("offsite-baseline.log")) == ""
+        assert E._plan_failure("zap", "") == ""
+        assert E._plan_failure("bandit", self._read("unresolved-baseline.log")) == ""
+
+    def test_the_failed_stage_leads_with_the_reason(self, tmp_path):
+        """The two steps together, as the stage runs them: the report step
+        keeps the reason, the failure step puts it before the symptom."""
+        ran = {"command": ["docker", "run"]}
+        zap = squawk.StageSpec("zap", "baseline", lambda _c: ([], 0), writes_report=True)
+        E._read_report(zap, self._read("unresolved-baseline.log"),
+                       str(tmp_path / "zap-baseline.json"), None, ran)
+        symptom = self._read("unresolved-baseline.err").strip()
+        detail = E._explain_failure(symptom, "zap", 60, ran)
+        assert detail == "%s  ·  %s" % (self.WHY, symptom), detail
+
+
 class TestEveryLineOfARunNamesIt:
     """GAP and DRIFT lines carried no run id, and the web server runs jobs on
     threads, so two runs' lines interleaved in one log with nothing to tell

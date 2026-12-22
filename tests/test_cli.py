@@ -239,6 +239,9 @@ class TestACtrlCEndsInOneLine:
         (man,) = squawk.list_runs(root)
         assert man.get("aborted") and man.get("session") == "eng-1", man
         assert ("Stopped. Run %s is recorded as aborted" % man["run_id"]) in err, err
+        # The fake scanner printed nothing: the line must not point at the run
+        # for what it did (found 2026-12-21, a ZAP run stopped after 621 s).
+        assert "had written nothing" in err and "what it did" not in err, err
         try:
             os.kill(scanner_pid, 0)
             alive = True
@@ -262,6 +265,33 @@ class TestACtrlCEndsInOneLine:
         assert rc == 130
         assert "Stopped before a run started. Nothing was written." in capsys.readouterr().err
         assert squawk.list_runs(root) == []
+
+    @staticmethod
+    def _aborted_run(tmp_path, raw_files):
+        run_dir = tmp_path / "20261221T193328Z-url"
+        (run_dir / "raw").mkdir(parents=True)
+        (run_dir / "manifest.json").write_text('{"aborted": true}', encoding="utf-8")
+        for name, text in raw_files.items():
+            (run_dir / "raw" / name).write_text(text, encoding="utf-8")
+        return str(run_dir)
+
+    def test_a_stop_before_the_scanner_wrote_says_nothing_was_kept(self, tmp_path):
+        """Found 2026-12-21: ZAP prints nothing until it ends, and three
+        stopped runs said "what it did before the stop is in <dir>" over an
+        empty raw/. An empty file is nothing too: nuclei leaves one."""
+        run_dir = self._aborted_run(tmp_path, {"nuclei.json": ""})
+        line = squawk.cli._stopped_line(run_dir)
+        assert line.startswith("Stopped. Run 20261221T193328Z-url is recorded as aborted")
+        assert "had written nothing" in line and "no record of what it sent" in line, line
+        assert "what it did" not in line, line
+
+    def test_a_stop_after_the_scanner_wrote_names_what_was_kept(self, tmp_path):
+        run_dir = self._aborted_run(tmp_path, {"nuclei.err": "[INF] Requests: 812",
+                                               "nuclei.json": ""})
+        line = squawk.cli._stopped_line(run_dir)
+        assert "what the scanner wrote before the stop is in %s: raw/nuclei.err" \
+            % run_dir in line, line
+        assert "nuclei.json" not in line, "an empty file is not something kept"
 
     def test_a_stop_that_was_not_recorded_does_not_say_it_was(self, tmp_path, monkeypatch, capsys):
         """The line is read from the run's manifest. When the abort record

@@ -102,6 +102,7 @@ from squawk.core import (
 )
 from squawk.decisions import current_decisions, current_watchlist, record_decision, summarize
 from squawk.engagements import (
+    UNASSIGNED,
     engagement_for,
     engagement_names,
     group_by_engagement,
@@ -1555,6 +1556,47 @@ def _posted_target(form: Dict[str, List[str]]) -> str:
     return picked
 
 
+#: The scan page's script: the "Other" box beside each target picker, and the
+#: browser's "use" chips that fill the tiles of the right scope.
+_SCAN_PAGE_JS = ("<script>"
+    "function syncOther(s){var o=s.parentNode.querySelector("
+    "'input[name=target_other]');if(!o)return;"
+    "var other=s.value==='__other__';o.hidden=!other;"
+    "if(other&&document.activeElement===s)o.focus()}\n"
+    "Array.prototype.forEach.call(document.querySelectorAll("
+    "'select[name=target]'),syncOther);\n"
+    "document.addEventListener('change',function(ev){var s=ev.target;"
+    "if(s&&s.matches&&s.matches('select[name=target]'))syncOther(s)});\n"
+    "document.addEventListener('click',function(ev){"
+    "var b=ev.target.closest&&ev.target.closest('.chip');if(!b||b.disabled)return;"
+    "var sc=b.getAttribute('data-scope'),t=b.getAttribute('data-target');"
+    "var scopes=(sc==='repo'||sc==='dir')?['repo','dir']:[sc];"
+    "Array.prototype.forEach.call(document.querySelectorAll("
+    "'select[name=target],input[name=target]'),function(el){"
+    "if(scopes.indexOf(el.getAttribute('data-scope'))<0)return;"
+    "if(el.tagName==='SELECT'){var have=false;"
+    "Array.prototype.forEach.call(el.options,function(op){"
+    "if(op.value===t)have=true});"
+    "if(!have){var op=document.createElement('option');op.value=t;"
+    "op.textContent=t;el.insertBefore(op,el.querySelector("
+    "'option[value=__other__]'))}el.value=t;syncOther(el)}"
+    "else{el.value=t}"
+    "el.style.outline='2px solid var(--accent)';"
+    "setTimeout(function(){el.style.outline=''},900)})});"
+    "</script>")
+
+
+#: Where a run started from the scan page goes. The form takes no session, so a
+#: run joins an engagement only by a target mapping (found 2026-12-21: two
+#: runs sat Unassigned and the page had not said so).
+_SCAN_ENGAGEMENT_NOTE = (
+    "A run started here carries no engagement tag. It joins an engagement "
+    "only when its target matches one mapped with <code>squawk engagements "
+    "assign NAME PATTERN</code>; otherwise it is %s and is left out of that "
+    "engagement's report. From the command line, <code>--session NAME</code> "
+    "tags a run." % UNASSIGNED)
+
+
 def view_scan(root: str, repo: Optional[str], browse: Optional[str] = None,
               target: Optional[str] = None) -> str:
     """The scan launcher: each tile is the picker. A tile lists the targets it
@@ -1673,32 +1715,6 @@ def view_scan(root: str, repo: Optional[str], browse: Optional[str] = None,
             % (E(s.label), E(s.scope), E(s.rough_time),
                E(SUBTITLES.get(s.key, "")), tools, gap_note,
                E(s.not_covered), E(s.key), control))
-    js = ("<script>"
-          "function syncOther(s){var o=s.parentNode.querySelector("
-          "'input[name=target_other]');if(!o)return;"
-          "var other=s.value==='__other__';o.hidden=!other;"
-          "if(other&&document.activeElement===s)o.focus()}\n"
-          "Array.prototype.forEach.call(document.querySelectorAll("
-          "'select[name=target]'),syncOther);\n"
-          "document.addEventListener('change',function(ev){var s=ev.target;"
-          "if(s&&s.matches&&s.matches('select[name=target]'))syncOther(s)});\n"
-          "document.addEventListener('click',function(ev){"
-          "var b=ev.target.closest&&ev.target.closest('.chip');if(!b||b.disabled)return;"
-          "var sc=b.getAttribute('data-scope'),t=b.getAttribute('data-target');"
-          "var scopes=(sc==='repo'||sc==='dir')?['repo','dir']:[sc];"
-          "Array.prototype.forEach.call(document.querySelectorAll("
-          "'select[name=target],input[name=target]'),function(el){"
-          "if(scopes.indexOf(el.getAttribute('data-scope'))<0)return;"
-          "if(el.tagName==='SELECT'){var have=false;"
-          "Array.prototype.forEach.call(el.options,function(op){"
-          "if(op.value===t)have=true});"
-          "if(!have){var op=document.createElement('option');op.value=t;"
-          "op.textContent=t;el.insertBefore(op,el.querySelector("
-          "'option[value=__other__]'))}el.value=t;syncOther(el)}"
-          "else{el.value=t}"
-          "el.style.outline='2px solid var(--accent)';"
-          "setTimeout(function(){el.style.outline=''},900)})});"
-          "</script>")
     groups = []
     for heading, hint, scopes in SCAN_GROUPS:
         if tscope and tscope not in scopes:
@@ -1733,9 +1749,10 @@ def view_scan(root: str, repo: Optional[str], browse: Optional[str] = None,
         "<h1>Run a scan</h1><p class='sub'>Services are grouped by what you point "
         "them at. Point at a target to see just the probes that fit it, or scroll "
         "the groups below. Each tile names its tools and rough time; open <i>What "
-        "it does not cover</i> for the gaps that text records.</p>%s%s"
-        "%s%s%s" % (filt, status, picker if show_picker else "",
-                    "".join(groups), js))
+        "it does not cover</i> for the gaps that text records.</p>"
+        "<p class='sub'>%s</p>%s%s%s%s%s"
+        % (_SCAN_ENGAGEMENT_NOTE, filt, status, picker if show_picker else "",
+           "".join(groups), _SCAN_PAGE_JS))
 
 def _run_stage_raw(man: dict, tool: str) -> Optional[dict]:
     """A stage's own raw output for a run, read back by the path its ledger row

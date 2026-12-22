@@ -330,10 +330,30 @@ def doctor(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 
 
+def _kept_before_stop(run_dir: str) -> List[str]:
+    """The files a stopped scanner wrote into the run's raw/ that hold
+    something, as paths relative to the run. An empty file is nothing kept."""
+    kept: List[str] = []
+    raw = os.path.join(run_dir, "raw")
+    for here, _dirs, files in os.walk(raw):
+        for name in sorted(files):
+            path = os.path.join(here, name)
+            try:
+                if os.path.getsize(path) > 0:
+                    kept.append(os.path.relpath(path, run_dir))
+            except OSError:
+                continue
+    return sorted(kept)
+
+
 def _stopped_line(run_dir: str) -> str:
     """What a Ctrl-C left behind, read from the run's own manifest rather than
     assumed: the engine records the run as aborted, but that write can fail,
-    and the line must not say it happened when it did not."""
+    and the line must not say it happened when it did not.
+
+    Nor that the run holds what the scanner did, unless it does. ZAP prints
+    nothing until it ends, and three stopped runs pointed at an empty raw/
+    for "what it did before the stop" (found 2026-12-21)."""
     if not run_dir:
         return "Stopped before a run started. Nothing was written."
     rid = os.path.basename(run_dir.rstrip(os.sep))
@@ -343,8 +363,15 @@ def _stopped_line(run_dir: str) -> str:
     except (OSError, ValueError):
         aborted = False
     if aborted:
-        return ("Stopped. Run %s is recorded as aborted; what it did before the "
-                "stop is in %s" % (rid, run_dir))
+        kept = _kept_before_stop(run_dir)
+        if not kept:
+            return ("Stopped. Run %s is recorded as aborted in %s. The scanner "
+                    "had written nothing before the stop, so the run holds no "
+                    "record of what it sent to the target." % (rid, run_dir))
+        return ("Stopped. Run %s is recorded as aborted; what the scanner wrote "
+                "before the stop is in %s: %s"
+                % (rid, run_dir, ", ".join(kept[:3]) + (" and %d more" % (len(kept) - 3)
+                                                       if len(kept) > 3 else "")))
     return ("Stopped. Run %s was NOT recorded as aborted (see squawk.log); the "
             "next `squawk serve` records it. Its directory is %s" % (rid, run_dir))
 

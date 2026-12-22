@@ -268,6 +268,35 @@ class TestTheShareableReport:
         assert "a.person" not in out and "corp-mail" not in out, out
         assert out == squawk.mask_email("mailed a.person@corp-mail.net"), out
 
+    # Spellings a scanner's evidence carries: a CDN path, npm, Go, a pin.
+    # Found 2026-12-21: the report showed `kit@5.3.2` as `k**@***.2`, hiding
+    # the version a reader checks against an advisory.
+    VERSIONED = ("https://cdn.example/npm/kit@5.3.2/dist/kit.min.js",
+                 "<link href=\"https://cdn.example/npm/icons@1.11.2/icons.css\">",
+                 "golang.org/x/net@v0.17.0", "left-pad@1.0.0-beta.1", "pkg@3",
+                 "pkg:npm/lodash@4.17.21")
+    # Spellings that are a person or a login and must still be masked.
+    PEOPLE = ("First.Last@example.com", "a.person@corp-mail.net",
+              "user+tag@sub.example.co.uk", "alice@box01", "root@10.0.0.1",
+              "nginx@sha256")
+
+    @pytest.mark.parametrize("text", VERSIONED)
+    def test_a_package_version_is_not_an_email(self, text):
+        assert squawk.mask_email(text) == text
+        assert squawk.redact_identifiers(text) == text
+
+    @pytest.mark.parametrize("text", PEOPLE)
+    def test_an_address_is_still_masked(self, text):
+        out = squawk.mask_email("by %s." % text)
+        assert text not in out and "***" in out, out
+
+    def test_the_report_keeps_a_finding_s_version(self, tmp_path):
+        """The full report renders evidence through redact_identifiers, and
+        the share copy through its Redactor; neither may eat the version."""
+        line = self.VERSIONED[1]
+        r = squawk.report.Redactor(str(tmp_path / "ev"), names=[])
+        assert r.clean(line) == line
+
     # --- the model ------------------------------------------------------------
 
     def test_a_finding_three_runs_saw_is_one_row(self, tmp_path):
