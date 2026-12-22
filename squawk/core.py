@@ -990,7 +990,7 @@ SUPPORTING = {
 
 DB_STALE_DAYS = 7          # vulnerability data is published daily
 STALE_SCAN_DAYS = 7        # the overview's own words: a week with no scan is a gap
-__version__ = "0.15.1"
+__version__ = "0.15.2"
 PID_FILENAME = "squawk.pid"      # under the evidence root; who is serving, where
 SERVE_LOG = "squawk-serve.log"   # stdout/stderr of a background (--daemon) server
 ABORT_SWEEP_AGE = 3 * 3600       # an unfinished run older than this is recorded aborted
@@ -1274,7 +1274,13 @@ _ACCOUNT_ID = re.compile(r"(?<![0-9])(\d{8})(\d{4})(?![0-9])")
 # is still enough to find the key in the console and rotate it.
 _ACCESS_KEY = re.compile(r"\b((?:AKIA|ASIA|AIDA|AROA)[A-Z0-9]{2})([A-Z0-9]{10})([A-Z0-9]{4})\b")
 
-_EMAIL = re.compile(r"\b([A-Za-z0-9._%+-])([A-Za-z0-9._%+-]*)@([A-Za-z0-9.-]+)\b")
+# What follows the @ is not a host when it is a version: `kit@5.3.2`,
+# `net@v0.17.0`, `pkg@3` are how npm, Go and a CDN path pin a package, and
+# masking them hid the version a reader checks against an advisory (found
+# 2026-12-21). A version here is digits with at most two dots, an optional `v`;
+# an IPv4 address has three dots, so `root@10.0.0.1` is still masked.
+_EMAIL = re.compile(r"\b([A-Za-z0-9._%+-])([A-Za-z0-9._%+-]*)"
+                    r"@(?!v?\d+(?:\.\d+){0,2}(?![.\d]))([A-Za-z0-9.-]+)\b")
 
 
 def as_text(value: object) -> str:

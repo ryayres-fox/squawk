@@ -525,6 +525,29 @@ class TestScanPageIsGrouped:
         assert "Services are grouped by what you point them at." in html
 
 
+class TestTheScanPageSaysWhereARunGoes:
+    """Found 2026-12-21: two runs started from this page had no session and
+    sat Unassigned, outside the engagement's report, and nothing on the page
+    had said so. The form takes no session; a run reaches an engagement only
+    by a target mapping. The page says that, and the test holds the sentence
+    to the behaviour it describes."""
+
+    def test_the_page_says_how_a_run_joins_an_engagement(self, tmp_path):
+        from squawk.engagements import UNASSIGNED
+        html = squawk.view_scan(str(tmp_path / "ev"), None)
+        assert "squawk engagements assign" in html, "no way to an engagement named"
+        assert UNASSIGNED in html, "the page does not say where a run lands"
+
+    def test_what_the_page_says_is_what_happens(self, tmp_path):
+        """The form posts no session, and a run with none and no mapping is
+        Unassigned. If the form gains a session field, the sentence is wrong."""
+        from squawk.engagements import UNASSIGNED, engagement_for
+        html = squawk.view_scan(str(tmp_path / "ev"), None)
+        assert "name='session'" not in html and 'name="session"' not in html
+        assert engagement_for({"target": "http://192.0.2.10", "session": ""},
+                              {"assignments": []}) == UNASSIGNED
+
+
 class TestScanPageTargetFilter:
     """Point at a target and the scan page shows only the probes that fit it.
     A typed target is classified to a scan-group scope; the page then renders

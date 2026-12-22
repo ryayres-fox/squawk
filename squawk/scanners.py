@@ -381,10 +381,14 @@ def _zap_offsite(data: dict, target: str) -> str:
                  for row in _rows(data.get("insights"))
                  if row.get("key") == "insight.endpoint.total"}
     off = []
+    # ZAP can list one site twice, identical rows; it is one host, counted
+    # once (found 2026-12-21, when three hosts read as four).
+    named = set()
     for site in _rows(data.get("site")):
         name = as_text(site.get("@name"))
         host = (as_text(site.get("@host")) or urlparse(name).hostname or "").lower()
-        if host and host != here:
+        if host and host != here and name not in named:
+            named.add(name)
             n = endpoints.get(name)
             off.append("%s (%s endpoint(s))" % (name, n) if n else name)
     if not off:
@@ -2328,6 +2332,19 @@ def norm_nuclei(raw: str, base: str) -> List[Finding]:
     return out
 
 
+#: Distinct evidence lines one ZAP finding shows; past this the rest are counted.
+ZAP_EVIDENCE_KEPT = 10
+
+
+def _zap_evidence(found: List[str]) -> str:
+    """Every distinct evidence of one ZAP finding, one per line, the first
+    `ZAP_EVIDENCE_KEPT` shown and the rest counted rather than dropped."""
+    shown = found[:ZAP_EVIDENCE_KEPT]
+    more = len(found) - len(shown)
+    tail = ["(%d more; the run's raw/ has every instance)" % more] if more else []
+    return "\n".join(shown + tail)
+
+
 def norm_zap(raw: str, base: str) -> List[Finding]:
     """OWASP ZAP baseline JSON -> Findings. The identity key uses the request
     PATH and parameter, NOT the host — a target VM served at a different
@@ -2336,8 +2353,12 @@ def norm_zap(raw: str, base: str) -> List[Finding]:
     # One finding per identity. ZAP lists one page as `http://h:5000` and as
     # `http://h:5000/`; both are path "/", and counting each made the run's
     # total move with how ZAP spelled the URL on an unchanged target. The
-    # kept finding lists them all.
+    # kept finding lists them all, and every distinct evidence: one page can
+    # hold three tags without an integrity attribute, and keeping the first
+    # showed one of three (found 2026-12-21).
     seen_at: Dict[str, List[str]] = {}
+    evidence: Dict[str, List[str]] = {}
+    kept: Dict[str, dict] = {}
     data = _report(raw, dict)
     for site in _rows(data.get("site")):
         for alert in _rows(site.get("alerts")):
@@ -2350,10 +2371,16 @@ def norm_zap(raw: str, base: str) -> List[Finding]:
                 path = urlparse(uri).path or "/"
                 param = inst.get("param", "")
                 ident = "%s:%s:%s" % (plugin, path, param)
+                ev = evidence_for(inst.get("evidence"),
+                                  str(alert.get("alertRef") or ""), name)
                 if ident in seen_at:
                     seen_at[ident].append(uri)
+                    if ev and ev not in evidence[ident]:
+                        evidence[ident].append(ev)
+                        kept[ident]["evidence"] = _zap_evidence(evidence[ident])
                     continue
                 seen_at[ident] = [uri]
+                evidence[ident] = [ev] if ev else []
                 det = {"description": _text(alert.get("desc")),
                        "remediation": _text(alert.get("solution")),
                        "reference": _text(alert.get("reference")),
@@ -2363,12 +2390,11 @@ def norm_zap(raw: str, base: str) -> List[Finding]:
                            str(alert.get("confidence", "")), ""),
                        "risk": alert.get("riskdesc", ""),
                        "method": inst.get("method", ""), "param": param,
-                       "evidence": evidence_for(inst.get("evidence"),
-                                                str(alert.get("alertRef") or ""),
-                                                name),
+                       "evidence": ev,
                        "attack": (inst.get("attack") or "")[:200],
                        "other": _text(inst.get("otherinfo"))[:400],
                        "seen_at": seen_at[ident]}
+                kept[ident] = det
                 out.append(Finding("zap", ident, sev, name, path, det))
     return out
 
@@ -2516,6 +2542,7 @@ __all__ = [
     'REPORT_SHAPES',
     'SCRUBBERS',
     'TARGET_COVERAGE',
+    'ZAP_EVIDENCE_KEPT',
     'evidence_for',
     'function_count',
     'image_name',

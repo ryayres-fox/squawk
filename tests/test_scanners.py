@@ -119,6 +119,22 @@ class TestZapNamesHostsOutsideTheTarget:
                                "reached by its browser while crawling: "
                                "http://localhost:18082 (1 endpoint(s))"), detail
 
+    def test_a_host_zap_lists_twice_is_counted_once(self):
+        """Found 2026-12-21: ZAP's report held two identical site rows for one
+        CDN, and the run said "4 host(s) outside the target" over three,
+        naming the CDN twice."""
+        report = json.dumps({
+            "site": [{"@name": self.TARGET, "@host": "127.0.0.1", "alerts": []},
+                     {"@name": "https://cdn.example", "@host": "cdn.example", "alerts": []},
+                     {"@name": "https://cdn.example", "@host": "cdn.example", "alerts": []},
+                     {"@name": "https://fonts.example", "@host": "fonts.example",
+                      "alerts": []}],
+            "insights": [{"site": "https://cdn.example", "key": "insight.endpoint.total",
+                          "statistic": 5}]})
+        note = squawk.stage_coverage("zap", report, "", "", self.TARGET).note
+        assert "2 host(s) outside the target" in note, note
+        assert note.count("https://cdn.example (5 endpoint(s))") == 1, note
+
     def test_a_report_with_only_the_target_says_nothing_more(self):
         cov = squawk.stage_coverage("zap", self._read("vampi-baseline.json"), "", "",
                                     "http://127.0.0.1:5000")
@@ -154,6 +170,43 @@ class TestZapCountsEachFindingOnce:
         leak = found["10036:/:"]
         assert sorted(leak.detail["seen_at"]) == ["http://127.0.0.1:5000",
                                                   "http://127.0.0.1:5000/"], leak.detail
+
+    @staticmethod
+    def _report(instances):
+        """A ZAP report with one alert (90003, as ZAP writes it) and these
+        (uri, evidence) instances."""
+        return json.dumps({"site": [{"@name": "http://127.0.0.1:8080", "alerts": [{
+            "pluginid": "90003", "alertRef": "90003", "riskcode": "2",
+            "alert": "Sub Resource Integrity Attribute Missing",
+            "instances": [{"uri": u, "method": "GET", "param": "", "evidence": e}
+                          for u, e in instances]}]}]})
+
+    def test_every_distinct_evidence_on_the_page_is_kept(self):
+        """Found 2026-12-21: ZAP found three tags without an integrity
+        attribute on one page (five instances, the page spelled two ways), and
+        the finding showed the first tag only. A reader fixed one of three."""
+        tags = ['<link href="https://cdn.example/npm/icons@1.11.2/icons.css">',
+                '<link href="https://cdn.example/npm/kit@5.3.2/kit.css">',
+                '<script src="https://cdn.example/npm/kit@5.3.2/kit.js"></script>']
+        raw = self._report([("http://127.0.0.1:8080", tags[0]),
+                            ("http://127.0.0.1:8080", tags[1]),
+                            ("http://127.0.0.1:8080", tags[2]),
+                            ("http://127.0.0.1:8080/", tags[0]),
+                            ("http://127.0.0.1:8080/", tags[1])])
+        found = squawk.scanners.norm_zap(raw, "")
+        assert [f.identity for f in found] == ["90003:/:"], "still one finding"
+        assert found[0].detail["evidence"].split("\n") == tags, found[0].detail["evidence"]
+        assert len(found[0].detail["seen_at"]) == 5
+
+    def test_many_instances_are_counted_past_the_cap(self):
+        """A page with a hundred missing headers stays readable: the first
+        few are shown and the rest are counted, never dropped in silence."""
+        cap = squawk.scanners.ZAP_EVIDENCE_KEPT
+        raw = self._report([("http://127.0.0.1:8080/", "<script src=%d.js>" % i)
+                            for i in range(cap + 3)])
+        lines = squawk.scanners.norm_zap(raw, "")[0].detail["evidence"].split("\n")
+        assert lines[:cap] == ["<script src=%d.js>" % i for i in range(cap)]
+        assert lines[cap:] == ["(3 more; the run's raw/ has every instance)"], lines
 
     def test_the_service_says_zap_varies_between_runs(self):
         """What Squawk cannot control: ZAP's third run left out two instances

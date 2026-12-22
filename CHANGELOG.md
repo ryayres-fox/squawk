@@ -23,6 +23,40 @@ Where a decision looks arbitrary, one of four documents says why:
 [`CORRELATION-DESIGN.md`](docs/CORRELATION-DESIGN.md) for how findings are
 joined across layers.
 
+## 0.15.2 — 2026-12-21
+
+### Fixed
+
+- **A ZAP finding shows every distinct evidence.** ZAP reports one finding per
+  page, rule and parameter, which Squawk keeps as one finding, but it kept
+  only the first instance's evidence. A page with three tags missing an
+  integrity attribute showed one, so a reader fixed one of three. The finding
+  now lists each distinct evidence, one per line; past ten the rest are
+  counted, with a pointer to the run's raw report.
+- **A package version is no longer masked as an email address.** The address
+  mask took `name@1.2.3` for an address, so evidence such as a CDN link read
+  `kit@5.3.2` as `k**@***.2` in the full report and the share copy, hiding the
+  version a reader checks against an advisory. A version after the `@` (digits
+  with at most two dots, an optional `v`) is left alone; addresses and
+  `user@host` logins are still masked.
+- **A failed ZAP run says why.** ZAP's stderr says only "Failed to access
+  summary file", whatever went wrong. Its reason is on stdout, under
+  "Automation plan failures:" (a page that redirects to a name that does not
+  resolve, for one). The stage's detail now leads with that reason.
+- **The scan page says how a run joins an engagement.** A run started from the
+  web UI carries no engagement tag, and two such runs sat Unassigned, outside
+  their engagement's report, with nothing on the page to say so. The page now
+  says a run started there joins an engagement only through `squawk
+  engagements assign NAME PATTERN`, and that `--session NAME` tags a run from
+  the command line.
+- **A Ctrl-C says what the stopped run kept, or that it kept nothing.** The
+  stop line said the run held "what it did before the stop" even when the
+  scanner had written nothing: ZAP prints nothing until it ends. It now names
+  the files the scanner wrote, or says the run holds no record of what was
+  sent to the target.
+- **A host ZAP lists twice is counted once.** When ZAP's report held two
+  identical rows for one outside host, the line counted and named it twice.
+
 ## 0.15.1 — 2026-12-20
 
 ### Fixed
