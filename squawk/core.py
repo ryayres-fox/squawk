@@ -990,7 +990,7 @@ SUPPORTING = {
 
 DB_STALE_DAYS = 7          # vulnerability data is published daily
 STALE_SCAN_DAYS = 7        # the overview's own words: a week with no scan is a gap
-__version__ = "0.15.2"
+__version__ = "0.15.3"
 PID_FILENAME = "squawk.pid"      # under the evidence root; who is serving, where
 SERVE_LOG = "squawk-serve.log"   # stdout/stderr of a background (--daemon) server
 ABORT_SWEEP_AGE = 3 * 3600       # an unfinished run older than this is recorded aborted

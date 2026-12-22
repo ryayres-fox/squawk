@@ -23,6 +23,17 @@ Where a decision looks arbitrary, one of four documents says why:
 [`CORRELATION-DESIGN.md`](docs/CORRELATION-DESIGN.md) for how findings are
 joined across layers.
 
+## 0.15.3 — 2026-12-22
+
+### Added
+
+- **A release can be checked back to the workflow that built it.** `squawk.pyz`
+  had a checksum published beside it, which shows a download is whole and not
+  where it came from. The release workflow now signs a build provenance
+  attestation for the file, and publishes nothing unless that attestation
+  verifies and a copy with one byte changed fails. `gh attestation verify`
+  checks a download; `docs/SETUP.md` has the command.
+
 ## 0.15.2 — 2026-12-21
 
 ### Fixed

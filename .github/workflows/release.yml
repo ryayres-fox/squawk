@@ -11,7 +11,9 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write        # only to create the release; nothing else is written
+  contents: write        # to create the release
+  id-token: write        # to prove to Sigstore which workflow is signing
+  attestations: write    # to store the signed provenance with this repository
 
 concurrency:
   group: release-${{ github.ref }}
@@ -80,6 +82,43 @@ jobs:
         run: |
           cd dist && sha256sum squawk.pyz | tee squawk.pyz.sha256
 
+      # The checksum sits beside the file, so whoever could replace one could
+      # replace both. The attestation is signed for this workflow, this
+      # repository and this tag, with no key held here, and GitHub stores it
+      # apart from the release.
+      - name: Attest
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6  # v4.2.2
+        with: { subject-path: dist/squawk.pyz }
+
+      # Before anything is published. A check that passes everything looks the
+      # same as one that works, so a copy with one byte changed must fail it.
+      - name: The attestation verifies, and a changed file does not
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          set -eu
+          check() {
+            gh attestation verify "$1" --bundle "$BUNDLE" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF"
+          }
+          check dist/squawk.pyz || { echo "::error::the attestation does not verify"; exit 1; }
+          changed="$(mktemp -d)/squawk.pyz"
+          python -c "
+          import sys
+          data = bytearray(open('dist/squawk.pyz', 'rb').read())
+          data[len(data) // 2] ^= 1
+          open(sys.argv[1], 'wb').write(data)
+          " "$changed"
+          if check "$changed"; then
+            echo "::error::a file with one byte changed passed the attestation check"
+            exit 1
+          fi
+          echo "the built file verifies; one byte changed does not"
+
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -94,6 +133,12 @@ jobs:
           python3 squawk.pyz --doctor
           \`\`\`
 
-          Verify it: \`sha256sum -c squawk.pyz.sha256\`.
+          Check the download is whole: \`sha256sum -c squawk.pyz.sha256\`.
+
+          Check where it was built (needs the GitHub CLI, logged in):
+
+          \`\`\`
+          gh attestation verify squawk.pyz --repo ${GITHUB_REPOSITORY} --signer-workflow ${GITHUB_REPOSITORY}/.github/workflows/release.yml --source-ref ${GITHUB_REF}
+          \`\`\`
 
           The scanners are not in here and are not redistributed — \`python3 squawk.pyz --install\` fetches each from its own publisher. See CHANGELOG.md for what is in this release."
