@@ -20,6 +20,7 @@ from support import (
     _get,
     _serve,
     _write_feeds,
+    patch_web,
 )
 
 
@@ -324,7 +325,7 @@ class TestThreatIntel:
             calls.append(root_arg)
             return {}, moved, by_target
 
-        monkeypatch.setattr(squawk.web, "estate_runs", fake)
+        patch_web(monkeypatch, "estate_runs", fake)
         page = squawk.view_overview(root)
         assert calls, "the Overview never called the shared split"
         assert "1 vanished target" in page, \
@@ -921,7 +922,7 @@ class TestDerivedTechniques:
             assert squawk.cli.main(["verify", flag, "--evidence", str(tmp_path)]) == 2, flag
 
     def test_a_dotted_subtechnique_links_with_a_slash(self):
-        assert squawk.web._attack_url("T1574.010") == \
+        assert squawk.web.intel._attack_url("T1574.010") == \
             "https://attack.mitre.org/techniques/T1574/010/"
 
     def test_the_page_never_opens_a_socket(self, tmp_path, monkeypatch):

@@ -44,6 +44,7 @@ from squawk.core import (
     sha256_file,
     slug,
     tool_path,
+    tree_config_found,
 )
 from squawk.evidence import (
     HISTORY_FILE,
@@ -55,9 +56,11 @@ from squawk.evidence import (
     record_aborted_run,
     remediation_timeline,
     seal_run,
+    tools_all_ok,
     write_digest,
 )
-from squawk.proc import STOP_REQUESTED, RunInterrupted, env_set_aside, run_cmd
+from squawk.proc import STOP_REQUESTED, TIMED_OUT, RunInterrupted, env_set_aside, run_cmd
+from squawk.relay import ScopeGate
 from squawk.scanners import (
     JSON_LINES,
     NORMALIZERS,
@@ -389,10 +392,37 @@ def _count_detail(kept: list) -> str:
     return "%d finding(s) (%d in tests, %d in product)" % (n, in_tests, n - in_tests)
 
 
-def _run_scanner(cmd: List[str], spec: "StageSpec", raw_file: str,
-                 timeout: int) -> Tuple[int, str, str]:
-    """run_cmd for one stage; if the run is stopped mid-scan, keep what the
-    scanner had printed in raw/ before the stop goes on up."""
+def _run_scanner(cmd: List[str], spec: "StageSpec", raw_file: str, timeout: int,
+                 target: str, ran: dict) -> Tuple[int, str, str]:
+    """run_cmd for one stage. A scanner that would follow a redirect off the
+    target runs through a `ScopeGate`, and `ran` gets the command as it was run
+    and what the gate refused. If the gate cannot be put in place, the scanner
+    does not start."""
+    if spec.gated is None:
+        return _run_and_keep(cmd, spec, raw_file, timeout)
+    try:
+        gate = ScopeGate(target, spec.gated.crawl_first)
+    except (OSError, ValueError) as exc:
+        return 1, "", "not started: it could not be held to the target (%s)" % exc
+    with gate:
+        try:
+            cmd = spec.gated.command(cmd, gate.port, raw_file)
+        except (OSError, ValueError) as exc:
+            return 1, "", "not started: %s" % exc
+        ran["command"] = list(cmd)
+        try:
+            return _run_and_keep(cmd, spec, raw_file, timeout)
+        finally:
+            if gate.refused:
+                ran["off_target"] = dict(gate.refused)
+            if not gate.held:
+                ran["not_held"] = True
+
+
+def _run_and_keep(cmd: List[str], spec: "StageSpec", raw_file: str,
+                  timeout: int) -> Tuple[int, str, str]:
+    """run_cmd; if the run is stopped mid-scan, keep what the scanner had
+    printed in raw/ before the stop goes on up."""
     try:
         return run_cmd(cmd, cwd=os.path.dirname(raw_file) if spec.cwd_raw else None,
                        timeout=timeout)
@@ -456,7 +486,7 @@ def _run_one_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
     cmd, timeout, ran = _stage_budget(spec, ctx, cmd, timeout)
     _announce_budget(spec, ran, progress)
 
-    refused = _preflight_refusal(spec, ran) or _stage_inputs(spec, ctx, raw_file,
+    refused = _preflight_refusal(spec, ran, ctx) or _stage_inputs(spec, ctx, raw_file,
                                                              run_dir, ran)
     if refused:
         return StageResult(spec.tool, spec.mode, "error", refused, None, [], 0, None, ran)
@@ -471,9 +501,9 @@ def _run_one_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
     # elapsed on one clock against a budget on
     # another is a claim about a control that was never measured.
     started = time.monotonic()
-    _note_what_changes_the_scan(spec, cmd, ran)
-    code, out, err = _run_scanner(cmd, spec, raw_file, timeout)
-    ran["elapsed"] = round(time.monotonic() - started, 1)
+    _note_what_changes_the_scan(spec, cmd, ran, ctx.target)
+    code, out, err = _run_scanner(cmd, spec, raw_file, timeout, ctx.target, ran)
+    ran.update(elapsed=round(time.monotonic() - started, 1), exit_code=code)
     # Before anything is written or read: a scanner that prints the secret it
     # found (trufflehog has no redaction flag) has it removed here, so no file
     # in the locker and no page ever holds it.
@@ -500,7 +530,7 @@ def _run_one_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
         handed=ctx.handed, target=ctx.target)
     if status in ("error", "gap"):
         detail = _explain_failure(detail, spec.tool, timeout, ran)
-    detail = _with_tool_config(detail, ran)
+    status, detail = _with_off_target(status, _with_tool_config(detail, ran), ran)
     if status == "gap":
         LOG.warning("GAP %s %s", spec.tool, detail)
     return StageResult(spec.tool, spec.mode, status, detail, rel_raw, kept,
@@ -634,11 +664,11 @@ def _stage_budget(spec: StageSpec, ctx: RunContext, cmd: List[str],
     return cmd, timeout, ran
 
 
-def _preflight_refusal(spec: StageSpec, ran: dict) -> str:
-    """Why the tool's own preflight will not let it run, recorded in `ran`; ""
-    when it will, or when the tool has no preflight."""
+def _preflight_refusal(spec: StageSpec, ran: dict, ctx: RunContext) -> str:
+    """Why the tool's own preflight, or the stage's look at the target, will not
+    let it run, recorded in `ran`; "" when both will, or it has neither."""
     preflight = TOOL_PREFLIGHT.get(spec.tool)
-    refused = preflight() if preflight else ""
+    refused = (preflight() if preflight else "") or (spec.check(ctx) if spec.check else "")
     if refused:
         LOG.warning("%s %s", spec.tool, refused)
         ran["refusal"] = refused
@@ -679,15 +709,22 @@ def _stage_inputs(spec: StageSpec, ctx: RunContext, raw_file: str,
     return ""
 
 
-def _note_what_changes_the_scan(spec: StageSpec, cmd: List[str], ran: dict) -> None:
+def _note_what_changes_the_scan(spec: StageSpec, cmd: List[str], ran: dict,
+                                target: str) -> None:
     """Record, and log, what outside the command changes what the scanner runs:
-    its own configuration file, and environment variables Squawk sets aside."""
+    its own configuration file, one the scanned tree carries, and environment
+    variables Squawk sets aside."""
     narrowing = TOOL_CONFIG_NOTES.get(spec.tool)
     narrows = narrowing() if narrowing else []
     if narrows:
         ran["tool_config"] = narrows
         LOG.warning("%s reads its own configuration, which changes what it runs: %s",
                     spec.tool, "; ".join(narrows))
+    in_tree = tree_config_found(spec.tool, target)
+    if in_tree:
+        ran["tree_config"] = in_tree
+        LOG.warning("%s obeys files in the target, which can hide findings: %s",
+                    spec.tool, ", ".join(in_tree))
     aside = env_set_aside(cmd)
     if aside:
         ran["env_set_aside"] = aside
@@ -801,10 +838,11 @@ def _stage_verdict(tool: str, code: int, out: str, err: str, findings: list,
     """The stage's status and detail from what the scanner did, before
     coverage is applied.
 
-    A non-zero exit with no findings is an error, unless the code is one the
-    tool uses to say it found something (`FINDING_EXIT_CODES`). A non-zero
-    exit that still produced findings is normal for scanners that signal via
-    exit code.
+    A non-zero exit is an error, or with findings a gap, unless the code is one
+    the tool uses to say it found something (`FINDING_EXIT_CODES`). The findings
+    of a gap are kept, but the scan did not finish: a nuclei stopped at its
+    budget after one finding read "ok, 1 finding(s)", and the next compare
+    listed the ones it never reached as fixed (found 2026-12-24).
 
     Whether or not it says why. This used to need a message on stderr too,
     and grype run with -q on a database past its own age limit exits 1 with
@@ -836,11 +874,16 @@ def _stage_verdict(tool: str, code: int, out: str, err: str, findings: list,
         LOG.warning("DRIFT %s produced a report we could not read: %s",
                     tool, drift)
         return "error", "unreadable report — %s" % drift
-    if code != 0 and not findings and code not in FINDING_EXIT_CODES.get(tool, ()):
-        return "error", "exited %d with no findings%s" % (code, ": " + first if first else "")
     detail = _count_detail(kept)
     if excluded:
         detail += " (%d excluded)" % excluded
+    if code != 0 and code not in FINDING_EXIT_CODES.get(tool, ()):
+        if not findings:
+            return "error", "exited %d with no findings%s" % (code, ": " + first if first else "")
+        if code == TIMED_OUT:
+            return "gap", "%s  ·  %s before it was stopped" % (first, detail)
+        return "gap", "%s, but it exited %d, so it may not have finished%s" % (
+            detail, code, ": " + first if first else "")
     return "ok", detail
 
 
@@ -918,12 +961,43 @@ def _explain_failure(detail: str, tool: str, timeout: int, ran: dict) -> str:
     return detail
 
 
+#: How many of the target's own files the stage line names; the record has all.
+_TREE_CONFIG_NAMED = 3
+
+
 def _with_tool_config(detail: str, ran: dict) -> str:
-    """The stage line, with what the scanner's own configuration changed. A
-    count of templates is only half a denominator when nuclei's ignore file
-    left some out; the line the operator reads says so, not only the record."""
+    """The stage line, with what the scanner's own configuration changed, and
+    what a file in the scanned tree may have. A count of templates is only half a
+    denominator when nuclei's ignore file left some out; the line the operator
+    reads says so, not only the record."""
     notes = ran.get("tool_config") or []
-    return "%s  ·  its own config: %s" % (detail, "; ".join(notes)) if notes else detail
+    if notes:
+        detail += "  ·  its own config: %s" % "; ".join(notes)
+    tree = ran.get("tree_config") or []
+    if tree:
+        left = len(tree) - _TREE_CONFIG_NAMED
+        more = ", and %d more" % left if left > 0 else ""
+        detail += ("  ·  the target's own %s%s can hide findings from this scanner"
+                   % (", ".join(tree[:_TREE_CONFIG_NAMED]), more))
+    return detail
+
+
+def _with_off_target(status: str, detail: str, ran: dict) -> Tuple[str, str]:
+    """The stage's verdict and line, with what the gate refused. The scan did
+    not look at those hosts, so what they hold is not in its count. A scan that
+    finished without telling the gate it was attacking is a gap: nothing held it
+    to the target."""
+    if ran.get("not_held") and status == "ok":
+        return "gap", ("%s  ·  the scan never told Squawk its attack was starting, so it "
+                       "was not held to the target" % detail)
+    refused = ran.get("off_target") or {}
+    if not refused:
+        return status, detail
+    most = sorted(refused.items(), key=lambda kv: (-kv[1], kv[0]))
+    shown = ", ".join("%s (%d)" % row for row in most[:5])
+    more = ", and %d more host(s), all in the manifest" % (len(most) - 5) if len(most) > 5 else ""
+    return status, ("%s  ·  %d connection(s) to a host outside the target refused, not "
+                    "scanned: %s%s" % (detail, sum(refused.values()), shown, more))
 
 
 def execute_service(service: Service, target: str, evidence_root: str,
@@ -1087,8 +1161,9 @@ def _execute_service_inner(service: Service, target: str, evidence_root: str,
 
 def _collect_identities(results: List[StageResult]) -> Dict[str, List[str]]:
     by_scanner: Dict[str, List[str]] = {}
+    whole = tools_all_ok((r.tool, r.status) for r in results)
     for r in results:
-        if r.status != "ok":
+        if r.tool not in whole:
             continue
         by_scanner.setdefault(r.tool, [])
         by_scanner[r.tool].extend(f.identity for f in r.findings)

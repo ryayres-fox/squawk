@@ -20,7 +20,7 @@ python3 squawk.py --install               # provision the scanner toolbench (Uni
 python3 squawk.py --update                 # OS, scanners, vuln DBs, ZAP image, and record what moved
 python3 squawk.py --doctor                 # what's installed, what's missing, and the instrument check
 python3 squawk.py --run selfaudit          # audit this machine, not a target
-python3 squawk.py --list-services          # the eighteen services
+python3 squawk.py --list-services          # the nineteen services
 python3 squawk.py --run compliance --repo /path/to/checkout
 python3 squawk.py sarif > squawk.sarif        # the last run, as SARIF 2.1.0
 
@@ -169,11 +169,11 @@ scanner that reported last time and not this time raises 7600 rather than
 letting the smaller number read as progress.
 
 The rest of the vocabulary is the same airport. **Scan** is where a run starts,
-and the eighteen services are **pre-flight check**, **customs manifest**,
+and the nineteen services are **pre-flight check**, **customs manifest**,
 **baggage check**, **contraband sweep**, **cargo scan**, **recon**, **live
 probe**, **active probe**, **known-vulnerability probe**, **authenticated app probe**, **API probe**, **object
 authorization probe**, **compliance**, **cloud (AWS)**, **self-audit**, **skill
-audit** and **AI probe**. Every one of them declares what it does *not* cover before you
+audit**, **AI probe** and **AI test cases**. Every one of them declares what it does *not* cover before you
 read its result. (The Scan page was called the Kiosk until each service tile
 became its own target picker; `squawk services` lists them.)
 
@@ -254,7 +254,7 @@ shape, and borrows the good ideas from all three:
 
 | The platforms | Squawk |
 |---|---|
-| Server + database | Two stdlib files, no install |
+| Server + database | Standard library only, one file to download |
 | Team-scale | Single user, loopback-only, personal |
 | Aggregate & dedupe | Aggregate **plus** correctness guarantees |
 | CI / org pipeline | The tool you run on your own laptop, on your own checkout |
@@ -270,6 +270,11 @@ The correctness guarantees are the reason it exists:
   so two identical runs diff to nothing and a real change stands out.
 - **Silent is not resolved** (from iteration 2): a scanner that did not run in
   both runs is reported silent, not fixed.
+- **The scanned code can speak for itself.** gitleaks, bandit, checkov and semgrep
+  obey a config file in the tree they scan, and it can hide a finding. The run
+  names the file. It does not name comments that do the same on one line, such
+  as `# nosec`, so read a clean result from code you do not trust with that in
+  mind.
 
 ## The charter
 
@@ -366,12 +371,15 @@ on a command line, where shell history keeps it.
 
 | Name | Also `TOWER_` | Secret | What it does |
 | --- | --- | --- | --- |
-| `SQUAWK_AI_ANSWER_FIELD` | yes | no | The response field garak reads from an AI endpoint (default `answer`). |
-| `SQUAWK_AI_GARAK_CONFIG` | yes | no | A garak config file to use in place of the one Squawk writes. |
+| `SQUAWK_AI_ANSWER_FIELD` | yes | no | The response field `ai-probe` and `ai-cases` read from an AI endpoint (default `answer`). |
+| `SQUAWK_AI_CASES` | yes | no | A JSON file of attack cases for `ai-cases`, in promptfoo's `tests` format. Not set: Squawk's five default cases. |
+| `SQUAWK_AI_CASES_REQUEST` | yes | no | The JSON body `ai-cases` sends, with `$INPUT` where the attack goes, for a chat endpoint. |
+| `SQUAWK_AI_CASES_REQUEST_TIMEOUT` | yes | no | Seconds the AI app has to answer one case (default 60). |
+| `SQUAWK_AI_GARAK_CONFIG` | yes | no | A garak config file to use in place of the one Squawk writes. Its `uri` has to be on the target's host and port. |
 | `SQUAWK_AI_GARAK_PROBES` | yes | no | Comma-separated garak probes to run in place of the default four families. |
 | `SQUAWK_AI_GARAK_REQUEST_TIMEOUT` | yes | no | Seconds garak waits for one response (default 60). |
 | `SQUAWK_AI_GARAK_TIMEOUT` | yes | no | Seconds a garak run may take (default 90 minutes). |
-| `SQUAWK_AI_INPUT_FIELD` | yes | no | The request field garak puts the prompt in (default `prompt`). |
+| `SQUAWK_AI_INPUT_FIELD` | yes | no | The request field `ai-probe` and `ai-cases` put the prompt in (default `prompt`). |
 | `SQUAWK_AUTHZ_A` | no | yes | Identity A for the object-authorization probe: `Name: value` headers, comma-separated. |
 | `SQUAWK_AUTHZ_B` | no | yes | Identity B for the same probe. |
 | `SQUAWK_AWS_IMDS` | yes | no | `1` lets the `aws` CLI use the instance-metadata address, the machine's own role. Unset, Squawk turns it off for every `aws` it starts. |
@@ -481,7 +489,10 @@ each imports only from the ones above it:
 |---|---|
 | `proc` | running other programs: the scanner subprocess, the children Squawk started and how they are stopped (containers too), and the environment each child gets |
 | `core` | constants, logging, the finding model, the small helpers everything uses |
+| `markup` | the HTML building blocks the web UI and the report share: the two escapers, the severity colours, the icons; `static_text` reads the web UI's stylesheet and scripts, which are files in `squawk/static/` |
+| `relay` | a server on 127.0.0.1 between a scanner and its target, for a scanner that would follow a redirect somewhere else: a relay to one address, or a gate that connects to one host |
 | `probes` | Squawk's own in-process probes: target recon, the skill audit, the host self-audit |
+| `ai_cases` | attack cases for an AI app: what a cases file may ask for, the relay that sends each one, and the reading of promptfoo's result |
 | `scanners` | reading each scanner's output: report shapes, coverage extractors, normalizers |
 | `stages` | how each scanner is invoked; the stage and service registries; the safety rails |
 | `evidence` | reading runs back from the evidence root; the remediation timeline (open, resolved, regressed); the per-run digest chain and what verifies it |
@@ -496,7 +507,7 @@ each imports only from the ones above it:
 | `report` | an engagement as markdown: the findings, how each was found, the evidence attached to it, and — before any of them — what each service did not cover |
 | `report --share` | the copy somebody else can be handed, as Markdown and one self-contained page: local paths, the user and host names and identifiers removed at render time (the evidence stays sealed), each finding once per identity across the session, the reviewer's findings first with their control mapping and the attacker abilities their notes record, and a container image summarised by distinct CVEs and what is known to be exploited. For an engineer, each finding with its fix, the command that retests it, its due date and where it stands, and its reference; a reviewer's note carries its own `## retest` and `## references`. Both audiences get the remediation deadlines, with where each window comes from. Refused inside the evidence root |
 | `sarif` | one run as SARIF 2.1.0: a stage that read nothing is an unsuccessful invocation carrying its denominator, and a correlation that could not be evaluated is a `notApplicable` result |
-| `web` | every page, and the request handler |
+| `web` | a package: one module per page, the pieces pages share (`layout`, `parts`, `cloud_parts`), and the request handler (`server`) |
 | `service` | serve, daemonize, status, stop, the systemd unit |
 | `cli` | the parser, the subcommands, `--doctor`, `--run`, `main()` |
 

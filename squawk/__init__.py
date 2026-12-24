@@ -17,14 +17,15 @@ Design commitments:
     a zero over an empty denominator is a gap, and every result shows what ran.
 
 The package is layered; each module imports only from the ones before it:
-proc, core, probes, scanners, stages, evidence, decisions, analysis, engine,
-feeds, installer, baselines, engagements, checklist, retention, report,
+proc, core, markup, relay, probes, ai_cases, scanners, stages, evidence, decisions, analysis,
+engine, feeds, installer, baselines, engagements, checklist, retention, report,
 runtime, sarif, web, service, cli, and api, the names code outside the
 package may rely on.
 `squawk.py` beside this package is the entry point, and `python3 -m squawk`
 works too.
 """
 
+from squawk.ai_cases import *  # noqa: F403
 from squawk.analysis import *  # noqa: F403
 from squawk.baselines import *  # noqa: F403
 from squawk.checklist import *  # noqa: F403
@@ -38,8 +39,10 @@ from squawk.engine import *  # noqa: F403
 from squawk.evidence import *  # noqa: F403
 from squawk.feeds import *  # noqa: F403
 from squawk.installer import *  # noqa: F403
+from squawk.markup import *  # noqa: F403
 from squawk.probes import *  # noqa: F403
 from squawk.proc import *  # noqa: F403
+from squawk.relay import *  # noqa: F403
 from squawk.retention import *  # noqa: F403
 from squawk.runtime import *  # noqa: F403
 from squawk.scanners import *  # noqa: F403

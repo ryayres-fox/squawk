@@ -23,6 +23,95 @@ Where a decision looks arbitrary, one of four documents says why:
 [`CORRELATION-DESIGN.md`](docs/CORRELATION-DESIGN.md) for how findings are
 joined across layers.
 
+## 0.16.0 — 2026-12-24
+
+### Before you upgrade
+
+- **A scan that did not finish is now a gap.** A scanner that ran out of time, or
+  failed after its first finding, used to read as complete. Findings that an
+  earlier version showed as fixed after such a run may still be there, so scan
+  those targets again.
+- If you ran `authprobe` or `authdast` against a target that redirects to another
+  host, that host got the requests, and from `authprobe` the bearer token too.
+  Replace those test credentials.
+- `cveprobe` and `ai-probe` now refuse some settings that would let a scan leave
+  its target: `proxy`, `follow-redirects` and `follow-host-redirects` in
+  nuclei's `config.yaml`, a proxy in nuclei's `extra_args`, and a garak
+  configuration that names another host. `activeprobe` refuses a `--hook` in
+  ZAP's `extra_args`. Each refusal names the setting.
+- Look again at garak decisions made in Triage. Every garak finding shared one
+  row, and a decision on it was recorded for all of them.
+
+### Added
+
+- **`ai-cases` runs your own attack cases at a running AI app, with promptfoo.**
+  `SQUAWK_AI_CASES` names a JSON list in promptfoo's `tests` format; with none
+  set, five general cases run. Each case ends as held, failed or not tested,
+  and a run with any case not tested is a gap. promptfoo 0.128.0 counts an
+  HTTP 500, an empty answer, a number and an object as a pass, and follows a
+  redirect to another host. So Squawk sends each case itself, through a relay
+  on 127.0.0.1 that promptfoo is pointed at, follows no redirect, and counts a
+  case only when it saw the app answer in text. Only text checks made on this
+  machine run. A check that runs code, opens a file or asks a hosted model is
+  refused before anything is sent. promptfoo never gets the endpoint's key.
+  `docs/SETUP.md` has the steps.
+
+### Fixed
+
+- **A scan that was cut short never reads as clean.** One that timed out, or
+  failed after its first finding, is a gap that keeps what it found, and the
+  next comparison does not call the rest fixed. The run records the exit code.
+- **`authprobe` and `authdast` stay on their target.** Both followed a redirect to
+  any host; `authprobe` sent its bearer token along, and `authdast` could report
+  the other host's page as the target's.
+- **A check that was not made is not counted.** `authprobe` and `authdast` name
+  each one and why. `ai-probe` is a gap when garak could judge no answer, and
+  says how many it could not judge. `cveprobe` is a gap when no request worked.
+- **A config file in the scanned tree cannot hide findings unseen.** A
+  `.gitleaks.toml`, `.gitleaksignore`, `.bandit`, `.checkov.yaml` or
+  `.semgrepignore` in the tree can switch findings off. The run now names the
+  file. Comments in the code, such as `# nosec`, still work and are not named.
+- **`apiprobe` does not run when it could not see where the schema leads.** A slow
+  answer or a padded address got past the check.
+- **No scanner is handed Squawk's own logins and keys.** The test credentials for
+  `authprobe` and `authdast`, the NVD key and the AI endpoint's key were in the
+  environment of every program Squawk started. Only garak gets the endpoint's
+  key now, because it sends it.
+- **Another site cannot frame the web UI**, so a click there cannot start a scan.
+- **`authprobe` works against more APIs.** It stopped reading the schema at 8 KB
+  and called the rest invalid; it now reads 8 MB. It can test an API where the
+  caller names the object, and it counts every test object it left behind.
+- **`activeprobe` and `cveprobe` no longer attack a host the target redirects
+  to.** The check that a target is private, or acknowledged, sees only the
+  address you type. ZAP 2.17.1's active scanner followed a redirect and sent
+  path-traversal and script payloads to a second host; nuclei 3.11.1 sent it 77
+  requests of 159. Both now run through a gate on 127.0.0.1 that connects to
+  the target's address and no other. What it refused is on the stage line and
+  in the manifest, by host. ZAP's crawl is not held, because a page has to load
+  its scripts to be crawled; the attack does not start unless the gate confirms
+  it carried the crawl.
+- **`cveprobe` has two stages.** The templates that make a web request go
+  through the gate. The 118 of 5,279 that speak another protocol go straight to
+  the target with redirects off, because nuclei sends no UDP through a proxy
+  and three templates stopped without an error behind one.
+- **`ai-probe` no longer sends attacks to a host the target redirects to.**
+  garak 0.17.1 sent eight attacks of eight to the second host, and that host's
+  answers were scored as the target's. garak now talks to a relay that follows
+  no redirect. A redirect is reported, and the run is not clean.
+- **`apiprobe` does not run when the schema redirects to another host.** The
+  schema decides what the target is sent.
+- **Each garak probe is its own row** in Findings, Triage and Estate. No
+  identity changed, so earlier decisions still apply.
+- **`squawk help` no longer says there are thirteen services.** It says "every
+  service".
+
+### Changed
+
+- **The web UI's code is split into one module per page**, in `squawk/web/`,
+  with its stylesheet and scripts as files in `squawk/static/`. On 261
+  pages rendered before and after, the HTML and the styles are the same and
+  every script parses to the same program.
+
 ## 0.15.3 — 2026-12-22
 
 ### Added

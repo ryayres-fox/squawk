@@ -23,7 +23,10 @@ import typing
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import squawk
+
+from support import _patch_all, has_code, package_files, patch_web, web_sources
 
 ENTRY = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                      "squawk.py")
@@ -51,17 +54,6 @@ class _Ctx:
 # --------------------------------------------------------------------------- #
 # I10 — the registry stays closed
 # --------------------------------------------------------------------------- #
-
-def _patch_all(monkeypatch, name, value):
-    """Monkeypatch a name in every squawk module that binds it: a function
-    looks a name up in its own module, so patching the package alone patches
-    nothing that runs."""
-    import types
-    for mod in list(vars(squawk).values()):
-        if (isinstance(mod, types.ModuleType) and mod.__name__.startswith("squawk.")
-                and hasattr(mod, name)):
-            monkeypatch.setattr(mod, name, value)
-
 
 class TestRegistryIsClosed:
     """A half-registered scanner is a stage that silently never runs, which is
@@ -847,7 +839,9 @@ _SERVICE_WORDS = {
 # standing claim about coverage.
 _DENIES_READING = re.compile(r"\b(?:is|are)\s+(?:not|never)\s+read\b")
 
-_PROSE_MODULES = ("stages.py", "analysis.py", "web.py")
+_PROSE_MODULES = ("stages.py", "analysis.py",
+                  *(name.replace(".", "/") + ".py" for name in package_files()
+                    if name.startswith("web.")))
 _HERE = pathlib.Path(__file__).parent.parent
 
 
@@ -1137,7 +1131,7 @@ def _panel_tiles():
     Read from the (key, value, label, weight) tuples the panels build their
     tiles from, so a tile added next month is in scope without anyone adding
     it here."""
-    tree = ast.parse(pathlib.Path(squawk.web.__file__).read_text(encoding="utf-8"))
+    tree = ast.parse("\n".join(web_sources().values()))
     funcs = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
     out = []
     for panel in sorted(PANEL_READING):
@@ -1203,7 +1197,7 @@ class TestEveryNumberExpandsToItsMembers:
                                                 encoding="utf-8")
         ledger = [{"tool": t, "status": "ok", "detail": ""}
                   for t in squawk.web.CLOUD_READINGS]
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: [
+        patch_web(monkeypatch, "list_runs", lambda _r: [
             {"run_id": run.name, "service": "cloudinventory", "_dir": str(run),
              "ledger": ledger}])
         link = re.compile(r"<a href='/cloud/detail\?what=([a-z_]+)'[^>]*>"
@@ -1757,8 +1751,7 @@ class TestACloudReaderNeverRaises:
                        # Coercions, not readers. They are what the readers in
                        # the corpus are built from.
                        "_rows", "_names", "_mapping"}
-        tree = ast.parse(
-            pathlib.Path(squawk.web.__file__).read_text(encoding="utf-8"))
+        tree = ast.parse("\n".join(web_sources().values()))
         panels = [n for n in ast.walk(tree)
                   if isinstance(n, ast.FunctionDef)
                   and n.name.startswith("cloud_") and n.name.endswith("panel")]
@@ -1787,14 +1780,14 @@ class TestACloudReaderNeverRaises:
             (run / "raw" / filename).write_text("{}", encoding="utf-8")
         ledger = [{"tool": t, "status": "ok", "detail": ""}
                   for t in squawk.web.CLOUD_READINGS]
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: [
+        patch_web(monkeypatch, "list_runs", lambda _r: [
             {"run_id": run.name, "service": "cloudinventory", "_dir": str(run),
              "ledger": ledger}])
 
         def explode(*_a, **_k):
             raise ValueError("truncated evidence")
 
-        monkeypatch.setattr(squawk.web, "cloud_storage_panel", explode)
+        patch_web(monkeypatch, "cloud_storage_panel", explode)
         html = squawk.web.view_cloud(str(tmp_path))
         assert "This reading could not be read" in html
         assert "ValueError" in html
@@ -1811,7 +1804,7 @@ class TestACloudReaderNeverRaises:
         (run / "raw").mkdir(parents=True)
         for filename in squawk.web.CLOUD_READINGS.values():
             (run / "raw" / filename).write_text("{}", encoding="utf-8")
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: [
+        patch_web(monkeypatch, "list_runs", lambda _r: [
             {"run_id": run.name, "service": "cloudinventory", "_dir": str(run),
              "ledger": [{"tool": t, "status": "ok", "detail": ""}
                         for t in squawk.web.CLOUD_READINGS]}])
@@ -1819,7 +1812,7 @@ class TestACloudReaderNeverRaises:
         def explode(*_a, **_k):
             raise KeyError("resources")
 
-        monkeypatch.setattr(squawk.web, "cloud_inventory_panel", explode)
+        patch_web(monkeypatch, "cloud_inventory_panel", explode)
         html = squawk.web.view_cloud(str(tmp_path))
         assert "This reading could not be read" in html and "KeyError" in html
         assert "What is watching this account" in html, \
@@ -2006,7 +1999,7 @@ class TestTheSeverityScaleIsWrittenDown:
         region and a `why`. Asserted over the parsed source because what is
         being forbidden is a duplicate, and a duplicate is a source fact.
         """
-        src = pathlib.Path(squawk.web.__file__).read_text(encoding="utf-8")
+        src = "\n".join(web_sources().values())
         # The full shape, not the CSS prefix: the IAM panel renders a row of
         # its own with a user and its escalation list, which is a different
         # thing and not a duplicate of this one.
@@ -2021,10 +2014,10 @@ class TestTheSeverityScaleIsWrittenDown:
         """A `why` carries whatever an AWS error said, and an SSO error says
         the operator's address. `_why` is the one door it goes through
         (PRODUCT rule 6)."""
-        tree = ast.parse(
-            pathlib.Path(squawk.web.__file__).read_text(encoding="utf-8"))
         bare = []
-        for node in ast.walk(tree):
+        nodes = [(name, node) for name, src in web_sources().items()
+                 for node in ast.walk(ast.parse(src))]
+        for name, node in nodes:
             if not (isinstance(node, ast.Call)
                     and isinstance(node.func, ast.Name)
                     and node.func.id == "E" and node.args):
@@ -2033,14 +2026,14 @@ class TestTheSeverityScaleIsWrittenDown:
             if (isinstance(arg, ast.Subscript)
                     and isinstance(arg.slice, ast.Constant)
                     and arg.slice.value == "why"):
-                bare.append(node.lineno)
+                bare.append("%s:%d" % (name, node.lineno))
             if (isinstance(arg, ast.Call) and isinstance(arg.func, ast.Attribute)
                     and arg.func.attr == "get" and arg.args
                     and isinstance(arg.args[0], ast.Constant)
                     and arg.args[0].value == "why"):
-                bare.append(node.lineno)
+                bare.append("%s:%d" % (name, node.lineno))
         assert not bare, \
-            "a why reaches HTML without _why at web.py:%s" % sorted(bare)
+            "a why reaches HTML without _why at %s" % sorted(bare)
 
 
 class TestTwoRunsDoNotShareACounter:
@@ -2306,10 +2299,9 @@ class TestTheProjectSaysWhereItRunsAndWhatItCites:
         this is the thing that says so."""
         found = {}
         pkg = os.path.join(self.ROOT, "squawk")
-        for name in sorted(os.listdir(pkg)):
-            if not name.endswith(".py"):
-                continue
-            with io.open(os.path.join(pkg, name), encoding="utf-8") as fh:
+        for path in package_files().values():
+            name = os.path.relpath(path, pkg)
+            with io.open(path, encoding="utf-8") as fh:
                 body = fh.read()
             hits = [tok for tok in self.POSIX_ONLY if tok in body]
             if hits:
@@ -2533,8 +2525,8 @@ class TestThePageFollowsTheWindow:
         root = _css_rule(self.CSS, ":root")
         assert int(root.split("--clocks-h:")[1].split("px")[0]) >= 64
         js = squawk.web.CLOCK_JS
-        assert "setProperty('--clocks-h',w.offsetHeight+'px')" in js
-        assert "addEventListener('resize',fit)" in js
+        assert has_code(js, "setProperty('--clocks-h',w.offsetHeight+'px')")
+        assert has_code(js, "addEventListener('resize',fit)")
 
     def test_the_clocks_still_cannot_push_the_page_sideways(self):
         """No scrollbar on the strip: it wraps. A cell can shrink below its

@@ -15,6 +15,7 @@ from support import (
     _exposed,
     _fired,
     _run_probe,
+    patch_web,
 )
 
 
@@ -369,7 +370,7 @@ class TestInventoryIsShownNotJustReasonedOver:
 
     def test_the_panel_shows_the_counts(self, monkeypatch, tmp_path):
         runs = self._evidence(tmp_path, self._multi(instances=False))
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: runs)
+        patch_web(monkeypatch, "list_runs", lambda _r: runs)
         html, summary = squawk.web.cloud_inventory_panel(str(tmp_path))
         assert summary["regions_read"] == 2, \
             "the panel hands its summary back so the watching panel can join it"
@@ -378,7 +379,7 @@ class TestInventoryIsShownNotJustReasonedOver:
         assert "No EC2 instances" in html, "the caveat must be on the page too"
 
     def test_the_panel_is_absent_with_no_inventory_run(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: [])
+        patch_web(monkeypatch, "list_runs", lambda _r: [])
         assert squawk.web.cloud_inventory_panel(str(tmp_path)) == ("", {})
 
     def test_unreadable_evidence_shows_a_reason_not_a_zero(self, monkeypatch,
@@ -386,7 +387,7 @@ class TestInventoryIsShownNotJustReasonedOver:
         runs = self._evidence(tmp_path, self._multi())
         (tmp_path / "20260101T000000Z-aws" / "raw" /
          "cloud-inventory.json").write_text("{not json", encoding="utf-8")
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: runs)
+        patch_web(monkeypatch, "list_runs", lambda _r: runs)
         html, summary = squawk.web.cloud_inventory_panel(str(tmp_path))
         assert summary == {}, "a summary that could not be read must be empty"
         # The ledger says this stage is ok and the file will not parse. That is
@@ -491,7 +492,7 @@ class TestAReadingDatesItself:
         assert squawk.analysis.reading_age(self._summary(read_at="junk")) is None
 
     def test_the_header_states_provenance_and_redacts_it(self):
-        html = squawk.web._reading_header(self._summary(), {"run_id": "r"})
+        html = squawk.web.cloud_panels._reading_header(self._summary(), {"run_id": "r"})
         assert "read as" in html and "90 read-only API call(s)" in html
         assert "one saved reading" in html
         assert "123456789012" not in html
@@ -504,7 +505,7 @@ class TestAReadingDatesItself:
                                             "%Y-%m-%dT%H:%M:%SZ"))
         monkeypatch.setattr(squawk.analysis.time, "time",
                             lambda: taken + 3600 * 40)
-        html = squawk.web._reading_header(self._summary(), {"run_id": "r"})
+        html = squawk.web.cloud_panels._reading_header(self._summary(), {"run_id": "r"})
         assert "This reading is" in html
         assert "describes the estate that was" in html
         assert "run cloudinventory" in html, "it must say how to take a fresh one"
@@ -515,7 +516,7 @@ class TestAReadingDatesItself:
         taken = calendar.timegm(_t.strptime("2026-09-09T12:00:00Z",
                                             "%Y-%m-%dT%H:%M:%SZ"))
         monkeypatch.setattr(squawk.analysis.time, "time", lambda: taken + 600)
-        html = squawk.web._reading_header(self._summary(), {"run_id": "r"})
+        html = squawk.web.cloud_panels._reading_header(self._summary(), {"run_id": "r"})
         assert "This reading is" not in html
 
     def test_human_hours_reads_without_arithmetic(self):
@@ -555,9 +556,9 @@ class TestAReadingDatesItself:
     def test_an_inventory_run_that_fired_nothing_is_not_called_empty(self):
         """"none returned" is right for a Security Hub read that came back
         empty and wrong for an inventory that examined 300 resources."""
-        assert "no combination fired" in squawk.web._cloud_found(
+        assert "no combination fired" in squawk.web.cloud._cloud_found(
             {"service": "cloudinventory"})
-        assert "none returned" in squawk.web._cloud_found({"service": "cloudaws"})
+        assert "none returned" in squawk.web.cloud._cloud_found({"service": "cloudaws"})
 
     def test_the_provenance_survives_a_round_trip_through_evidence(self, tmp_path):
         run = tmp_path / "20260101T000000Z-aws"
@@ -905,7 +906,7 @@ class TestWhatChangedSinceTheLastReading:
         (run / "raw").mkdir(parents=True)
         (run / "raw" / "cloud-inventory.json").write_text(
             json.dumps(self._reading()), encoding="utf-8")
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: [
+        patch_web(monkeypatch, "list_runs", lambda _r: [
             {"run_id": run.name, "service": "cloudinventory", "_dir": str(run),
              "ledger": [{"tool": t, "status": "ok", "detail": ""}
                         for t in squawk.web.CLOUD_READINGS]}])
@@ -1309,7 +1310,7 @@ class TestHowMuchOfTheEstateThisCovers:
         (run / "raw").mkdir(parents=True)
         (run / "raw" / "cloud-org.json").write_text(json.dumps(self._data()),
                                                     encoding="utf-8")
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: [
+        patch_web(monkeypatch, "list_runs", lambda _r: [
             {"run_id": run.name, "service": "cloudinventory", "_dir": str(run),
              "ledger": [{"tool": "cloudorg", "status": "ok", "detail": ""}]}])
         html = squawk.web.cloud_estate_banner(str(tmp_path))
@@ -2074,7 +2075,7 @@ class TestTheComparisonReadsLikeWithLike:
                                             encoding="utf-8")
         tools = {"cloud-analyzer.json": "cloudanalyzer",
                  "cloud-iam.json": "cloudiam", "cloud-storage.json": "cloudstore"}
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: [
+        patch_web(monkeypatch, "list_runs", lambda _r: [
             {"run_id": run.name, "service": "cloudinventory", "_dir": str(run),
              "ledger": [{"tool": tools[n], "status": "ok", "detail": "",
                          "coverage": {"examined": 1, "unit": "reads"}}

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "squawk"
-version = "0.15.3"
+version = "0.16.0"
 description = "A local, single-user, read-only orchestrator for open-source security scanners: evidence-first, loopback-only."
 requires-python = ">=3.9"
 license = {text = "Apache-2.0"}
@@ -14,7 +14,10 @@ dependencies = []
 squawk = "squawk.cli:main"
 
 [tool.setuptools]
-packages = ["squawk"]
+packages = ["squawk", "squawk.web"]
+
+[tool.setuptools.package-data]
+squawk = ["static/*"]
 
 [tool.mypy]
 # The floor the code claims. mypy 2.x refuses --python-version 3.9, so CI pins

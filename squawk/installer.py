@@ -22,7 +22,7 @@ from squawk.core import (
     version_reported,
     vuln_db_ages,
 )
-from squawk.proc import run_cmd
+from squawk.proc import run_cmd, without_own_secrets
 from squawk.stages import ZAP_IMAGE
 
 # Images Squawk pulls and then runs, each pinned by digest.
@@ -420,7 +420,8 @@ def _run_script(cmd: List[str], env: Dict[str, str]) -> Optional[Tuple[int, List
     lines: List[str] = []
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,  # noqa: S603 our install-tools.sh
-                                stderr=subprocess.STDOUT, text=True, env=env)
+                                stderr=subprocess.STDOUT, text=True,
+                                env=without_own_secrets(env))
     except OSError as exc:
         print("Could not run the installer: %s" % exc)
         LOG.error("installer failed to start: %s", exc)

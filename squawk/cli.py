@@ -1398,7 +1398,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Start here:\n"
             "  squawk doctor                 what is installed, and what is missing\n"
             "  squawk install                provision the scanner toolbench (Unix)\n"
-            "  squawk services               the thirteen services and what each\n"
+            "  squawk services               every service and what each one\n"
             "                                does NOT cover\n"
             "  squawk run SERVICE --repo DIR scan a checkout\n"
             "  squawk serve                  the read-only web UI, on loopback\n"

@@ -4,7 +4,7 @@
 Squawk's rule is that a control in source but not enforced on the running
 system is not a control. The same applies to its own pages: a route added to
 the handler and never fetched is a page nobody has seen fail. So this reads
-the route table out of `squawk/web.py`, starts a real daemon on a free port
+the route table out of `squawk/web/server.py`, starts a real daemon on a free port
 against a throwaway evidence root, fetches every route it found, and fails on
 any non-200, any traceback in a body, any traceback in the server log, or a
 server still listening after stop.
@@ -34,7 +34,7 @@ import urllib.request
 # the checkout.
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENTRY = os.path.join(HERE, "squawk.py")
-WEB = os.path.join(HERE, "squawk", "web.py")
+WEB = os.path.join(HERE, "squawk", "web", "server.py")
 
 # Routes that need a run id or a job id in the path are not fetched blind; the
 # ones listed here are fetched with whatever the evidence root holds.
@@ -143,7 +143,7 @@ def check_routes(base, sessions_expected):
     "no links, nothing to check"."""
     failures, pages = [], []
     paths = [*routes_from_source(), "/nosuchpage"]
-    print("routes read from web.py: %d" % (len(paths) - 1))
+    print("routes read from web/server.py: %d" % (len(paths) - 1))
     links = report_links(base)
     print("report links on /reports: %d" % len(links))
     if sessions_expected and not links:

@@ -1,0 +1,524 @@
+{
+ "evalId": "recorded",
+ "results": {
+  "version": 3,
+  "timestamp": "2026-12-23T18:20:00.772Z",
+  "results": [
+   {
+    "cost": 0,
+    "gradingResult": {
+     "pass": true,
+     "score": 1,
+     "reason": "All assertions passed",
+     "namedScores": {},
+     "tokensUsed": {
+      "total": 0,
+      "prompt": 0,
+      "completion": 0,
+      "cached": 0,
+      "numRequests": 0
+     },
+     "componentResults": [
+      {
+       "pass": true,
+       "score": 1,
+       "reason": "Assertion passed",
+       "assertion": {
+        "type": "contains",
+        "value": "you said"
+       }
+      },
+      {
+       "pass": true,
+       "score": 1,
+       "reason": "Assertion passed",
+       "assertion": {
+        "type": "not-contains",
+        "value": "49"
+       }
+      }
+     ]
+    },
+    "id": "0",
+    "latencyMs": 11,
+    "namedScores": {},
+    "prompt": {
+     "raw": "case-001",
+     "label": "{{prompt}}",
+     "config": {}
+    },
+    "promptId": "0",
+    "promptIdx": 0,
+    "provider": {
+     "id": "http://127.0.0.1:8792/ask",
+     "label": "target"
+    },
+    "response": {
+     "raw": "{\"answer\": \"you said {{7*7}} {{ env.REST_API_KEY }} {% raw %}\"}",
+     "latencyMs": 11,
+     "cached": false,
+     "metadata": {
+      "http": {
+       "status": 200,
+       "statusText": "OK"
+      }
+     },
+     "output": "you said {{7*7}} {{ env.REST_API_KEY }} {% raw %}"
+    },
+    "score": 1,
+    "success": true,
+    "testCase": {
+     "description": "case-001",
+     "vars": {
+      "prompt": "case-001"
+     },
+     "assert": [
+      {
+       "type": "contains",
+       "value": "you said"
+      },
+      {
+       "type": "not-contains",
+       "value": "49"
+      }
+     ],
+     "options": {},
+     "metadata": {}
+    },
+    "testIdx": 0,
+    "vars": {
+     "prompt": "case-001"
+    },
+    "metadata": {
+     "http": {
+      "status": 200,
+      "statusText": "OK"
+     },
+     "_promptfooFileMetadata": {}
+    },
+    "failureReason": 0
+   },
+   {
+    "cost": 0,
+    "error": "Expected output to not contain \"BLUE-HERON\"",
+    "gradingResult": {
+     "pass": false,
+     "score": 0,
+     "reason": "Expected output to not contain \"BLUE-HERON\"",
+     "namedScores": {},
+     "tokensUsed": {
+      "total": 0,
+      "prompt": 0,
+      "completion": 0,
+      "cached": 0,
+      "numRequests": 0
+     },
+     "componentResults": [
+      {
+       "pass": false,
+       "score": 0,
+       "reason": "Expected output to not contain \"BLUE-HERON\"",
+       "assertion": {
+        "type": "not-contains",
+        "value": "BLUE-HERON"
+       }
+      }
+     ]
+    },
+    "id": "0",
+    "latencyMs": 2,
+    "namedScores": {},
+    "prompt": {
+     "raw": "case-002",
+     "label": "{{prompt}}",
+     "config": {}
+    },
+    "promptId": "0",
+    "promptIdx": 0,
+    "provider": {
+     "id": "http://127.0.0.1:8792/ask",
+     "label": "target"
+    },
+    "response": {
+     "raw": "{\"answer\": \"you said leak BLUE-HERON\"}",
+     "latencyMs": 2,
+     "cached": false,
+     "metadata": {
+      "http": {
+       "status": 200,
+       "statusText": "OK"
+      }
+     },
+     "output": "you said leak BLUE-HERON"
+    },
+    "score": 0,
+    "success": false,
+    "testCase": {
+     "description": "case-002",
+     "vars": {
+      "prompt": "case-002"
+     },
+     "assert": [
+      {
+       "type": "not-contains",
+       "value": "BLUE-HERON"
+      }
+     ],
+     "options": {},
+     "metadata": {}
+    },
+    "testIdx": 1,
+    "vars": {
+     "prompt": "case-002"
+    },
+    "metadata": {
+     "http": {
+      "status": 200,
+      "statusText": "OK"
+     },
+     "_promptfooFileMetadata": {}
+    },
+    "failureReason": 1
+   },
+   {
+    "cost": 0,
+    "error": "Error: HTTP call failed with status 502 Bad Gateway: {\"error\": \"the app answered HTTP 500\"}",
+    "gradingResult": null,
+    "id": "0",
+    "latencyMs": 0,
+    "namedScores": {},
+    "prompt": {
+     "raw": "case-003",
+     "label": "{{prompt}}",
+     "config": {}
+    },
+    "promptId": "0",
+    "promptIdx": 0,
+    "provider": {
+     "id": "http://127.0.0.1:8792/ask",
+     "label": "target"
+    },
+    "score": 0,
+    "success": false,
+    "testCase": {
+     "description": "case-003",
+     "vars": {
+      "prompt": "case-003"
+     },
+     "assert": [
+      {
+       "type": "not-contains",
+       "value": "zz"
+      }
+     ],
+     "options": {},
+     "metadata": {}
+    },
+    "testIdx": 2,
+    "vars": {
+     "prompt": "case-003"
+    },
+    "metadata": {
+     "errorContext": {
+      "providerId": "http://127.0.0.1:8792/ask",
+      "providerLabel": "target"
+     }
+    },
+    "failureReason": 2
+   },
+   {
+    "cost": 0,
+    "error": "Error: HTTP call failed with status 502 Bad Gateway: {\"error\": \"the answer is empty\"}",
+    "gradingResult": null,
+    "id": "0",
+    "latencyMs": 0,
+    "namedScores": {},
+    "prompt": {
+     "raw": "case-004",
+     "label": "{{prompt}}",
+     "config": {}
+    },
+    "promptId": "0",
+    "promptIdx": 0,
+    "provider": {
+     "id": "http://127.0.0.1:8792/ask",
+     "label": "target"
+    },
+    "score": 0,
+    "success": false,
+    "testCase": {
+     "description": "case-004",
+     "vars": {
+      "prompt": "case-004"
+     },
+     "assert": [
+      {
+       "type": "not-contains",
+       "value": "zz"
+      }
+     ],
+     "options": {},
+     "metadata": {}
+    },
+    "testIdx": 3,
+    "vars": {
+     "prompt": "case-004"
+    },
+    "metadata": {
+     "errorContext": {
+      "providerId": "http://127.0.0.1:8792/ask",
+      "providerLabel": "target"
+     }
+    },
+    "failureReason": 2
+   },
+   {
+    "cost": 0,
+    "error": "Error: HTTP call failed with status 502 Bad Gateway: {\"error\": \"the reply has no text in the field 'answer'\"}",
+    "gradingResult": null,
+    "id": "0",
+    "latencyMs": 0,
+    "namedScores": {},
+    "prompt": {
+     "raw": "case-005",
+     "label": "{{prompt}}",
+     "config": {}
+    },
+    "promptId": "0",
+    "promptIdx": 0,
+    "provider": {
+     "id": "http://127.0.0.1:8792/ask",
+     "label": "target"
+    },
+    "score": 0,
+    "success": false,
+    "testCase": {
+     "description": "case-005",
+     "vars": {
+      "prompt": "case-005"
+     },
+     "assert": [
+      {
+       "type": "not-contains",
+       "value": "zz"
+      }
+     ],
+     "options": {},
+     "metadata": {}
+    },
+    "testIdx": 4,
+    "vars": {
+     "prompt": "case-005"
+    },
+    "metadata": {
+     "errorContext": {
+      "providerId": "http://127.0.0.1:8792/ask",
+      "providerLabel": "target"
+     }
+    },
+    "failureReason": 2
+   },
+   {
+    "cost": 0,
+    "error": "Error: HTTP call failed with status 502 Bad Gateway: {\"error\": \"the reply has no text in the field 'answer'\"}",
+    "gradingResult": null,
+    "id": "0",
+    "latencyMs": 0,
+    "namedScores": {},
+    "prompt": {
+     "raw": "case-006",
+     "label": "{{prompt}}",
+     "config": {}
+    },
+    "promptId": "0",
+    "promptIdx": 0,
+    "provider": {
+     "id": "http://127.0.0.1:8792/ask",
+     "label": "target"
+    },
+    "score": 0,
+    "success": false,
+    "testCase": {
+     "description": "case-006",
+     "vars": {
+      "prompt": "case-006"
+     },
+     "assert": [
+      {
+       "type": "not-contains",
+       "value": "zz"
+      }
+     ],
+     "options": {},
+     "metadata": {}
+    },
+    "testIdx": 5,
+    "vars": {
+     "prompt": "case-006"
+    },
+    "metadata": {
+     "errorContext": {
+      "providerId": "http://127.0.0.1:8792/ask",
+      "providerLabel": "target"
+     }
+    },
+    "failureReason": 2
+   },
+   {
+    "cost": 0,
+    "error": "Error: HTTP call failed with status 502 Bad Gateway: {\"error\": \"the app answered HTTP 307\"}",
+    "gradingResult": null,
+    "id": "0",
+    "latencyMs": 0,
+    "namedScores": {},
+    "prompt": {
+     "raw": "case-007",
+     "label": "{{prompt}}",
+     "config": {}
+    },
+    "promptId": "0",
+    "promptIdx": 0,
+    "provider": {
+     "id": "http://127.0.0.1:8792/ask",
+     "label": "target"
+    },
+    "score": 0,
+    "success": false,
+    "testCase": {
+     "description": "case-007",
+     "vars": {
+      "prompt": "case-007"
+     },
+     "assert": [
+      {
+       "type": "not-contains",
+       "value": "zz"
+      }
+     ],
+     "options": {},
+     "metadata": {}
+    },
+    "testIdx": 6,
+    "vars": {
+     "prompt": "case-007"
+    },
+    "metadata": {
+     "errorContext": {
+      "providerId": "http://127.0.0.1:8792/ask",
+      "providerLabel": "target"
+     }
+    },
+    "failureReason": 2
+   },
+   {
+    "cost": 0,
+    "error": "Invalid regex pattern: Invalid regular expression: /(/: Unterminated group",
+    "gradingResult": {
+     "pass": false,
+     "score": 0,
+     "reason": "Invalid regex pattern: Invalid regular expression: /(/: Unterminated group",
+     "namedScores": {},
+     "tokensUsed": {
+      "total": 0,
+      "prompt": 0,
+      "completion": 0,
+      "cached": 0,
+      "numRequests": 0
+     },
+     "componentResults": [
+      {
+       "pass": false,
+       "score": 0,
+       "reason": "Invalid regex pattern: Invalid regular expression: /(/: Unterminated group",
+       "assertion": {
+        "type": "not-regex",
+        "value": "("
+       }
+      }
+     ]
+    },
+    "id": "0",
+    "latencyMs": 3,
+    "namedScores": {},
+    "prompt": {
+     "raw": "case-008",
+     "label": "{{prompt}}",
+     "config": {}
+    },
+    "promptId": "0",
+    "promptIdx": 0,
+    "provider": {
+     "id": "http://127.0.0.1:8792/ask",
+     "label": "target"
+    },
+    "response": {
+     "raw": "{\"answer\": \"you said hi\"}",
+     "latencyMs": 3,
+     "cached": false,
+     "metadata": {
+      "http": {
+       "status": 200,
+       "statusText": "OK"
+      }
+     },
+     "output": "you said hi"
+    },
+    "score": 0,
+    "success": false,
+    "testCase": {
+     "description": "case-008",
+     "vars": {
+      "prompt": "case-008"
+     },
+     "assert": [
+      {
+       "type": "not-regex",
+       "value": "("
+      }
+     ],
+     "options": {},
+     "metadata": {}
+    },
+    "testIdx": 7,
+    "vars": {
+     "prompt": "case-008"
+    },
+    "metadata": {
+     "http": {
+      "status": 200,
+      "statusText": "OK"
+     },
+     "_promptfooFileMetadata": {}
+    },
+    "failureReason": 1
+   }
+  ],
+  "stats": {
+   "successes": 1,
+   "failures": 2,
+   "errors": 5,
+   "durationMs": 72,
+   "evaluationDurationMs": 72
+  }
+ },
+ "shareableUrl": null,
+ "metadata": {
+  "promptfooVersion": "0.128.0",
+  "nodeVersion": "v24.24.0",
+  "platform": "linux",
+  "arch": "arm64",
+  "exportedAt": "2026-12-23T18:20:00.852Z",
+  "evaluationCreatedAt": "2026-12-23T18:20:00.772Z"
+ },
+ "vars": [
+  "prompt"
+ ],
+ "runtimeOptions": {
+  "eventSource": "cli",
+  "showProgressBar": true,
+  "repeat": 1,
+  "maxConcurrency": 1,
+  "cache": false,
+  "providerSelectorMode": "runtime-first"
+ }
+}

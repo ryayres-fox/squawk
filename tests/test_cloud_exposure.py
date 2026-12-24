@@ -16,6 +16,7 @@ from support import (
     _exposed,
     _fired,
     _run_probe,
+    patch_web,
 )
 
 
@@ -960,7 +961,7 @@ class TestWhatAwsSaysIsReachableFromOutside:
         assert "********9012" in blob, "the masked form is what was written"
 
         # Layer two: whatever a reader builds is masked on the way to HTML.
-        assert "123456789012" not in squawk.web._why(
+        assert "123456789012" not in squawk.web.parts._why(
             "reports arn:aws:iam::123456789012:role/x")
 
     def test_the_normalizer_survives_junk(self):
@@ -1248,7 +1249,7 @@ class TestFederatedIsNotOneAnswer:
                                          "pin": "github-organisation",
                                          "why": "org"}]}],
             "roles_already_admin": []}), encoding="utf-8")
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: [
+        patch_web(monkeypatch, "list_runs", lambda _r: [
             {"run_id": run.name, "service": "cloudinventory", "_dir": str(run),
              "ledger": [{"tool": "cloudiam", "status": "ok", "detail": "",
                          "coverage": {"examined": 2, "unit": "principals"}}]}])

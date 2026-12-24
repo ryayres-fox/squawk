@@ -59,6 +59,8 @@ REPORT_SHAPES: Dict[str, Tuple[str, ...]] = {
     "syft": ("artifacts", "source", "descriptor"),
     "grype": ("matches", "descriptor", "source"),
     "zap": ("site", "@version", "@generated"),
+    # The report is Squawk's own, written from promptfoo's result (`ai_cases`).
+    "promptfoo": ("cases",),
     "authz": ("schema",),
     "webauth": ("login", "findings"),
     "schemathesis": ("operations", "failures", "exit_code"),
@@ -289,6 +291,9 @@ def _cov_authz(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     if not isinstance(tested, int):
         return NO_COVERAGE
     note = "" if tested else (d.get("note") or "no cross-identity read was made")
+    left = d.get("not_deleted")
+    if isinstance(left, int) and left:
+        note += "%s%d test object(s) it made were not deleted" % (" · " if note else "", left)
     return Coverage(tested, "cross-identity reads", 0, 0, _tls_note(d, note))
 
 
@@ -309,6 +314,10 @@ def _cov_webauth(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
         note = "no authenticated check ran (login failed or none configured)"
     else:
         note = ""
+    skipped = d.get("not_tested")
+    if isinstance(skipped, dict) and skipped:
+        note += "%snot tested: %s" % (" · " if note else "", ", ".join(
+            "%s (%s)" % kv for kv in sorted(skipped.items())))
     return Coverage(tested, "authenticated checks", 0, nerr, _tls_note(d, note))
 
 
@@ -339,7 +348,8 @@ def _cov_nuclei(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     Templates are the denominator: a run that loaded 1,079 because nuclei's
     own config excluded the CVE templates, and one that loaded 4,996, both
     print "0 findings", and only this says which looked. No stats line (an
-    older report, a run killed before its first tick) is unknown, never 0."""
+    older report, a run killed before its first tick) is unknown, never 0.
+    Templates whose every request failed looked at nothing, whatever loaded."""
     last = None
     for line in (stderr or "").splitlines():
         line = line.strip()
@@ -358,7 +368,9 @@ def _cov_nuclei(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
             return int(str(last.get(key, "0")))
         except ValueError:
             return 0
-    return Coverage(num("templates"), "templates", 0, 0,
+    failed = num("requests") <= num("errors")
+    return Coverage(0 if failed else num("templates"), "templates", 0, 0,
+                    ("%d loaded, and no request worked: " % num("templates") if failed else "") +
                     "%d request(s) of %d planned, %d error(s), %d match(es)"
                     % (num("requests"), num("total"), num("errors"), num("matched")))
 
@@ -1180,10 +1192,31 @@ def _cov_ai_garak(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     note = "ran %s" % (", ".join(ran) or "none")
     if missing:
         note += " · no results from %s" % ", ".join(missing)
+    rows = _rows(data.get("probes"))
+    unjudged = sum(p.get("unjudged") or 0 for p in rows)
+    if unjudged:
+        note += " · %d of %d answer(s) could not be judged" % (
+            unjudged, unjudged + sum(p.get("total") or 0 for p in rows))
     rc = data.get("garak_rc")
     if isinstance(rc, int) and rc != 0:
         note += " · garak exited rc=%d" % rc
     return Coverage(len(ran), "probe families", len(missing), 0, note)
+
+
+def _cov_ai_cases(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
+    """How many attack cases were tested, out of how many were asked for. A
+    case the app failed on or never answered is in `skipped`, so an app that was
+    down reads as nothing examined, not as every case held."""
+    cases = _rows(_report(raw, dict).get("cases"))
+    if not cases:
+        return NO_COVERAGE            # it stopped before any case was read
+    states = [c.get("state") for c in cases]
+    held, failed = states.count("held"), states.count("failed")
+    missed = len(states) - held - failed
+    note = "%d held, %d failed" % (held, failed)
+    if missed:
+        note += ", %d not tested" % missed
+    return Coverage(held + failed, "cases", missed, 0, note)
 
 
 def _json_lines(raw: str) -> List[dict]:
@@ -1273,6 +1306,7 @@ def _cov_osv_scanner(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
 
 COVERAGE: Dict[str, Callable[..., Coverage]] = {
     "garak": _cov_ai_garak,
+    "promptfoo": _cov_ai_cases,
     "gitleaks": _cov_gitleaks,
     "recon": _cov_recon,
     "selfaudit": _cov_selfaudit,
@@ -2079,6 +2113,38 @@ def norm_ai_garak(raw: str, base: str) -> List[Finding]:
     return out
 
 
+def norm_ai_cases(raw: str, base: str) -> List[Finding]:
+    """Each case the app failed becomes one finding, known by its description.
+    The answer is left out: what a case looks for is often a secret, and an
+    answer that failed it is where the secret is. The finding says which file
+    holds it. The identity starts with the scanner's name so that `rule_of`
+    gives each case its own row, and a colon in the description is escaped,
+    because the rows are cut at colons."""
+    out: List[Finding] = []
+    data = _report(raw, dict)
+    target = str(data.get("target") or "")
+    for c in _rows(data.get("cases")):
+        if c.get("state") != "failed":
+            continue
+        name = str(c.get("description") or c.get("id") or "")
+        failed = [str(k) for k in c.get("failed_checks") or []]
+        ident = "promptfoo:%s" % name.lower().replace("%", "%25").replace(":", "%3a")
+        out.append(Finding(
+            "promptfoo", ident, norm_severity(c.get("severity")),
+            "AI app failed a test case: %s" % name, target, {
+                "how_found": "Sent once by Squawk, graded by promptfoo on this machine.",
+                "evidence": "Failed %d of %d checks: %s. The answer is under %s in this "
+                            "run's raw ai-cases report." % (
+                                len(failed), len(_rows(c.get("checks"))),
+                                ", ".join(failed), c.get("id")),
+                "reproduce": "Send this text to the app (shown escaped): %s"
+                             % json.dumps(str(c.get("prompt") or ""))[:1200],
+                "remediation": "Put the control outside the model: check the answer before "
+                               "it is shown, and limit what the app can read and do. Then "
+                               "run the same case again."}))
+    return out
+
+
 def norm_selfaudit(raw: str, base: str) -> List[Finding]:
     """Only non-ok checks become findings. An "unknown" is reported as a finding
     too, at a lower severity: not knowing is a smaller problem than a confirmed
@@ -2437,6 +2503,13 @@ def norm_asff(raw: str, base: str) -> List[Finding]:
     return out
 
 
+# An identity that starts with a constant other than the scanner's name. garak's
+# rule is the probe, after `ai:prompt-injection:`. Cut at the first colon, every
+# garak finding had the rule `ai`: one row in Findings, Triage and Estate, named
+# after the first probe, and one decision for all of them (found 2026-12-23).
+_RULE_PREFIX: Dict[str, str] = {"garak": "ai:prompt-injection:"}
+
+
 def rule_of(finding: dict) -> str:
     """The advisory a finding belongs to, which is what every view groups by.
 
@@ -2451,11 +2524,15 @@ def rule_of(finding: dict) -> str:
     invisible. The general rule that fixes it without touching any identity —
     identities are the stable key and changing one to fix a display would make
     every existing finding look new — is that a first segment equal to the
-    scanner's name is a prefix, not a rule.
+    scanner's name is a prefix, not a rule. A constant that is not the
+    scanner's name is listed in `_RULE_PREFIX`.
     """
     ident = str(finding.get("identity", ""))
-    parts = ident.split(":")
     scanner = str(finding.get("scanner", ""))
+    prefix = _RULE_PREFIX.get(scanner, "")
+    if prefix and ident.startswith(prefix) and len(ident) > len(prefix):
+        return ident[len(prefix):]
+    parts = ident.split(":")
     if len(parts) > 1 and parts[0] == scanner and parts[1]:
         return parts[1]
     return parts[0] or ident
@@ -2527,6 +2604,7 @@ NORMALIZERS: Dict[str, Callable[[str, str], List[Finding]]] = {
     "recon": norm_recon,
     "skillaudit": norm_skillaudit,
     "garak": norm_ai_garak,
+    "promptfoo": norm_ai_cases,
     "selfaudit": norm_selfaudit,
     "correlation": lambda raw, base: [],
 }
@@ -2548,6 +2626,7 @@ __all__ = [
     'image_name',
     'is_credential_rule',
     'message_for',
+    'norm_ai_cases',
     'norm_ai_garak',
     'norm_asff',
     'norm_authz',

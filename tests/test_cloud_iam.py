@@ -17,6 +17,7 @@ import squawk
 from support import (
     _CloudProbeCtx,
     _run_probe,
+    patch_web,
 )
 
 # --------------------------------------------------------------------------- #
@@ -1368,7 +1369,7 @@ class TestASilentCapIsNotACap:
         (run / "raw").mkdir(parents=True)
         (run / "raw" / "cloud-containers.json").write_text(json.dumps(data),
                                                            encoding="utf-8")
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: [
+        patch_web(monkeypatch, "list_runs", lambda _r: [
             {"run_id": run.name, "service": "cloudinventory", "_dir": str(run),
              "ledger": [{"tool": "cloudcontain", "status": "ok", "detail": ""}]}])
         html = squawk.web.cloud_containers_panel(str(tmp_path))
@@ -2472,7 +2473,7 @@ class TestAnAccountTheOrganizationReadCouldNotPlace:
         (run / "raw").mkdir(parents=True)
         (run / "raw" / "cloud-iam.json").write_text(
             json.dumps(self._iam()), encoding="utf-8")
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: [
+        patch_web(monkeypatch, "list_runs", lambda _r: [
             {"run_id": run.name, "service": "cloudinventory", "_dir": str(run),
              "ledger": [{"tool": "cloudiam", "status": "ok", "detail": "",
                          "coverage": {"examined": 1, "unit": "principals"}}]}])

@@ -13,6 +13,7 @@ import squawk
 from support import (
     _get,
     _serve,
+    patch_web,
 )
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -880,7 +881,7 @@ class TestTheShareableReport:
     def test_the_reports_page_and_its_downloads(self, tmp_path, monkeypatch):
         import urllib.request
         monkeypatch.setattr(squawk.report, "tool_path", lambda name: None)
-        monkeypatch.setattr(squawk.web, "pdf_browser", lambda: None)
+        patch_web(monkeypatch, "pdf_browser", lambda: None)
         root = self._session(tmp_path)
         with _serve(str(root), str(tmp_path)) as base:
             code, body = _get(base + "/reports")
