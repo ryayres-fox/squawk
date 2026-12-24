@@ -178,7 +178,7 @@ class TestNmapRecon:
         found = {f.identity: f for f in squawk.scanners.norm_nmap(self.XML, "")}
         ftp = found["tcp/21"].detail
         assert ftp["reproduce"] == "nmap -sT -Pn -sV -p 21 10.0.0.9"
-        html = squawk.web._detail_block(ftp)
+        html = squawk.web.parts._detail_block(ftp)
         assert "CPE cpe:/a:vsftpd:vsftpd:3.0.3" in html and "nmap -sT -Pn -sV -p 21" in html
         md = squawk.report._finding_block(found["tcp/22"]._asdict(), 1)
         assert "| CPE | cpe:/a:openbsd:openssh:8.2p1, cpe:/o:linux:linux_kernel |" in md
@@ -569,7 +569,7 @@ class TestAiProbeGarak:
         fixture = os.path.join(self.FIX, "clean.report.jsonl")
         captured = {}
 
-        def fake_run_cmd(cmd, cwd, timeout):
+        def fake_run_cmd(cmd, cwd, timeout, extra_env=None):
             captured["timeout"] = timeout
             prefix = cmd[cmd.index("--report_prefix") + 1]
             shutil.copyfile(fixture, prefix + ".report.jsonl")
@@ -616,7 +616,7 @@ class TestAiProbeGarak:
         fixture = os.path.join(self.FIX, "partial.report.jsonl")  # dan only
         captured = {}
 
-        def fake_run_cmd(cmd, cwd, timeout):
+        def fake_run_cmd(cmd, cwd, timeout, extra_env=None):
             captured["probes"] = cmd[cmd.index("--probes") + 1]
             prefix = cmd[cmd.index("--report_prefix") + 1]
             shutil.copyfile(fixture, prefix + ".report.jsonl")
@@ -639,7 +639,8 @@ class TestAiProbeGarak:
         squawk.probes.ai_garak_probe(ctx)
         cfg = json.loads((pathlib.Path(ctx.raw_path).parent / "garak-rest.json").read_text())
         gen = cfg["rest"]["RestGenerator"]
-        assert gen["uri"] == "http://10.0.0.22:8080/ask"
+        assert re.fullmatch(r"http://127\.0\.0\.1:\d+/[\w-]{32}", gen["uri"]), \
+            "garak is given the relay, never the target"
         assert "Authorization" not in gen["headers"]              # no key, no bearer header
         assert gen["response_json_field"] == "answer"
         monkeypatch.setenv("REST_API_KEY", "x")
@@ -1330,7 +1331,9 @@ class TestAuthenticatedDastProbe:
         _, data = self._run(monkeypatch, env={
             "SQUAWK_WEBAUTH_A": "alice:password1", "SQUAWK_WEBAUTH_B": "bob:letmein",
             "SQUAWK_WEBAUTH_PATHS": "/dashboard,/notes"})
-        assert data is not None and data["tested"] == 5
+        assert data is not None and data["tested"] == 4
+        assert data["not_tested"] == {"header-trust-authz": "no path in "
+                                      "SQUAWK_WEBAUTH_PATHS turned an anonymous client away"}
         checks = {f["check"] for f in data["findings"]}
         assert checks == {"session-cookie-flags", "login-user-enumeration",
                           "unauthenticated-access"}, data["findings"]
@@ -1345,7 +1348,8 @@ class TestAuthenticatedDastProbe:
         _, data = self._run(monkeypatch, env={
             "SQUAWK_WEBAUTH_A": "alice:password1", "SQUAWK_WEBAUTH_B": "bob:letmein"},
             secure=True, leak=False, broken_path=False)
-        assert data is not None and data["tested"] == 5
+        assert data is not None and data["tested"] == 3
+        assert set(data["not_tested"]) == {"unauthenticated-access", "header-trust-authz"}
         assert data["findings"] == [], "flagged cookie and no enum -> nothing"
 
     def test_the_check_registry_can_be_limited(self, monkeypatch):
@@ -1500,7 +1504,7 @@ class TestAuthenticatedDastProbe:
             "SQUAWK_WEBAUTH_A": "alice:password1",
             "SQUAWK_WEBAUTH_EXTRA": "token=canary"},
             require_field=("token", "canary"))
-        assert data is not None and data["tested"] == 5
+        assert data is not None and data["tested"] == 3
         assert "A" in data["identities"], data["logins"]
 
     def test_extra_is_parsed_and_credentials_win_over_it(self):
@@ -1523,7 +1527,7 @@ class TestAuthenticatedDastProbe:
         check — no SQUAWK_WEBAUTH_EXTRA needed."""
         _, data = self._run(monkeypatch, env={"SQUAWK_WEBAUTH_A": "alice:password1"},
                             csrf=True)
-        assert data is not None and data["tested"] == 5, data
+        assert data is not None and data["tested"] == 3, data
         assert "A" in data["identities"], data["logins"]
 
     def test_form_hidden_fields_are_read_whatever_the_quoting(self):
@@ -1685,7 +1689,8 @@ class TestProbeSchemesAndTls:
         monkeypatch.setattr(squawk.probes, "_webauth_send", lambda *a, **k: (403, "", []))
         cfg = {"paths": ["ftp://127.0.0.1/x", "file://127.0.0.1/etc/passwd"],
                "base": "http://127.0.0.1", "login": "http://127.0.0.1/login"}
-        assert squawk.probes._check_header_trust_authz({}, cfg) == []
+        with pytest.raises(squawk.probes._NotTested):
+            squawk.probes._check_header_trust_authz({}, cfg)
         assert opened == []
         cfg["paths"] = ["/admin"]
         squawk.probes._check_header_trust_authz({}, cfg)

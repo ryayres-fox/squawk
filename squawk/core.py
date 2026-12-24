@@ -900,6 +900,11 @@ SCANNERS: Dict[str, Scanner] = {
                      "red-teaming a RUNNING LLM app (NVIDIA garak, an external "
                      "scanner squawk orchestrates; found on PATH or named by "
                      "SQUAWK_GARAK_BIN)", internal=True),
+    # Not `internal`, though Squawk drives it from its own code: it is a program
+    # to install, so doctor and the scan page have to say when it is missing.
+    "promptfoo": Scanner("promptfoo", "promptfoo", "dast", ("--version",), True,
+                         "attack cases your team wrote, sent to a RUNNING AI app "
+                         "and graded on this machine (promptfoo)"),
     "awscli": Scanner("awscli", "aws", "cloud", ("--version",), True,
                       "the findings an AWS account already holds (Security Hub, "
                       "read-only, as the identity in your credential chain)"),
@@ -990,7 +995,7 @@ SUPPORTING = {
 
 DB_STALE_DAYS = 7          # vulnerability data is published daily
 STALE_SCAN_DAYS = 7        # the overview's own words: a week with no scan is a gap
-__version__ = "0.15.3"
+__version__ = "0.16.0"
 PID_FILENAME = "squawk.pid"      # under the evidence root; who is serving, where
 SERVE_LOG = "squawk-serve.log"   # stdout/stderr of a background (--daemon) server
 ABORT_SWEEP_AGE = 3 * 3600       # an unfinished run older than this is recorded aborted
@@ -1410,7 +1415,10 @@ NUCLEI_NARROWING_KEYS: Tuple[str, ...] = (
     "exclude-templates", "exclude-tags", "exclude-id", "exclude-severity",
     "exclude-type", "exclude-matchers", "templates", "template-id", "workflows",
     "tags", "severity", "type", "author", "include-tags", "include-templates",
-    "template-condition", "template-url", "workflow-url")
+    "template-condition", "template-url", "workflow-url",
+    # A template says itself whether it follows a redirect. This overrides that
+    # for all of them, and with it what they can find.
+    "disable-redirects")
 
 # Keys that would WIDEN a run past what Squawk passes, or send results out.
 # Squawk passes `-code=false` and the like, but whether nuclei obeys the flag
@@ -1420,7 +1428,12 @@ NUCLEI_NARROWING_KEYS: Tuple[str, ...] = (
 NUCLEI_WIDENING_KEYS: Tuple[str, ...] = (
     "code", "enable-self-contained", "headless", "dast", "fuzz", "dashboard",
     "cloud-upload", "dashboard-upload", "interactsh-server", "interactsh-url",
-    "interactsh-token", "enable-pprof", "dast-server")
+    "interactsh-token", "enable-pprof", "dast-server",
+    # Squawk passes a proxy of its own, which holds the run to its target.
+    "proxy",
+    # The templates that run outside that proxy run with redirects off, and
+    # nuclei exits when its config turns them on (3.11.1).
+    "follow-redirects", "follow-host-redirects")
 
 
 def _nuclei_config_dir(home: Optional[str] = None) -> str:
@@ -1450,15 +1463,17 @@ def _nuclei_config_keys(home: Optional[str] = None) -> Dict[str, str]:
 
 def nuclei_config_refusal(home: Optional[str] = None) -> str:
     """Why Squawk will not run nuclei under this configuration, or "". A key
-    that widens the run (code, headless, dast) or sends results out (the
-    dashboard, an interaction server) set to anything but false."""
+    that widens the run (code, headless, dast), sends results out (the
+    dashboard, an interaction server) or lets it leave the target (a proxy, a
+    redirect setting) set to anything but false."""
     keys = _nuclei_config_keys(home)
     on = [k for k in NUCLEI_WIDENING_KEYS
           if k in keys and keys[k].lower() not in ("false", "no", "0", "")]
     if not on:
         return ""
     return ("refused: nuclei's own %s turns on %s, which runs more than Squawk "
-            "allows or sends results out; remove %s from it to run this service"
+            "allows, sends results out or lets it leave the target; remove %s "
+            "from it to run this service"
             % (os.path.join(_nuclei_config_dir(home), "config.yaml"), ", ".join(on),
                "those keys" if len(on) > 1 else "that key"))
 
@@ -1506,6 +1521,34 @@ def nuclei_config_narrowing(home: Optional[str] = None) -> List[str]:
 TOOL_CONFIG_NOTES: Dict[str, Callable[[], List[str]]] = {
     "nuclei": nuclei_config_narrowing,
 }
+
+#: Per tool, the files in a scanned tree that it obeys and that can hide a
+#: finding, and whether it reads one below the top directory. Measured one file
+#: at a time, 2026-12-24: gitleaks 8.30.1, bandit, checkov and semgrep each
+#: reported less with the file than without it. trivy, hadolint, grype, syft and
+#: trufflehog did not: they read theirs from the working directory, which is the
+#: run's own. osv-scanner says so itself, and its coverage line repeats it.
+TREE_CONFIG_FILES: Dict[str, Tuple[Tuple[str, ...], bool]] = {
+    "gitleaks": ((".gitleaks.toml", ".gitleaksignore"), False),
+    "bandit": ((".bandit",), True),
+    "checkov": ((".checkov.yaml", ".checkov.yml"), False),
+    "semgrep": ((".semgrepignore",), True),
+}
+
+
+def tree_config_found(tool: str, target: str) -> List[str]:
+    """The files in the scanned tree that change what `tool` reports, by their
+    path in the tree. Whoever wrote the tree wrote these too, so a count of
+    findings has to be read beside them."""
+    names, nested = TREE_CONFIG_FILES.get(tool, ((), False))
+    if not names:
+        return []
+    found = []
+    for here, dirs, files in os.walk(target):
+        dirs[:] = sorted(d for d in dirs if d != ".git") if nested else []
+        found += [os.path.relpath(os.path.join(here, n), target) for n in names if n in files]
+    return found
+
 
 #: Per tool, a check run just before it starts: a reason it must not run under
 #: this machine's configuration, or "".
@@ -2578,6 +2621,7 @@ __all__ = [
     'TEST_SUFFIXES',
     'TOOL_CONFIG_NOTES',
     'TOOL_PREFLIGHT',
+    'TREE_CONFIG_FILES',
     'Asset',
     'Coverage',
     'Finding',
@@ -2633,6 +2677,7 @@ __all__ = [
     'sync_root',
     'tool_path',
     'tool_version',
+    'tree_config_found',
     'version_reported',
     'version_text',
     'vuln_db_ages',

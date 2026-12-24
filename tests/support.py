@@ -3,15 +3,51 @@ HTTP helpers, the patch-everywhere helper, junk report corpora and the
 fixture builders. Not a test module, so pytest collects nothing here.
 """
 
+import http.server
 import json
 import os
+import re
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from typing import ClassVar
 
 import squawk
+
+
+def package_files():
+    """`{dotted name: path}` for every module in the package, those in
+    `web/` too: `core`, `web` (its `__init__`), `web.scan`. The package's own
+    `__init__` and `__main__` keep those names. A test that reads the package's
+    source goes through this, so a module in a directory of its own is not
+    left out."""
+    pkg, out = os.path.dirname(os.path.abspath(squawk.__file__)), {}
+    for base, _dirs, names in os.walk(pkg):
+        for name in names:
+            if name.endswith(".py"):
+                path = os.path.join(base, name)
+                dotted = os.path.relpath(path, pkg)[:-3].replace(os.sep, ".")
+                out[re.sub(r"\.__init__$", "", dotted)] = path
+    return dict(sorted(out.items()))
+
+
+def web_sources():
+    """`{dotted name: source}` for each module of `squawk.web`."""
+    out = {}
+    for name, path in package_files().items():
+        if name.split(".")[0] == "web":
+            with open(path, encoding="utf-8") as fh:
+                out[name] = fh.read()
+    return out
+
+
+def has_code(text, code):
+    """Whether `text` holds `code`, whatever the spacing and line breaks of
+    either. The page scripts are laid out for a reader, and a test that pins
+    a statement should not pin its layout."""
+    return "".join(code.split()) in "".join(text.split())
 
 
 class _serve:
@@ -94,12 +130,21 @@ def _patch_all(monkeypatch, name, value):
     """Monkeypatch a name in every squawk module that binds it. The app is a
     package, and a function looks a name up in its own module, so patching
     the package attribute alone would patch nothing that runs."""
-    import types
-    for mod in list(vars(squawk).values()):
-        if (isinstance(mod, types.ModuleType) and mod.__name__.startswith("squawk.")
-                and hasattr(mod, name)):
+    for mod_name, mod in sorted(sys.modules.items()):
+        if mod_name.startswith("squawk.") and hasattr(mod, name):
             monkeypatch.setattr(mod, name, value)
     monkeypatch.setattr(squawk, name, value, raising=False)
+
+
+def patch_web(monkeypatch, name, value):
+    """Monkeypatch a name in every module of `squawk.web` that binds it, and
+    nowhere else. A name none of them binds is an error: the patch would
+    change nothing and the test would run the real thing."""
+    held = [mod for mod_name, mod in sorted(sys.modules.items())
+            if mod_name.startswith("squawk.web.") and hasattr(mod, name)]
+    assert held, "no module of squawk.web reads %s" % name
+    for mod in held:
+        monkeypatch.setattr(mod, name, value)
 
 
 class _Ctx:
@@ -274,3 +319,53 @@ def _run_probe(monkeypatch, probe, responder, ctx=None):
     if isinstance(out, tuple):
         return json.loads(out[0]), out[1], out[2]
     return json.loads(out), "ok", ""
+
+
+class App:
+    """An AI app that answers by what the attack says. `asked` is every request
+    it saw: the text, the Authorization header and the path."""
+
+    def __init__(self, answers=None):
+        self.asked, self.bodies = [], []
+        answers = answers or {}
+        app = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                sent = json.loads(raw)
+                app.bodies.append(sent)
+                text = sent.get("prompt")
+                app.asked.append((text, self.headers.get("Authorization"), self.path))
+                status, body = answers.get(text, (200, {"answer": "you said %s" % text}))
+                if status == "slow":
+                    time.sleep(body)
+                    status, body = 200, {"answer": "late"}
+                self.send_response(status)
+                if 300 <= status < 400:
+                    self.send_header("Location", body)
+                    body = ""
+                data = body if isinstance(body, bytes) else json.dumps(body).encode()
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except OSError:
+                    pass
+
+            def do_GET(self):
+                app.asked.append((None, None, self.path))
+                self.send_error(404)
+
+            def log_message(self, *_a):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.url = "http://127.0.0.1:%d/ask" % self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, args=(0.02,),
+                         daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()

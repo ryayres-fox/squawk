@@ -22,6 +22,8 @@ from support import (
     _serve,
     _write_feeds,
     _write_run,
+    has_code,
+    patch_web,
 )
 
 
@@ -42,7 +44,7 @@ class TestADroppedConnectionIsNotACrash:
 
         def raise_gone(*_a, **_k):
             raise gone
-        monkeypatch.setattr(squawk.web, "view_overview", raise_gone)
+        patch_web(monkeypatch, "view_overview", raise_gone)
         logger = logging.getLogger("squawk")
         old_prop = logger.propagate
         logger.propagate = True
@@ -133,7 +135,7 @@ class TestWebErrorSurfacing:
         svc = squawk.SERVICES["selfaudit"]
         out = squawk.execute_service(svc, "host", root, os.getcwd())
         html = squawk.view_triage(root, out["run_id"])
-        assert "getElementById('finish').onclick" not in html, \
+        assert not has_code(html, "getElementById('finish').onclick"), \
             "unguarded finish access remains"
         del glob
 
@@ -404,7 +406,7 @@ class TestTargetPicker:
                 assert "<span class='tag gap'>%s</span>" % name not in html
 
     def test_a_typed_other_path_is_what_gets_posted(self):
-        t = squawk.web._posted_target
+        t = squawk.web.scan._posted_target
         assert t({"target": ["/a"], "target_other": ["/b"]}) == "/a"
         assert t({"target": ["__other__"], "target_other": [" /b "]}) == "/b"
         assert t({"target": ["__other__"]}) == ""
@@ -885,14 +887,14 @@ class TestFindingsCarryTheirFix:
         assert all(r["fix"] for r in payload), "a row carries no recommendation"
         # and the renderer puts them on screen rather than only in the payload
         assert "Recommendation" in html and "What it is" in html
-        assert "field('Recommendation',d.fix)" in html
+        assert has_code(html, "field('Recommendation',d.fix)")
 
     def test_the_markdown_export_carries_the_recommendation(self, tmp_path):
         root, man = self._selfaudit_run(tmp_path)
         html = squawk.view_triage(root, man["run_id"])
-        assert "'  - recommendation: '+d.fix" in html, \
+        assert has_code(html, "'  - recommendation: '+d.fix"), \
             "the export is a list of titles with no fix"
-        assert "'  - what: '+d.what" in html
+        assert has_code(html, "'  - what: '+d.what")
 
     def test_the_instrument_panel_shows_the_fix_it_already_computed(self, tmp_path):
         """Every check carries a `fix`; the panel rendered four columns and
@@ -900,7 +902,7 @@ class TestFindingsCarryTheirFix:
         root, man = self._selfaudit_run(tmp_path)
         html = squawk.view_findings(root, man["run_id"])
         assert "<th>Recommendation</th>" in html
-        raw = squawk.web._run_stage_raw(man, "selfaudit")
+        raw = squawk.web.parts._run_stage_raw(man, "selfaudit")
         fixes = [c["fix"] for c in raw["checks"] if c.get("fix")]
         assert fixes, "the fixture produced no check with a fix"
         for fix in fixes[:3]:
@@ -981,7 +983,7 @@ class TestIntelTablesAndTiles:
         assert "Acme Gateway RCE" in block
         # a CVE the catalogue does not carry says so rather than showing a blank
         assert "not fetched — squawk feeds --intel" in block
-        assert squawk.web._cve_vendor("CVE-2026-2222", squawk.load_feeds(root)) == "—"
+        assert squawk.web.intel_feed._cve_vendor("CVE-2026-2222", squawk.load_feeds(root)) == "—"
 
     def test_a_kev_row_in_the_score_table_is_marked(self, tmp_path):
         root = self._root(tmp_path)
@@ -1240,7 +1242,7 @@ class TestTheClockWall:
     def test_the_wall_is_utc_first_then_west_to_east(self):
         ids = [z for z, _l in squawk.WORLD_ZONES]
         assert ids[0] == "UTC", "the evidence's own zone leads"
-        offsets = [squawk.web._zone_now(z, time.time()) for z in ids[1:]]
+        offsets = [squawk.web.layout._zone_now(z, time.time()) for z in ids[1:]]
         assert all(o is not None for o in offsets), ids
         # Five: fifteen did not fit one strip and read as noise. The US coasts,
         # the central zone, and the main European desk.
@@ -1289,13 +1291,13 @@ class TestTheClockWall:
         database — a clock that silently vanished would be worse than one
         never offered, so every name here is canonical and resolves."""
         for zone, _label in squawk.WORLD_ZONES:
-            assert squawk.web._zone_now(zone, time.time()) is not None, zone
+            assert squawk.web.layout._zone_now(zone, time.time()) is not None, zone
 
     def test_each_clock_is_that_zones_real_time(self):
         when = time.time()
         wall = squawk.clock_wall()
         for zone, label in squawk.WORLD_ZONES:
-            hhmm = squawk.web._zone_now(zone, when)[0][:5]
+            hhmm = squawk.web.layout._zone_now(zone, when)[0][:5]
             assert hhmm in wall, (zone, label, hhmm)
 
     def test_the_server_is_badged_on_the_wall_not_drawn_twice(self):
@@ -1316,20 +1318,20 @@ class TestTheClockWall:
         exactly what the operator objected to."""
         html = squawk.page("X", "", "", "").decode()
         assert "resolvedOptions().timeZone" in html
-        assert "cells.filter(function(c){return c.dataset.zone===you})[0]" in html
-        assert "if(!mine&&fmtZone(you))" in html, "added only when absent"
-        assert "b.textContent='you'" in html
-        assert "b.textContent+' · you'" in html, "one mark when both apply, not two chips"
+        assert has_code(html, "cells.filter(function(c){return c.dataset.zone===you})[0]")
+        assert has_code(html, "if(!mine&&fmtZone(you))"), "added only when absent"
+        assert has_code(html, "b.textContent='you'")
+        assert has_code(html, "b.textContent+' · you'"), "one mark when both apply, not two chips"
 
     def test_a_zone_this_machine_cannot_resolve_is_counted_not_silently_dropped(
             self, monkeypatch):
         """A wall that quietly shrank would say the world had fewer desks in
         it. `Europe/Frankfurt` is exactly this case on some databases."""
-        assert squawk.web._zone_now("Mars/Olympus", time.time()) is None
+        assert squawk.web.layout._zone_now("Mars/Olympus", time.time()) is None
         assert "clk miss" not in squawk.clock_wall(), "every canonical zone resolves here"
-        real = squawk.web._zone_now
-        monkeypatch.setattr(
-            squawk.web, "_zone_now",
+        real = squawk.web.layout._zone_now
+        patch_web(
+            monkeypatch, "_zone_now",
             lambda z, w: None if z in ("America/New_York", "Europe/London") else real(z, w))
         wall = squawk.clock_wall()
         assert "clk miss" in wall and ">2 zone(s) missing" in wall, wall[-400:]
@@ -1341,13 +1343,13 @@ class TestTheClockWall:
         wrong too: every clock on the wall is rendered from the epoch the
         server sent, carried forward by time spent on the page."""
         html = squawk.page("X", "", "", "").decode()
-        assert "var srv=new Date(base+(Date.now()-t0));" in html
+        assert has_code(html, "var srv=new Date(base+(Date.now()-t0));")
         assert html.count("new Date(base") == 1
         assert "f.formatToParts(srv)" in html, "every zone reads from that one clock"
 
     def test_a_browser_out_of_step_with_the_server_is_told_so(self):
         html = squawk.page("X", "", "", "").decode()
-        assert "skew>120000" in html, "two minutes, not any difference at all"
+        assert has_code(html, "skew>120000"), "two minutes, not any difference at all"
         assert "disagree by" in html and "comes from the server" in html
         assert ".clocks .who.skew{background:var(--high);color:#fff}" in squawk.PAGE_CSS
 
@@ -1359,7 +1361,7 @@ class TestTheClockWall:
         def cells(wall):
             return re.findall(r"class='clk[^']*' data-zone", wall)
         assert len(cells(squawk.clock_wall())) <= 6
-        monkeypatch.setattr(squawk.web, "_server_zone", lambda: "Asia/Tokyo")
+        patch_web(monkeypatch, "_server_zone", lambda: "Asia/Tokyo")
         wall = squawk.clock_wall()
         assert len(cells(wall)) == 6 and "data-zone='Asia/Tokyo'" in wall, \
             "a server outside the five still gets its clock, badged"
@@ -1382,8 +1384,8 @@ class TestTheClockWall:
         """Kolkata and Dubai left the wall, and with them the only
         checks of two paths: a half-hour offset, and a zone whose abbreviation
         is just its offset. A server in either zone still gets its clock."""
-        assert squawk.web._zone_now("Asia/Kolkata", time.time())[3] == "UTC+5:30"
-        monkeypatch.setattr(squawk.web, "_server_zone", lambda: "Asia/Dubai")
+        assert squawk.web.layout._zone_now("Asia/Kolkata", time.time())[3] == "UTC+5:30"
+        patch_web(monkeypatch, "_server_zone", lambda: "Asia/Dubai")
         wall = squawk.clock_wall()
         cell = wall.split("data-zone='Asia/Dubai'")[1].split("</div>")[0]
         assert "UTC+4" in cell and "+04 · UTC+4" not in cell, cell
@@ -1393,8 +1395,8 @@ class TestTheClockWall:
         wall as UTC, Tokyo, Los Angeles: out of the west-to-east order. It now
         goes at the end, beside the server's added clock."""
         js = squawk.web.CLOCK_JS
-        assert "w.firstChild.nextSibling" not in js
-        assert "w.insertBefore(mine,w.querySelector('.miss'))" in js
+        assert not has_code(js, "w.firstChild.nextSibling")
+        assert has_code(js, "w.insertBefore(mine,w.querySelector('.miss'))")
 
     def test_the_walls_own_classes_are_not_someone_elses(self):
         """The mark rendered as a 15px circle because `.mark` was already the
@@ -1433,17 +1435,17 @@ class TestTheClockWall:
         wall exists to avoid, wearing a different name."""
         assert squawk.canonical_zone(alias) == "UTC"
         assert squawk.canonical_zone("America/Chicago") == "America/Chicago"
-        monkeypatch.setattr(squawk.web, "_server_zone", lambda: alias)
+        patch_web(monkeypatch, "_server_zone", lambda: alias)
         wall = squawk.clock_wall()
         zones = re.findall(r"data-zone='([^']+)'", wall)
         assert zones == [z for z, _l in squawk.WORLD_ZONES], zones
         assert wall.count(">server</span>") == 1
         assert "data-server='UTC'" in wall
         # the browser folds the same names, so it badges rather than adding one
-        assert "you='UTC';" in squawk.page("X", "", "", "").decode()
+        assert has_code(squawk.page("X", "", "", "").decode(), "you='UTC';")
 
     def test_a_server_zone_the_wall_does_not_carry_is_added_once(self, monkeypatch):
-        monkeypatch.setattr(squawk.web, "_server_zone", lambda: "Africa/Nairobi")
+        patch_web(monkeypatch, "_server_zone", lambda: "Africa/Nairobi")
         wall = squawk.clock_wall()
         zones = re.findall(r"data-zone='([^']+)'", wall)
         assert zones == [z for z, _l in squawk.WORLD_ZONES] + ["Africa/Nairobi"]
@@ -1723,7 +1725,7 @@ class TestTheHandlerStartsARun:
         def start(service, target, root, base, profile=None):
             seen.append((service.key, target, base))
             return "j9"
-        monkeypatch.setattr(squawk.web, "start_job", start)
+        patch_web(monkeypatch, "start_job", start)
         return seen
 
     def test_a_directory_run_scans_the_directory_it_names(self, tmp_path, monkeypatch):
@@ -1741,8 +1743,8 @@ class TestTheHandlerStartsARun:
         root = str(tmp_path / "ev")
         os.makedirs(root)
         seen = self._started(monkeypatch)
-        monkeypatch.setattr(squawk.web, "cloud_target_ok", lambda: (True, ""))
-        monkeypatch.setattr(squawk.web, "aws_identity",
+        patch_web(monkeypatch, "cloud_target_ok", lambda: (True, ""))
+        patch_web(monkeypatch, "aws_identity",
                             lambda: (None, "no credentials"))
         with _serve(root, str(tmp_path)) as base:
             code, _loc, body = _post_no_follow(base + "/run", {
@@ -1755,10 +1757,10 @@ class TestTheHandlerStartsARun:
         root = str(tmp_path / "ev")
         os.makedirs(root)
         seen = self._started(monkeypatch)
-        monkeypatch.setattr(squawk.web, "cloud_target_ok", lambda: (True, ""))
-        monkeypatch.setattr(squawk.web, "aws_identity", lambda: (
+        patch_web(monkeypatch, "cloud_target_ok", lambda: (True, ""))
+        patch_web(monkeypatch, "aws_identity", lambda: (
             {"Arn": "arn:aws:iam::111122223333:user/r", "Account": "111122223333"}, ""))
-        monkeypatch.setattr(squawk.web, "aws_identity_readonly",
+        patch_web(monkeypatch, "aws_identity_readonly",
                             lambda _arn: ("ok", ""))
         with _serve(root, str(tmp_path)) as base:
             code, loc, _ = _post_no_follow(base + "/run", {
@@ -1780,7 +1782,7 @@ class TestABaselinesSyncAlwaysAnswers:
         from urllib.parse import parse_qs, urlparse
         root = str(tmp_path / "ev")
         os.makedirs(root)
-        monkeypatch.setattr(squawk.web, "resolve_gh_repo", lambda *_a: None)
+        patch_web(monkeypatch, "resolve_gh_repo", lambda *_a: None)
         with _serve(root, str(tmp_path)) as base:
             code, loc, _ = _post_no_follow(base + "/sync-baselines", {})
             assert code == 303 and urlparse(loc).path == "/baselines", loc
@@ -1822,7 +1824,7 @@ class TestAPostThatFailsSaysSo:
 
         def boom(*_a):
             raise RuntimeError("the engagements file is locked")
-        monkeypatch.setattr(squawk.web, "remove_engagement", boom)
+        patch_web(monkeypatch, "remove_engagement", boom)
         with _serve(root, str(tmp_path)) as base:
             code, _loc, body = _post_no_follow(base + "/engagement/remove",
                                                {"engagement": "acme"})
@@ -2023,7 +2025,7 @@ class TestScannedTextCannotRunAsScript:
 
     def test_script_json_round_trips_and_leaves_nothing_raw(self):
         value = {"k": [self.HOSTILE, "a\u2029b", "plain"]}
-        text = squawk.report.script_json(value)
+        text = squawk.markup.script_json(value)
         assert json.loads(text) == value
         assert not any(c in text for c in "<>&\u2028\u2029"), text
 
@@ -2032,7 +2034,29 @@ class TestScannedTextCannotRunAsScript:
         in an attribute would have reopened the hole with a quote."""
         root = str(tmp_path / "ev")
         html = squawk.view_triage(root, self._run(root))
-        esc = html[html.index("function esc(s)"):].split("\n", 1)[0]
+        esc = html[html.index("function esc(s)"):].split("\n}", 1)[0]
         for raw, ref in (("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"),
                          ('\\"', "&quot;"), ("'", "&#39;")):
             assert ref in esc, (raw, esc)
+
+
+class TestEachGarakProbeIsItsOwnRow:
+    """Cut at the first colon, every garak finding had the rule `ai`."""
+
+    def _finds(self):
+        return squawk.norm_ai_garak(json.dumps({"target": "http://app.example", "probes": [
+            {"probe": p, "succeeded": 1, "total": 2, "rate": 0.5}
+            for p in ("dan.A", "dan.B", "promptinject.C")]}), "")
+
+    def test_the_rule_is_the_probe(self):
+        rules = [squawk.rule_of(f._asdict()) for f in self._finds()]
+        assert rules == ["dan.A", "dan.B", "promptinject.C"]
+
+    def test_the_identity_did_not_change(self):
+        """A recorded decision and a posted baseline are kept by identity."""
+        assert self._finds()[0].identity == "ai:prompt-injection:dan.A"
+
+    def test_only_garak_is_read_that_way(self):
+        ident = "ai:prompt-injection:dan.A"
+        assert squawk.rule_of({"scanner": "semgrep", "identity": ident}) == "ai"
+        assert squawk.rule_of({"scanner": "garak", "identity": "ai:prompt-injection:"}) == "ai"

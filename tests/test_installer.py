@@ -589,6 +589,42 @@ class TestTheZipappTellsTheTruthAboutExitCodes:
         assert "sys.exit(main())" in entry, entry
         assert "squawk.cli.main()" not in entry, "zipapp's own entry drops the code"
 
+    def test_it_carries_every_module_and_static_file(self, tmp_path):
+        """The archive is the package as it is in the checkout, byte for byte.
+        A stylesheet left out would stop the one-file app from starting."""
+        import zipfile
+        here = os.path.dirname(ENTRY)
+        with zipfile.ZipFile(self._build(tmp_path)) as z:
+            packed = {n: z.read(n) for n in z.namelist()}
+        checked = []
+        for base, _dirs, names in os.walk(os.path.join(here, "squawk")):
+            for name in names:
+                if name.endswith(".pyc"):
+                    continue
+                path = os.path.join(base, name)
+                member = os.path.relpath(path, here).replace(os.sep, "/")
+                with open(path, "rb") as fh:
+                    assert packed.get(member) == fh.read(), member
+                checked.append(member)
+        assert "squawk/static/page.css" in checked and "squawk/web/server.py" in checked
+
+
+class TestAnInstalledPackageIsWhole:
+    def test_pyproject_names_every_package_and_the_static_files(self):
+        """`pip install` copies only what pyproject.toml names. A package or a
+        static file it does not name is missing from the installed app, and
+        nothing run from a checkout would show it."""
+        here = os.path.dirname(ENTRY)
+        with open(os.path.join(here, "pyproject.toml"), encoding="utf-8") as fh:
+            text = fh.read()
+        named = re.findall(r'"([^"]+)"', re.search(
+            r"^packages = \[(.*?)\]", text, re.M | re.S).group(1))
+        real = [os.path.relpath(base, here).replace(os.sep, ".")
+                for base, _dirs, names in os.walk(os.path.join(here, "squawk"))
+                if "__init__.py" in names]
+        assert sorted(named) == sorted(real)
+        assert re.search(r'^squawk = \["static/\*"\]$', text, re.M), text
+
 
 class TestEveryBuildSaysWhichCommit:
     """A UI running the 0.14.1 release and a CLI running main three PRs later
@@ -928,6 +964,8 @@ class TestTheToolbenchIsPinned:
     # A new scanner fails the test below until it is a PINS row or a line here.
     NOT_PINNED: ClassVar[Dict[str, str]] = {
         "nmap": "the OS package: raw-socket scans need the capabilities it sets",
+        "promptfoo": "a Node program, and nothing else here needs Node; docs/SETUP.md "
+                     "gives the version ai-cases was measured against",
         "awscli": "installed and configured by whoever holds the AWS credentials",
     }
 

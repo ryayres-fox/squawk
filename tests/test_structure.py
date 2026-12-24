@@ -13,15 +13,22 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import squawk
 
+from support import package_files, web_sources
+
 
 class TestPackageShape:
     """The split's guarantees, enforced rather than described: the layering is
     acyclic and matches the README, every module re-exports all it defines, and
     the version is stated once."""
 
-    ORDER = ("proc", "core", "probes", "scanners", "stages", "evidence", "decisions", "analysis",
-             "engine", "feeds", "installer", "baselines", "engagements", "checklist",
-             "retention", "report", "runtime", "sarif", "web", "service", "cli", "api")
+    ORDER = ("proc", "core", "markup", "relay", "probes", "ai_cases", "scanners", "stages",
+             "evidence",
+             "decisions", "analysis", "engine", "feeds", "installer", "baselines", "engagements",
+             "checklist", "retention", "report", "runtime", "sarif", "web.layout", "web.parts",
+             "web.overview", "web.scan", "web.job", "web.findings", "web.assets", "web.history",
+             "web.compare", "web.priority", "web.intel", "web.intel_feed", "web.estate",
+             "web.cloud_parts", "web.cloud_panels", "web.cloud", "web.checklist", "web.triage",
+             "web.reports", "web.baselines", "web.server", "web", "service", "cli", "api")
 
     # The one place the layering bends, documented at `scanners.norm_cloudinv`:
     # the cloud rules live in `analysis`, which imports `scanners`, so each cloud
@@ -37,16 +44,24 @@ class TestPackageShape:
     def _pkg(self):
         return os.path.dirname(os.path.abspath(squawk.__file__))
 
-    @staticmethod
-    def _squawk_imports(src):
+    @classmethod
+    def _squawk_imports(cls, src, package=""):
         """Every import of a squawk module in `src`, at ANY depth, as
         `(line, dep, function)`: `function` is the enclosing def's name, or
         `None` at module level. Reads `from squawk.X import`, `from squawk
         import X`, `import squawk.X` and relative `from .X import` / `from .
-        import X`. A text match sees only the first form at column 0, which let
-        nine function-level back-imports pass."""
+        import X`; `package` is the subpackage `src` sits in, which a relative
+        import starts from. A text match sees only the first form at column 0,
+        which let nine function-level back-imports pass."""
         import ast
         found = []
+
+        def module(dotted):
+            """The longest module `dotted` names: `web.scan` is its own layer,
+            and `web.view_scan` is an import from `web`."""
+            parts = dotted.split(".")
+            return next((".".join(parts[:n]) for n in range(len(parts), 0, -1)
+                         if ".".join(parts[:n]) in cls.ORDER), parts[0])
 
         def visit(node, fn):
             for child in ast.iter_child_nodes(node):
@@ -56,14 +71,18 @@ class TestPackageShape:
                 deps = []
                 if isinstance(child, ast.ImportFrom):
                     mod = child.module or ""
-                    if child.level and mod:          # from .X import y
-                        deps = [mod.split(".")[0]]
-                    elif child.level or mod == "squawk":   # from . / squawk import X
-                        deps = [a.name for a in child.names]
-                    elif mod.startswith("squawk."):
-                        deps = [mod.split(".")[1]]
+                    base = None
+                    if child.level:                  # from . / .X / ..X import y
+                        up = package.split(".") if package else []
+                        up = up[:len(up) - child.level + 1]
+                        base = ".".join([*up, *([mod] if mod else [])])
+                    elif mod.split(".")[0] == "squawk":
+                        base = mod[len("squawk."):]
+                    if base is not None:
+                        deps = sorted({module((base + "." if base else "") + a.name)
+                                       for a in child.names})
                 elif isinstance(child, ast.Import):
-                    deps = [a.name.split(".")[1] for a in child.names
+                    deps = [module(a.name[len("squawk."):]) for a in child.names
                             if a.name.startswith("squawk.")]
                 found.extend((child.lineno, d, fn) for d in deps)
                 visit(child, inner)
@@ -90,16 +109,28 @@ class TestPackageShape:
             (1, "core", None), (2, "web", None), (3, "cli", None),
             (4, "service", None), (5, "report", None), (7, "analysis", "f"),
             (9, "engine", "f"), (12, "sarif", "g")]
+        # The same from inside `web/`, where each file is a layer of its own.
+        src = ("from squawk.web.layout import page, E\n"
+               "from squawk.web import scan, view_job\n"
+               "import squawk.web.server as s\n"
+               "from .parts import x\n"
+               "from . import cloud\n"
+               "from ..core import y\n")
+        assert sorted(self._squawk_imports(src, "web")) == [
+            (1, "web.layout", None), (2, "web", None), (2, "web.scan", None),
+            (3, "web.server", None), (4, "web.parts", None), (5, "web.cloud", None),
+            (6, "core", None)]
 
     def test_every_module_imports_only_from_earlier_layers(self):
-        pkg = self._pkg()
-        mods = sorted(f[:-3] for f in os.listdir(pkg)
-                      if f.endswith(".py") and not f.startswith("__"))
+        files = package_files()
+        mods = sorted(m for m in files if not m.startswith("__"))
         assert mods == sorted(self.ORDER), "a module was added or removed: update ORDER"
         used, bad = set(), []
         for m in self.ORDER:
-            src = open(os.path.join(pkg, m + ".py"), encoding="utf-8").read()
-            for line, dep, fn in self._squawk_imports(src):
+            with open(files[m], encoding="utf-8") as fh:
+                src = fh.read()
+            package = "web" if m.split(".")[0] == "web" else ""
+            for line, dep, fn in self._squawk_imports(src, package):
                 assert dep in self.ORDER, "%s:%d imports squawk.%s, not a module" % (
                     m, line, dep)
                 if self.ORDER.index(dep) < self.ORDER.index(m):
@@ -223,11 +254,10 @@ class TestPackageShape:
         function, with its reason. This used to read `core.py` only, and three
         modules ran a program directly."""
         found, used = [], set()
-        for name in sorted(os.listdir(self._pkg())):
-            module = name[:-3]
-            if not name.endswith(".py") or module == "proc":
+        for module, path in package_files().items():
+            if module == "proc":
                 continue
-            with open(os.path.join(self._pkg(), name), encoding="utf-8") as fh:
+            with open(path, encoding="utf-8") as fh:
                 for line, what, fn in self._process_io(fh.read()):
                     if (module, fn) in self.PROCESS_EXCEPTIONS:
                         used.add((module, fn))
@@ -284,18 +314,18 @@ class TestPackageShape:
     def test_no_module_loads_code_by_a_name_built_at_run_time(self):
         """So the layer and process tests see every import there is."""
         found = []
-        for name in sorted(os.listdir(self._pkg())):
-            if name.endswith(".py"):
-                with open(os.path.join(self._pkg(), name), encoding="utf-8") as fh:
-                    found += ["%s:%d %s" % (name, line, what)
-                              for line, what in self._dynamic_code(fh.read())]
+        for name, path in package_files().items():
+            with open(path, encoding="utf-8") as fh:
+                found += ["%s:%d %s" % (name, line, what)
+                          for line, what in self._dynamic_code(fh.read())]
         assert found == [], found
 
     @staticmethod
     def _module_patches(src):
         """Each `<x>.setattr(squawk.<module>, "<name>", ...)` in `src`, as
-        `(line, module, name)`. A nested target (`squawk.proc.subprocess`) is a
-        standard-library module, patched for every caller, and is not listed."""
+        `(line, module, name)`, a module in `web/` as `web.<module>`. Any other
+        nested target (`squawk.proc.subprocess`) is a standard-library module,
+        patched for every caller, and is not listed."""
         import ast
         found = []
         for node in ast.walk(ast.parse(src)):
@@ -303,10 +333,11 @@ class TestPackageShape:
                     and node.func.attr == "setattr" and len(node.args) >= 2):
                 continue
             target, name = node.args[0], node.args[1]
-            if (isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name)
-                    and target.value.id == "squawk" and isinstance(name, ast.Constant)
+            head, _, module = ast.unparse(target).partition(".")
+            if (head == "squawk" and (module.count(".") == 0 or module.startswith("web."))
+                    and module and isinstance(name, ast.Constant)
                     and isinstance(name.value, str)):
-                found.append((node.lineno, target.attr, name.value))
+                found.append((node.lineno, module, name.value))
         return sorted(found)
 
     @staticmethod
@@ -319,8 +350,10 @@ class TestPackageShape:
         src = ("def t(monkeypatch):\n"
                "    monkeypatch.setattr(squawk.engine, \"run_cmd\", f)\n"
                "    monkeypatch.setattr(squawk.proc.subprocess, \"run\", f)\n"
-               "    mp.setattr(squawk.core, \"tool_path\", lambda b: b)\n")
-        assert self._module_patches(src) == [(2, "engine", "run_cmd"), (4, "core", "tool_path")]
+               "    mp.setattr(squawk.core, \"tool_path\", lambda b: b)\n"
+               "    mp.setattr(squawk.web.scan, \"list_runs\", f)\n")
+        assert self._module_patches(src) == [
+            (2, "engine", "run_cmd"), (4, "core", "tool_path"), (5, "web.scan", "list_runs")]
         assert self._names_read("import x\ny = run_cmd(1)\n") == {"run_cmd"}
 
     def test_every_patch_lands_where_the_name_is_read(self):
@@ -331,7 +364,7 @@ class TestPackageShape:
         machine with the tool installed it can still pass. The process code
         moved to `proc`; every patch must reach code that reads it."""
         tests = os.path.dirname(os.path.abspath(__file__))
-        reads, silent = {}, []
+        reads, silent, files = {}, [], package_files()
         for f in sorted(os.listdir(tests)):
             if not f.endswith(".py"):
                 continue
@@ -339,7 +372,7 @@ class TestPackageShape:
                 patches = self._module_patches(fh.read())
             for line, mod, name in patches:
                 if mod not in reads:
-                    with open(os.path.join(self._pkg(), mod + ".py"), encoding="utf-8") as fh:
+                    with open(files[mod], encoding="utf-8") as fh:
                         reads[mod] = self._names_read(fh.read())
                 if name not in reads[mod]:
                     silent.append("%s:%d patches squawk.%s.%s, which squawk.%s never reads"
@@ -354,11 +387,12 @@ class TestPackageShape:
         `squawk`, which is how the tests came to depend on 28 of them."""
         import ast
         import importlib
+        files = package_files()
         for m in self.ORDER:
-            if m == "api":
-                continue        # it defines nothing; see the api tests below
-            path = os.path.join(self._pkg(), m + ".py")
-            tree = ast.parse(open(path, encoding="utf-8").read())
+            if m in ("api", "web"):
+                continue        # they define nothing; see the tests below
+            with open(files[m], encoding="utf-8") as fh:
+                tree = ast.parse(fh.read())
             defined = set()
             for n in tree.body:
                 if isinstance(n, (ast.FunctionDef, ast.ClassDef)):
@@ -371,6 +405,26 @@ class TestPackageShape:
             exported = set(importlib.import_module("squawk." + m).__all__)
             assert exported == public, "%s: __all__ drifted: %s" % (
                 m, sorted(exported ^ public))
+
+    def test_the_web_package_exports_what_its_modules_do(self):
+        """`squawk.web` names every public name of the modules in `web/`, and
+        nothing else, so a new page is reachable without a second list."""
+        import importlib
+        mods = [importlib.import_module("squawk." + m)
+                for m in self.ORDER if m.startswith("web.")]
+        assert sorted(squawk.web.__all__) == sorted(n for m in mods for n in m.__all__)
+        for m in mods:
+            for n in m.__all__:
+                assert getattr(squawk.web, n) is getattr(m, n), n
+
+    # `web.py` reached 6,898 lines before it was split. The larger modules
+    # outside `web/` are not held to this yet.
+    WEB_FILE_LIMIT = 1500
+
+    def test_no_file_of_the_web_ui_grows_past_the_limit(self):
+        long = {name: src.count("\n") for name, src in web_sources().items()
+                if src.count("\n") > self.WEB_FILE_LIMIT}
+        assert not long, "over %d lines, split it: %s" % (self.WEB_FILE_LIMIT, long)
 
     def _outside_uses(self):
         """{name: [file, ...]} for each public package name used by code
@@ -426,9 +480,9 @@ class TestPackageShape:
         name must be listed and be one object."""
         import importlib
         owners = {}
-        for name in sorted(os.listdir(self._pkg())):
-            if name.endswith(".py") and name not in ("__init__.py", "__main__.py", "api.py"):
-                mod = importlib.import_module("squawk." + name[:-3])
+        for name in package_files():
+            if name not in ("__init__", "__main__", "api", "web"):
+                mod = importlib.import_module("squawk." + name)
                 for public in getattr(mod, "__all__", ()):
                     owners.setdefault(public, []).append(mod)
         twice = {n: [m.__name__ for m in ms] for n, ms in owners.items()
@@ -600,11 +654,9 @@ class TestEveryCommandForSquawkComesFromOnePlace:
 
     def test_no_command_for_squawk_is_spelled_by_hand(self):
         found = []
-        pkg = os.path.join(self.ROOT, "squawk")
-        for name in sorted(os.listdir(pkg)):
-            if name.endswith(".py"):
-                with open(os.path.join(pkg, name), encoding="utf-8") as fh:
-                    found += ["squawk/%s:%d" % (name, n) for n in self._spelled(fh.read())]
+        for name, path in package_files().items():
+            with open(path, encoding="utf-8") as fh:
+                found += ["squawk.%s:%d" % (name, n) for n in self._spelled(fh.read())]
         # install-tools.sh ships with the app and prints a next step too.
         with open(os.path.join(self.ROOT, "install-tools.sh"), encoding="utf-8") as fh:
             found += ["install-tools.sh:%d" % n for n in self._spelled_in_shell(fh.read())]
@@ -664,6 +716,135 @@ class TestEverySecuritySuppressionSaysWhy:
         assert found == [], "a security noqa with no reason beside it: %s" % found
 
 
+class TestEveryPageEscapesTheSameWay:
+    """`squawk.markup` holds the two escapers: `E` for text and attributes,
+    `script_json` for data in a `<script>` block. A second way to do either is
+    a page whose escaping nobody reviewed with the rest."""
+
+    # The functions of the page modules that write JSON as a response of its
+    # own, never into a page.
+    JSON_RESPONSES = frozenset({("web.server", "_healthz"), ("web.server", "reply")})
+
+    @staticmethod
+    def _own_means(src):
+        """`(line, function, what)` for each HTML escape or JSON dump in `src`
+        that does not go through `markup`: the stdlib escapers under any
+        import spelling, a `<` replaced by hand, and `json.dumps`. Turning
+        `&lt;` back into `<`, as the scanner readers do, is the other way."""
+        import ast
+        escapers = {("html", "escape"), ("cgi", "escape"),
+                    ("xml.sax.saxutils", "escape"), ("xml.sax.saxutils", "quoteattr"),
+                    ("json", "dumps")}
+        tree, names, found = ast.parse(src), {}, []
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Import):
+                for a in n.names:
+                    names[a.asname or a.name] = a.name
+            elif isinstance(n, ast.ImportFrom):
+                for a in n.names:
+                    names[a.asname or a.name] = "%s.%s" % (n.module, a.name)
+
+        def text(n):
+            return n.value if isinstance(n, ast.Constant) else None
+
+        pairs = []      # (from, to) in `.replace(a, b)`, `(a, b)` and `{a: b}`
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "replace":
+                pairs.append(n.args[:2])
+            elif isinstance(n, (ast.Tuple, ast.List)):
+                pairs.append(n.elts)
+            elif isinstance(n, ast.Dict):
+                pairs.extend((k, n.values[i]) for i, k in enumerate(n.keys))
+        by_hand = {id(p[1]) for p in pairs
+                   if len(p) == 2 and text(p[0]) == "<" and text(p[1]) == "&lt;"}
+
+        def visit(node, fn):
+            for child in ast.iter_child_nodes(node):
+                inner = child.name if isinstance(child, ast.FunctionDef) else fn
+                if isinstance(child, (ast.Attribute, ast.Name)):
+                    head, _, rest = ast.unparse(child).partition(".")
+                    full = names.get(ast.unparse(child)) or ".".join(
+                        p for p in (names.get(head, head), rest) if p)
+                    if tuple(full.rpartition(".")[::2]) in escapers:
+                        found.append((child.lineno, fn, full))
+                elif id(child) in by_hand:
+                    found.append((child.lineno, fn, "&lt; by hand"))
+                visit(child, inner)
+
+        visit(tree, None)
+        return found
+
+    def test_the_walk_sees_each_spelling(self):
+        for src, what in (
+                ("import html\ndef f(s): return html.escape(s)", "html.escape"),
+                ("import html as h\nE = h.escape", "html.escape"),
+                ("from html import escape as e\ndef f(s): return e(s)", "html.escape"),
+                ("from xml.sax import saxutils\nx = saxutils.quoteattr('a')",
+                 "xml.sax.saxutils.quoteattr"),
+                ("def f(s): return s.replace('<', '&lt;')", "&lt; by hand"),
+                ("T = {'<': '&lt;'}", "&lt; by hand"),
+                ("for a, b in (('<', '&lt;'),): pass", "&lt; by hand"),
+                ("import json\ndef f(s): return '<script>' + json.dumps(s)", "json.dumps")):
+            assert [w for _, _, w in self._own_means(src)] == [what], src
+        for src in ("import html\nx = html.unescape('&lt;b')",
+                    "x = 'a'.replace('&lt;', '<')",
+                    "for a, b in (('&lt;', '<'),): pass"):
+            assert self._own_means(src) == [], src
+
+    def test_no_module_escapes_html_but_markup(self):
+        seen, wrong = set(), []
+        for mod, path in package_files().items():
+            if mod == "markup":
+                continue
+            with open(path, encoding="utf-8") as fh:
+                for line, fn, what in self._own_means(fh.read()):
+                    if what == "json.dumps":
+                        if mod.split(".")[0] not in ("web", "report"):
+                            continue        # evidence and ledgers, not pages
+                        if (mod, fn) in self.JSON_RESPONSES:
+                            seen.add((mod, fn))
+                            continue
+                    wrong.append("%s:%d %s in %s" % (mod, line, what, fn))
+        assert not wrong, "escape through squawk.markup: %s" % wrong
+        assert seen == self.JSON_RESPONSES, "stale: %s" % sorted(self.JSON_RESPONSES - seen)
+
+
+class TestStylesAndScriptsAreFiles:
+    """The web UI's styles and scripts are files in `squawk/static/`, written
+    into each page by `markup.static_text`."""
+
+    STATIC = os.path.join(os.path.dirname(os.path.abspath(squawk.__file__)), "static")
+
+    def test_every_static_file_is_read_and_none_can_end_its_block(self):
+        """A file nothing reads is dead code. `</script>` or `</style>`
+        inside one, even in a comment, would end the block it is written
+        into and print the rest on the page."""
+        src = ""
+        for path in package_files().values():
+            with open(path, encoding="utf-8") as fh:
+                src += fh.read()
+        files = sorted(os.listdir(self.STATIC))
+        assert files and set(files) == set(re.findall(r'static_text\("([^"]+)"\)', src))
+        for name in files:
+            text = squawk.markup.static_text(name).lower()
+            assert text.strip() and "</script" not in text and "</style" not in text, name
+
+    def test_a_build_without_a_file_does_not_start(self):
+        with pytest.raises(FileNotFoundError):
+            squawk.markup.static_text("absent.css")
+
+    def test_no_page_script_is_written_in_python(self):
+        """Statements in a Python string are not linted, coloured or read as
+        what they are. The pages write the tags, and the one line of data the
+        triage script reads."""
+        script = re.compile(r"\bfunction\s*\w*\([^)]*\)\s*\{|getElementById|addEventListener")
+        inline = ["%s:%d" % (name, n.lineno) for name, src in web_sources().items()
+                  for n in ast.walk(ast.parse(src))
+                  if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                  and script.search(n.value)]
+        assert not inline, "a script written in Python: %s: put it in static/" % inline
+
+
 class TestFunctionLength:
     """No function grows past about 80 lines; a change that would take one
     there extracts a named step instead.
@@ -707,7 +888,6 @@ class TestFunctionLength:
         "probes._federated_reach": 99,
         "probes._project": 86,
         "probes._who_a_condition_names": 125,
-        "probes.ai_garak_probe": 92,
         "probes.aws_analyzer": 89,
         "probes.aws_dataservices": 142,
         "probes.aws_edge": 87,
@@ -724,28 +904,28 @@ class TestFunctionLength:
         "stages._runner_use": 83,
         "stages._scan_workflows": 95,
         "stages.workflow_assets": 128,
-        "web._intel_detail": 139,
-        "web._technique_section": 95,
-        "web.cloud_analyzer_panel": 116,
-        "web.cloud_change_panel": 96,
-        "web.cloud_edge_panel": 91,
-        "web.cloud_estate_banner": 87,
-        "web.cloud_iam_panel": 91,
-        "web.coverage_panel": 107,
-        "web.view_assets": 164,
-        "web.view_checklist": 106,
-        "web.view_cloud": 110,
-        "web.view_compare": 162,
-        "web.view_estate": 171,
-        "web.view_findings": 327,
-        "web._history_runs": 92,
-        "web.view_intel": 96,
-        "web.view_intel_feed": 95,
-        "web.view_job": 93,
-        "web.view_overview": 277,
-        "web.view_priority": 109,
-        "web.view_scan": 181,
-        "web.view_triage": 219,
+        "web.intel._intel_detail": 139,
+        "web.intel._technique_section": 95,
+        "web.cloud_panels.cloud_analyzer_panel": 116,
+        "web.cloud_panels.cloud_change_panel": 96,
+        "web.cloud_panels.cloud_edge_panel": 91,
+        "web.cloud_panels.cloud_estate_banner": 87,
+        "web.cloud_panels.cloud_iam_panel": 91,
+        "web.parts.coverage_panel": 107,
+        "web.assets.view_assets": 164,
+        "web.checklist.view_checklist": 106,
+        "web.cloud.view_cloud": 110,
+        "web.compare.view_compare": 162,
+        "web.estate.view_estate": 171,
+        "web.findings.view_findings": 327,
+        "web.history._history_runs": 92,
+        "web.intel.view_intel": 96,
+        "web.intel_feed.view_intel_feed": 95,
+        "web.job.view_job": 93,
+        "web.overview.view_overview": 277,
+        "web.priority.view_priority": 109,
+        "web.scan.view_scan": 181,
+        "web.triage.view_triage": 219,
     }
 
     @staticmethod
@@ -770,12 +950,10 @@ class TestFunctionLength:
         return out
 
     def _package_lengths(self):
-        pkg = os.path.dirname(os.path.abspath(squawk.__file__))
         out = {}
-        for name in sorted(os.listdir(pkg)):
-            if name.endswith(".py"):
-                with open(os.path.join(pkg, name), encoding="utf-8") as fh:
-                    out.update(self._lengths(fh.read(), name[:-3]))
+        for name, path in package_files().items():
+            with open(path, encoding="utf-8") as fh:
+                out.update(self._lengths(fh.read(), name))
         return out
 
     def test_the_length_walk_names_methods_and_nested_defs(self):
@@ -825,10 +1003,7 @@ class TestEveryEnvironmentNameIsDocumented:
     NOT_ENV = frozenset({"SQUAWK_CODES"})     # the table of alert codes
 
     def _sources(self):
-        pkg = os.path.join(self.ROOT, "squawk")
-        paths = [os.path.join(pkg, n) for n in sorted(os.listdir(pkg))
-                 if n.endswith(".py")]
-        return paths + [os.path.join(self.ROOT, n)
+        return list(package_files().values()) + [os.path.join(self.ROOT, n)
                         for n in ("squawk.py", "squawk-dashboard.py",
                                   "install-tools.sh")]
 
@@ -914,6 +1089,7 @@ class TestEveryEnvironmentNameIsDocumented:
     # listed function that gains one fails too, because its count changes.
     BUILT_NAME_READS: ClassVar[Dict[Tuple[str, str], int]] = {
         ("proc", "env"): 2,              # SQUAWK_/TOWER_ + a literal env() argument
+        ("proc", "promptfoo_child_env"): 1,  # _PROMPTFOO_KEEPS: PATH, HOME and such
         ("decisions", "who"): 2,         # USER, LOGNAME: not Squawk's names
         ("probes", "_authz_headers"): 1,  # AUTHZ_ENV: both names written out
         ("probes", "_webauth_config"): 1,  # recorded as it runs, _webauth_asks

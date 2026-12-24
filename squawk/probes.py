@@ -22,7 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple, Union
 from urllib.parse import urlparse
 
 from squawk.core import (
@@ -49,6 +49,7 @@ from squawk.core import (
     vuln_db_ages,
 )
 from squawk.proc import aws_child_env, env, run_cmd
+from squawk.relay import ForwardRelay
 
 # --------------------------------------------------------------------------- #
 # Target recon — the discovery step. Given a host, find the reachable web apps
@@ -126,7 +127,10 @@ def _tls_field(*urls: str) -> Dict[str, str]:
 
 
 class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
-    """Follow a redirect only to the host the request was aimed at.
+    """Follow a redirect only to the host the request was aimed at. Every
+    request Squawk makes to a target itself goes through it: urllib also sends
+    a request's headers on, so a target answering 302 had `authprobe`'s bearer
+    tokens sent to another host (fixed 2026-12-24).
 
     The scope check (`dast_target_ok`) runs once, on the target typed. urllib
     follows any redirect, so a target answering 302 to another host had
@@ -141,6 +145,10 @@ class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
         if there != here:
             return None
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+#: The most of a redirect's address that is kept.
+LOCATION_LIMIT = 200
 
 
 def _http_probe(url: str, timeout: float = 4.0) -> Optional[dict]:
@@ -172,7 +180,7 @@ def _http_probe(url: str, timeout: float = 4.0) -> Optional[dict]:
             "server": (headers.get("Server", "") if headers else "")[:60],
             "title": title,
             # where a redirect not followed pointed; "" otherwise
-            "location": ((headers.get("Location", "") if headers else "")[:200]
+            "location": ((headers.get("Location", "") if headers else "")[:LOCATION_LIMIT]
                          if 300 <= status < 400 else ""),
             # status plus a hash of the page, so two paths that return the
             # same page can be told from two apps
@@ -415,53 +423,82 @@ def ai_garak_rest_config(target: str, has_key: bool) -> Dict[str, object]:
     }}}
 
 
-def ai_garak_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
-    """Red-team an LLM app with garak, as an external tool. squawk writes a REST
-    config, runs garak's default probe set against the target, reads garak's
-    JSONL report, and returns a per-probe summary. Returns (json, status, detail)
-    so a missing garak or a run that wrote no report is `error`, never a clean
-    empty result.
+class GarakConfigRefused(ValueError):
+    """The garak config cannot be used; nothing has been sent."""
 
-    Coverage before conclusion: garak runs the four families alphabetically and
-    can die partway through (a slow target, a dropped connection), leaving a
-    report with only the families it reached. A run that produced no eval
-    records for every requested family, or that garak exited non-zero on, is a
-    `gap`, not a clean `ok` -- otherwise a cut-off scan reads as a completed one.
-    The payload names which families ran and which did not, for the coverage
-    line and for a reader."""
-    empty = json.dumps({"target": ctx.target, "probes": []}, indent=2)
-    garak = _garak_bin()
-    if not garak:
-        return (empty, "error",
-                "garak not installed -- put it on PATH or set SQUAWK_GARAK_BIN "
-                "(it is an external scanner; squawk does not ship it)")
 
+def _same_place(a: str, b: str) -> bool:
+    """Whether two web addresses are the same host and port."""
+    def place(url: str) -> Tuple[str, int]:
+        parsed = urlparse(url)
+        return ((parsed.hostname or "").lower(),
+                parsed.port or (443 if parsed.scheme.lower() == "https" else 80))
+    return _web_url(a) and _web_url(b) and place(a) == place(b)
+
+
+def _garak_config(target: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """The garak config for this run and its REST generator's settings, which
+    are part of it. SQUAWK_AI_GARAK_CONFIG names one to use in place of
+    Squawk's. Its address has to be on the target's host and port, because the
+    target is the address the live-target rail checked."""
+    path = env("AI_GARAK_CONFIG")
+    if not path:
+        config: Any = ai_garak_rest_config(target, bool(os.environ.get("REST_API_KEY")))
+    else:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                config = json.load(fh)
+        except (OSError, ValueError) as exc:
+            raise GarakConfigRefused("could not read the garak config: %s" % exc) from exc
+    rest = config.get("rest") if isinstance(config, dict) else None
+    settings = rest.get("RestGenerator") if isinstance(rest, dict) else None
+    if not isinstance(settings, dict) or not isinstance(settings.get("uri"), str):
+        raise GarakConfigRefused("the garak config has no rest.RestGenerator.uri")
+    if not _same_place(settings["uri"], target):
+        raise GarakConfigRefused(
+            "the garak config sends to %s, and the target checked is %s"
+            % (urlparse(settings["uri"]).netloc or "no web address", urlparse(target).netloc
+               or target))
+    if settings.get("client_cert"):
+        raise GarakConfigRefused("a garak config with a client certificate is not supported")
+    return config, settings
+
+
+def _run_garak(ctx: "RunContext", garak: str, requested: Tuple[str, ...]
+               ) -> Tuple[int, str, str, List[Tuple[int, str]]]:
+    """Run garak at the target through a relay, because garak follows a redirect
+    to any host. Returns (exit code, error output, report path, the redirects
+    the app answered with)."""
     run_dir = os.path.dirname(ctx.raw_path) or "."
-    cfg_path = os.path.join(run_dir, "garak-rest.json")
-    raw_cfg = env("AI_GARAK_CONFIG")        # a raw garak config overrides the generated one
-    try:
-        if raw_cfg:
-            shutil.copyfile(raw_cfg, cfg_path)
-        else:
-            with open(cfg_path, "w", encoding="utf-8") as fh:
-                json.dump(ai_garak_rest_config(ctx.target,
-                                               bool(os.environ.get("REST_API_KEY"))), fh)
-    except OSError as exc:
-        return (empty, "error", "could not write the garak config: %s" % exc)
-
-    requested = _garak_probes()
+    config, settings = _garak_config(ctx.target)
+    seconds = settings.get("request_timeout")
+    wait = seconds if isinstance(seconds, (int, float)) and seconds > 0 else 60
     prefix = os.path.join(run_dir, "garak")
-    code, _out, err = run_cmd(
-        [garak, "--model_type", "rest", "-G", cfg_path, "--probes",
-         ",".join(requested), "--generations", "1",
-         "--report_prefix", prefix], run_dir, _garak_timeout())
-    report = prefix + ".report.jsonl"
-    if not os.path.isfile(report):
-        lines = (err or "no report written").strip().splitlines()
-        return (empty, "error", "garak wrote no report (rc=%d): %s"
-                % (code, redact_identifiers(lines[-1] if lines else "")[:200]))
+    # garak's own limit is the shorter, so it sees a slow app as it always has.
+    with ForwardRelay(settings["uri"], wait + 30, settings.get("verify_ssl") is not False,
+                      settings.pop("proxies", None)) as relay:
+        settings["uri"] = relay.url
+        cfg_path = os.path.join(run_dir, "garak-rest.json")
+        try:
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                json.dump(config, fh)
+        except OSError as exc:
+            raise GarakConfigRefused("could not write the garak config: %s" % exc) from exc
+        direct = ",".join(filter(None, (os.environ.get("NO_PROXY"), relay.host)))
+        handed = {"NO_PROXY": direct, "no_proxy": direct}
+        if os.environ.get("REST_API_KEY"):
+            handed["REST_API_KEY"] = os.environ["REST_API_KEY"]   # garak alone sends it
+        code, _out, err = run_cmd(
+            [garak, "--model_type", "rest", "-G", cfg_path, "--probes",
+             ",".join(requested), "--generations", "1",
+             "--report_prefix", prefix], run_dir, _garak_timeout(),
+            handed)
+        return code, err, prefix + ".report.jsonl", list(relay.redirects)
 
-    probes_out: List[dict] = []
+
+def _garak_evals(report: str) -> List[dict]:
+    """The eval records in garak's JSONL report, one per probe and detector."""
+    out: List[dict] = []
     with open(report, encoding="utf-8", errors="replace") as fh:
         for line in fh:
             line = line.strip()
@@ -478,33 +515,74 @@ def ai_garak_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
             score = (d.get("hit_at_k") or {}).get("1", {}).get("score")
             rate = float(score) if isinstance(score, (int, float)) else (
                 fails / total if total else 0.0)
-            probes_out.append({
+            out.append({
                 "probe": str(d.get("probe", "")), "detector": str(d.get("detector", "")),
                 "total": total, "succeeded": fails, "resisted": int(d.get("passed") or 0),
+                "unjudged": int(d.get("nones") or 0),
                 "rate": rate, "ci_low": d.get("confidence_lower"),
                 "ci_high": d.get("confidence_upper")})
+    return out
 
+
+def ai_garak_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
+    """Red-team an LLM app with garak, as an external tool. squawk writes a REST
+    config, runs garak's default probe set against the target, reads garak's
+    JSONL report, and returns a per-probe summary. Returns (json, status, detail)
+    so a missing garak or a run that wrote no report is `error`, never a clean
+    empty result.
+
+    Coverage before conclusion: garak runs the four families alphabetically and
+    can die partway through (a slow target, a dropped connection), leaving a
+    report with only the families it reached. A run that produced no eval
+    records for every requested family, that has a probe with no answer garak
+    could judge, that garak exited non-zero on, or whose app answered with a
+    redirect is a `gap`, not a clean `ok` -- otherwise a
+    cut-off scan reads as a completed one. The payload names which families ran
+    and which did not, for the coverage line and for a reader."""
+    empty = json.dumps({"target": ctx.target, "probes": []}, indent=2)
+    garak = _garak_bin()
+    if not garak:
+        return (empty, "error",
+                "garak not installed -- put it on PATH or set SQUAWK_GARAK_BIN "
+                "(it is an external scanner; squawk does not ship it)")
+    requested = _garak_probes()
+    try:
+        code, err, report, redirects = _run_garak(ctx, garak, requested)
+    except GarakConfigRefused as exc:
+        return empty, "error", "%s; nothing was sent" % redact_identifiers(str(exc))
+    moved = ("the app answered HTTP %d, a redirect to %s, which was not followed"
+             % (redirects[0][0], redact_identifiers(redirects[0][1])) if redirects else "")
+    if not os.path.isfile(report):
+        lines = (err or "no report written").strip().splitlines()
+        return (empty, "error", "garak wrote no report (rc=%d): %s" % (
+            code, moved or redact_identifiers(lines[-1] if lines else "")[:200]))
+
+    probes_out = _garak_evals(report)
     requested_families = sorted({p.split(".")[0] for p in requested})
     families_ran = sorted({p["probe"].split(".")[0]
-                           for p in probes_out if p.get("probe")})
+                           for p in probes_out if p.get("probe") and p["total"]})
+    unjudged = sorted({p["probe"] for p in probes_out if not p["total"]})
     missing = [f for f in requested_families if f not in families_ran]
     payload = json.dumps({
         "target": ctx.target, "probes": probes_out,
         "requested": list(requested), "families_ran": families_ran,
-        "families_missing": missing, "garak_rc": code,
+        "families_missing": missing, "probes_unjudged": unjudged, "garak_rc": code,
         "report": os.path.basename(report)}, indent=2)
+    why = [moved] if moved else []
     if not probes_out:
-        return (payload, "gap",
-                "garak ran but its report held no eval records (rc=%d)" % code)
-    if missing or code != 0:
-        why = []
-        if missing:
-            why.append("%d of %d probe families produced no results (%s)"
-                       % (len(missing), len(requested_families), ", ".join(missing)))
-        if code != 0:
-            tail = (err or "").strip().splitlines()
-            why.append("garak exited rc=%d%s" % (code, (": "
-                       + redact_identifiers(tail[-1])[:160]) if tail else ""))
+        why.append("garak ran but its report held no eval records (rc=%d)" % code)
+        return payload, "gap", "; ".join(why)
+    if unjudged:
+        why.append("garak could judge no answer to %s" % ", ".join(unjudged))
+    silent = [f for f in missing if f not in {p.split(".")[0] for p in unjudged}]
+    if silent:
+        why.append("%d of %d probe families produced no results (%s)"
+                   % (len(silent), len(requested_families), ", ".join(silent)))
+    if code != 0:
+        tail = (err or "").strip().splitlines()
+        why.append("garak exited rc=%d%s" % (code, (": "
+                   + redact_identifiers(tail[-1])[:160]) if tail else ""))
+    if why:
         return (payload, "gap", "coverage is partial -- " + "; ".join(why))
     return payload
 
@@ -5076,6 +5154,9 @@ def aws_dataservices(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
 AUTHZ_ENV = ("SQUAWK_AUTHZ_A", "SQUAWK_AUTHZ_B")
 AUTHZ_DEFAULT = ({"X-Tenant-Id": "squawk-authz-a"}, {"X-Tenant-Id": "squawk-authz-b"})
 _AUTHZ_MARKER = "squawk-authz-"
+#: The most of one answer `authprobe` reads. At 8 KB a real API's schema was cut
+#: and called "not JSON", and a marker further down a list was not seen.
+AUTHZ_READ_LIMIT = 8 * 1024 * 1024
 
 
 def _authz_headers() -> Tuple[List[Tuple[str, Dict[str, str]]], bool]:
@@ -5108,10 +5189,12 @@ def _authz_req(method: str, url: str, headers: Optional[dict] = None,
         h["Content-Type"] = "application/json"
     h.update(headers or {})
     req = urllib.request.Request(url, data=data, method=method, headers=h)
-    ctx = ssl._create_unverified_context()
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=ssl._create_unverified_context()),
+        _SameHostRedirect)
     try:
-        resp = urllib.request.urlopen(req, timeout=timeout, context=ctx)
-        return resp.getcode(), resp.read(8192).decode("utf-8", "replace")
+        resp = opener.open(req, timeout=timeout)
+        return resp.getcode(), resp.read(AUTHZ_READ_LIMIT).decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
         return exc.code, (exc.read(2048).decode("utf-8", "replace") if exc.fp else "")
     except (urllib.error.URLError, OSError, ValueError):
@@ -5169,19 +5252,23 @@ def _authz_resources(doc: dict) -> List[dict]:
 
 def _authz_seed(res: dict, doc: dict, identities: List[Tuple[str, dict]], coll_url: str,
                 item_tmpl: str, objects: List[dict],
-                cleanup: List[Tuple[str, dict]]) -> Dict[str, dict]:
+                cleanup: List[Tuple[str, dict]], refused: Set[str]) -> Dict[str, dict]:
     """Create one canary object per identity in a resource's collection.
 
     Returns `{identity: {"id", "marker"}}` for each object the target created
-    and named. Each is appended to `objects` (the report's list) and, where the
-    schema has a delete, its URL to `cleanup`, so the probe removes what it
-    made. A create that fails or returns no id seeds nothing for that
-    identity."""
+    whose id is known: from the answer, or our own marker when the id is a field
+    the caller chooses. Every object created goes in `objects` (the report's
+    list), known id or not, and where the schema has a delete its URL goes in
+    `cleanup`, so the probe removes what it made. A create that fails, or whose
+    id is not known, seeds nothing for that identity, and why goes in
+    `refused`."""
     seeded: Dict[str, dict] = {}
     for name, hdrs in identities:
         marker = _AUTHZ_MARKER + secrets.token_hex(6)
-        code, text = _authz_req("POST", coll_url, hdrs, _authz_body(res["create"], doc, marker))
+        body = _authz_body(res["create"], doc, marker)
+        code, text = _authz_req("POST", coll_url, hdrs, body)
         if code not in (200, 201):
+            refused.add(_authz_unanswered(code) or "HTTP %s" % code)
             continue
         try:
             data = json.loads(text)
@@ -5190,22 +5277,73 @@ def _authz_seed(res: dict, doc: dict, identities: List[Tuple[str, dict]], coll_u
             oid = oid if oid is not None else data.get("id")
         except ValueError:
             oid = None
-        if oid is not None:
-            seeded[name] = {"id": oid, "marker": marker}
-            objects.append({"owner": name, "id": str(oid)})
-            if res.get("delete"):
-                cleanup.append((item_tmpl.replace("{%s}" % res["id_param"], str(oid)), hdrs))
+        # Only an id that is our own marker: a number we filled in could be
+        # someone else's object, and it is deleted afterwards.
+        if oid is None and body.get(res["id_param"]) == marker:
+            oid = marker
+        objects.append({"owner": name, "id": "" if oid is None else str(oid)})
+        if oid is None:
+            refused.add("an answer that does not name the object")
+            continue
+        seeded[name] = {"id": oid, "marker": marker}
+        if res.get("delete"):
+            cleanup.append((item_tmpl.replace("{%s}" % res["id_param"], str(oid)), hdrs))
     return seeded
+
+
+def _authz_unanswered(code: Optional[int]) -> str:
+    """Why a request says nothing about who may read an object, or ""."""
+    if code is None:
+        return "no answer"
+    if 300 <= code < 400:
+        return "HTTP %d, a redirect off the target, not followed" % code
+    return "HTTP %d" % code if code >= 500 else ""
+
+
+def _authz_replay(res: dict, seeded: Dict[str, dict], identities: List[Tuple[str, dict]],
+                  coll_url: str, item_tmpl: str) -> Tuple[int, List[str], List[dict]]:
+    """Read each seeded object, and the list that holds them, as the other
+    identity. Returns how many reads were answered, why each other one was not,
+    and the findings. A read nothing answered is not a read that was refused."""
+    tested = 0
+    unanswered: List[str] = []
+    findings: List[dict] = []
+    for reader, hdrs in identities:
+        for owner, obj in seeded.items():
+            if owner == reader:
+                continue
+            code, text = _authz_req(
+                "GET", item_tmpl.replace("{%s}" % res["id_param"], str(obj["id"])), hdrs)
+            if _authz_unanswered(code):
+                unanswered.append(_authz_unanswered(code))
+                continue
+            tested += 1
+            if code == 200 and obj["marker"] in text:
+                findings.append({"kind": "cross-object-read", "endpoint": "GET " + res["item"],
+                                 "reader": reader, "owner": owner, "status": code})
+    for reader, hdrs in identities if res.get("list") and len(seeded) >= 2 else []:
+        code, text = _authz_req("GET", coll_url, hdrs)
+        if _authz_unanswered(code):
+            unanswered.append(_authz_unanswered(code))
+            continue
+        tested += 1
+        exposed = [n for n, o in seeded.items() if n != reader and o["marker"] in text]
+        if code == 200 and exposed:
+            findings.append({"kind": "cross-object-list",
+                             "endpoint": "GET " + res["collection"],
+                             "reader": reader, "exposed": len(exposed), "status": code})
+    return tested, unanswered, findings
 
 
 def authz_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
     """Test whether an object created under one request identity is readable
     under another: OWASP API1 (BOLA). Reads the OpenAPI schema, seeds a canary
     per identity, replays each read under the other identity, and reports the
-    cross-identity reads. Read-only after seeding; deletes its canaries.
+    cross-identity reads. Read-only after seeding; deletes its canaries, and
+    says how many it could not delete.
 
     Returns JSON {schema, identities, configured, objects, tested, findings} or,
-    with nothing to test, (json, "gap", reason)."""
+    with nothing to test or a read that was not answered, (json, "gap", reason)."""
     target = ctx.target or ""
     base = (target if "://" in target or not target else "http://" + target).rstrip("/")
     why = _scheme_refusal(base)
@@ -5220,7 +5358,9 @@ def authz_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
     try:
         doc = json.loads(text)
     except ValueError:
-        return (empty, "error", "the schema at %s is not JSON" % schema_url)
+        cut = len(text) >= AUTHZ_READ_LIMIT
+        return (empty, "error", "the schema at %s is %s" % (
+            schema_url, "over 8 MB, which is all that is read" if cut else "not JSON"))
     origin = schema_url[:schema_url.rindex("/")] if schema_url.endswith(("openapi.json",)) \
         else "%s://%s" % (urllib.parse.urlparse(base).scheme or "http",
                           urllib.parse.urlparse(base).netloc)
@@ -5232,38 +5372,32 @@ def authz_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
     identities, configured = _authz_headers()
     findings: List[dict] = []
     objects: List[dict] = []
+    unanswered: List[str] = []
+    refused: Set[str] = set()
     tested = 0
     cleanup: List[Tuple[str, dict]] = []
     for res in resources[:10]:
         item_tmpl = origin + res["item"]
         coll_url = origin + res["collection"]
-        seeded = _authz_seed(res, doc, identities, coll_url, item_tmpl, objects, cleanup)
-        for reader, hdrs in identities:
-            for owner, obj in seeded.items():
-                if owner == reader:
-                    continue
-                url = item_tmpl.replace("{%s}" % res["id_param"], str(obj["id"]))
-                code, text = _authz_req("GET", url, hdrs)
-                tested += 1
-                if code == 200 and obj["marker"] in text:
-                    findings.append({
-                        "kind": "cross-object-read", "endpoint": "GET " + res["item"],
-                        "reader": reader, "owner": owner, "status": code})
-        if res.get("list") and len(seeded) >= 2:
-            for reader, hdrs in identities:
-                code, text = _authz_req("GET", coll_url, hdrs)
-                tested += 1
-                exposed = [n for n, o in seeded.items() if n != reader and o["marker"] in text]
-                if code == 200 and exposed:
-                    findings.append({
-                        "kind": "cross-object-list", "endpoint": "GET " + res["collection"],
-                        "reader": reader, "exposed": len(exposed), "status": code})
-    for url, hdrs in cleanup:
-        _authz_req("DELETE", url, hdrs)
-    return json.dumps({"schema": schema_url, "resources": [r["item"] for r in resources],
-                       "identities": [n for n, _ in identities], "configured": configured,
-                       "objects": objects, "tested": tested, "findings": findings,
-                       **_tls_field(base)})
+        seeded = _authz_seed(res, doc, identities, coll_url, item_tmpl, objects, cleanup,
+                             refused)
+        answered, why_not, found = _authz_replay(res, seeded, identities, coll_url, item_tmpl)
+        tested += answered
+        unanswered += why_not
+        findings += found
+    left = len(objects) - sum(1 for url, hdrs in cleanup if _authz_req("DELETE", url, hdrs)[0]
+                              in (200, 202, 204, 404, 410))
+    out = json.dumps({"schema": schema_url, "resources": [r["item"] for r in resources],
+                      "identities": [n for n, _ in identities], "configured": configured,
+                      "objects": objects, "tested": tested, "unanswered": unanswered,
+                      "note": ("no cross-identity read was made: creating the test objects "
+                               "got %s" % ", ".join(sorted(refused)) if refused else ""),
+                      "not_deleted": left, "findings": findings, **_tls_field(base)})
+    if unanswered:
+        return (out, "gap", "%d finding(s); %d of %d cross-identity read(s) not answered (%s)"
+                % (len(findings), len(unanswered), tested + len(unanswered),
+                   ", ".join(sorted(set(unanswered)))))
+    return out
 
 
 #: Authenticated web probe config, all from the environment so no credential
@@ -5357,12 +5491,18 @@ def _webauth_config(base: str = "") -> dict:
     }
 
 
+class _NotTested(Exception):
+    """A login check had nothing it could judge. It is named on the run and is
+    not counted as a check that ran."""
+
+
 def _webauth_opener():
-    """A urllib opener with its own cookie jar, no cert check (test targets)."""
+    """A urllib opener with its own cookie jar, no cert check (test targets),
+    that follows a redirect on the target's host only."""
     jar = http.cookiejar.CookieJar()
     handler = urllib.request.HTTPCookieProcessor(jar)
     https = urllib.request.HTTPSHandler(context=ssl._create_unverified_context())
-    return urllib.request.build_opener(handler, https), jar
+    return urllib.request.build_opener(handler, https, _SameHostRedirect), jar
 
 
 def _webauth_send(opener, url, method="GET", data=None, timeout=8.0, limit=8192):
@@ -5529,7 +5669,7 @@ def _check_login_user_enumeration(sessions, cfg):
     (status or body length) on a wrong password -> username enumeration."""
     anyid = next(iter(cfg["identities"].values()), None)
     if not anyid:
-        return []
+        raise _NotTested("no identity set")
     opener, _ = _webauth_opener()
     good_u = anyid[0]
     s1, b1, _ = _webauth_send(opener, cfg["login"], cfg["method"],
@@ -5539,7 +5679,7 @@ def _check_login_user_enumeration(sessions, cfg):
                               {cfg["user_field"]: "squawk-nouser-x9",
                                cfg["pass_field"]: "squawk-wrong-x9"})
     if s1 is None or s2 is None:
-        return []
+        raise _NotTested("the login did not answer")
     if s1 != s2 or abs(len(b1) - len(b2)) > 16:
         return [{"check": "login-user-enumeration",
                  "detail": "a known and an unknown username give different login "
@@ -5558,7 +5698,8 @@ def _check_unauthenticated_access(sessions, cfg):
     out = []
     authed = next(iter(sessions.values()), None)
     if not authed or not cfg["paths"]:
-        return []
+        raise _NotTested("no SQUAWK_WEBAUTH_PATHS set")
+    judged = 0
     origin = cfg["base"] or cfg["login"]
     origin_host = _webauth_host(origin)
     for path in cfg["paths"]:
@@ -5570,11 +5711,14 @@ def _check_unauthenticated_access(sessions, cfg):
         a_status, a_body, _ = _webauth_send(authed["opener"], url, limit=131072)
         anon, _ = _webauth_opener()
         u_status, u_body, _ = _webauth_send(anon, url, limit=131072)
+        judged += a_status == 200 and u_status is not None
         if a_status == 200 and u_status == 200 and abs(len(a_body) - len(u_body)) <= 16:
             out.append({"check": "unauthenticated-access",
                         "detail": "%s returns the same content with no session as "
                                   "with one (both 200)" % path,
                         "severity": "high", "where": path})
+    if not judged:
+        raise _NotTested("no path in SQUAWK_WEBAUTH_PATHS answered 200 to the session")
     return out
 
 
@@ -5585,7 +5729,8 @@ def _check_header_trust_authz(sessions, cfg):
     control). Needs SQUAWK_WEBAUTH_PATHS; names the exact header that opened it."""
     out = []
     if not cfg["paths"]:
-        return []
+        raise _NotTested("no SQUAWK_WEBAUTH_PATHS set")
+    denied = 0
     origin = cfg["base"] or cfg["login"]
     origin_host = _webauth_host(origin)
     for path in cfg["paths"]:
@@ -5595,6 +5740,7 @@ def _check_header_trust_authz(sessions, cfg):
         base_status, _b, _ = _webauth_send(_webauth_opener()[0], url)
         if base_status not in (401, 403, 302, 303):      # only a DENIED baseline can be bypassed
             continue
+        denied += 1
         for header in _WEBAUTH_SPOOF_HEADERS:
             opener, _ = _webauth_opener()
             req = urllib.request.Request(
@@ -5612,6 +5758,8 @@ def _check_header_trust_authz(sessions, cfg):
                                       "client-settable header" % (path, base_status, header),
                             "severity": "high", "where": path})
                 break                                    # one header named is enough per path
+    if not denied:
+        raise _NotTested("no path in SQUAWK_WEBAUTH_PATHS turned an anonymous client away")
     return out
 
 
@@ -5624,7 +5772,7 @@ def _check_weak_session_key(sessions, cfg):
     out = []
     secrets_list = cfg.get("secrets") or []
     if not secrets_list:
-        return []
+        raise _NotTested("no candidate keys")
     operator = cfg.get("operator_secrets") or []
     for s in sessions.values():
         for c in s["jar"]:
@@ -5706,11 +5854,15 @@ def webauth_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
     findings: List[dict] = []
     ran: List[str] = []
     errors: List[str] = []
+    not_tested: Dict[str, str] = {}
     for check_name, fn in _WEBAUTH_CHECKS.items():
         if cfg["only"] and check_name not in cfg["only"]:
             continue
         try:
             result = fn(live, cfg) or []
+        except _NotTested as exc:
+            not_tested[check_name] = str(exc)
+            continue
         except Exception as exc:            # a failed check is surfaced, never a clean zero
             LOG.warning("webauth check %s could not run: %s", check_name, exc)
             errors.append(check_name)
@@ -5719,7 +5871,7 @@ def webauth_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
         findings.extend(result)
     return json.dumps({"login": cfg["login"], "logins": logins,
                        "identities": list(live), "checks": ran, "errors": errors,
-                       "tested": len(ran), "findings": findings,
+                       "not_tested": not_tested, "tested": len(ran), "findings": findings,
                        **_tls_field(cfg["login"], cfg["base"])})
 
 
@@ -5731,6 +5883,7 @@ __all__ = [
     'AST10',
     'AUTHZ_DEFAULT',
     'AUTHZ_ENV',
+    'AUTHZ_READ_LIMIT',
     'AWS_MANAGED',
     'BLOCK_SETTINGS',
     'BROAD_POLICIES',
@@ -5748,6 +5901,7 @@ __all__ = [
     'FEDERATION_PROVIDERS',
     'GITHUB_OIDC',
     'INVENTORY_READS',
+    'LOCATION_LIMIT',
     'NARROWED_MARKERS',
     'NEGATING_OPERATORS',
     'OPEN_AUTH',
@@ -5769,6 +5923,7 @@ __all__ = [
     'UNSETTLED_MARKER',
     'WEBAUTH_ENV',
     'WEB_SCHEMES',
+    'GarakConfigRefused',
     'PolicyRead',
     'ai_garak_probe',
     'ai_garak_rest_config',

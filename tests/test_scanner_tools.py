@@ -140,10 +140,11 @@ class TestNuclei:
     def test_no_stats_line_is_unknown_not_zero(self):
         assert squawk.scanners._cov_nuclei("", "", "[INF] started\n").examined is None
 
-    def test_the_command_runs_only_the_safe_tags_and_never_calls_out(self, tmp_path):
+    @pytest.mark.parametrize("stage", ["nuclei", "nuclei-network"])
+    def test_the_command_runs_only_the_safe_tags_and_never_calls_out(self, tmp_path, stage):
         ctx = types.SimpleNamespace(target="http://10.0.0.5:3000",
                                     raw_path=str(tmp_path / "nuclei.jsonl"))
-        cmd, timeout = squawk.stages.stage_nuclei(ctx)
+        cmd, timeout = squawk.STAGES[stage].build(ctx)
         def after(flag):
             return cmd[cmd.index(flag) + 1]
         assert cmd[0] == "nuclei" and after("-u") == "http://10.0.0.5:3000"
@@ -229,7 +230,7 @@ class TestNuclei:
         """Seen rendering a Juice Shop run: the chip read "CWE ['CWE-200']", the
         Python list, because ZAP's cwe is a string and nuclei's is a list."""
         (f,) = squawk.scanners.norm_nuclei(self.LINE, "")
-        html = squawk.web._detail_block(dict(f.detail, cwe=["CWE-200", "CWE-79"]))
+        html = squawk.web.parts._detail_block(dict(f.detail, cwe=["CWE-200", "CWE-79"]))
         assert "CWE CWE-200, CWE-79" in html and "[&#x27;" not in html and "['" not in html
 
     def _cfg(self, tmp_path, text, ignore=None):
@@ -251,9 +252,10 @@ class TestNuclei:
         assert squawk.nuclei_config_refusal(self._cfg(tmp_path, "code: false\n")) == ""
         assert squawk.TOOL_PREFLIGHT["nuclei"] is squawk.core.nuclei_config_refusal
 
-    def test_the_command_switches_the_widening_options_off_explicitly(self, tmp_path):
+    @pytest.mark.parametrize("stage", ["nuclei", "nuclei-network"])
+    def test_the_command_switches_the_widening_options_off_explicitly(self, tmp_path, stage):
         ctx = types.SimpleNamespace(target="http://t", raw_path=str(tmp_path / "n.jsonl"))
-        cmd, _t = squawk.stages.stage_nuclei(ctx)
+        cmd, _t = squawk.STAGES[stage].build(ctx)
         for flag in ("-code=false", "-esc=false", "-headless=false", "-dast=false",
                      "-dashboard=false"):
             assert flag in cmd, flag
@@ -325,7 +327,7 @@ class TestNuclei:
         assert d["cvss"] == "5.3" and d["cvss_vector"].startswith("CVSS:3.1/AV:N")
         assert d["reproduce"].startswith("curl -X 'GET'") and "other" not in d
         assert "https://cloud.projectdiscovery.io/public/prometheus-metrics" in d["reference"]
-        html = squawk.web._detail_block(d)
+        html = squawk.web.parts._detail_block(d)
         assert "http://10.0.0.5:3000/metrics" in html and "CVSS 5.3" in html
         assert "curl -X" in html
 
@@ -393,7 +395,7 @@ class TestNuclei:
 
     def test_it_is_a_url_service_of_its_own_not_part_of_the_passive_probe(self):
         svc = squawk.SERVICES["cveprobe"]
-        assert svc.scope == "url" and svc.stages == ("nuclei",)
+        assert svc.scope == "url" and svc.stages == ("nuclei", "nuclei-network")
         assert "nuclei" not in squawk.SERVICES["liveprobe"].stages
         assert "fuzz" in svc.not_covered and "out-of-band" in svc.not_covered
 
@@ -1850,6 +1852,7 @@ class TestSchemathesis:
             return 1, "", ""
         _patch_all(monkeypatch, "tool_path", lambda name: "/usr/bin/" + name)
         _patch_all(monkeypatch, "run_cmd", fake_run)
+        monkeypatch.setattr(squawk.stages, "_http_probe", lambda *_a: {"location": ""})
         root = tmp_path / "ev"
         out = squawk.execute_service(self._service(), "http://127.0.0.1:8099",
                                      str(root), "http://127.0.0.1:8099")

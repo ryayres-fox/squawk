@@ -447,7 +447,7 @@ class TestEvidenceRedaction:
     def test_detail_block_hides_a_stored_placeholder(self):
         """An old run whose findings.json already holds the placeholder must
         still render clean without a rescan."""
-        db = squawk.web._detail_block({"description": "x", "evidence": "requires login"})
+        db = squawk.web.parts._detail_block({"description": "x", "evidence": "requires login"})
         assert "requires login" not in db
 
 
@@ -503,7 +503,7 @@ class TestEvidenceCapture:
              "detail": "5 run directories are readable by other local users",
              "fix": "chmod 700"}]})
         f = squawk.norm_selfaudit(raw, ".")[0]
-        db = squawk.web._detail_block(f.detail)
+        db = squawk.web.parts._detail_block(f.detail)
         assert "readable by other local users" in db
         assert "chmod 700" in db
 

@@ -3,7 +3,7 @@
 import json
 import os
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from squawk.core import (
     FEEDS_DIRNAME,
@@ -65,6 +65,19 @@ def _manifest_paths(evidence_root: str) -> List[Tuple[str, str]]:
     return out
 
 
+def tools_all_ok(stages: Iterable[Tuple[str, str]]) -> Set[str]:
+    """The tools whose every stage ended `ok`, from (tool, status) pairs. A
+    service can run one tool twice. When one of the two fails, what it would
+    have found is missing, and counting the tool as `ok` on the strength of the
+    other read those findings as fixed."""
+    ran, failed = set(), set()
+    for tool, status in stages:
+        ran.add(tool)
+        if status != "ok":
+            failed.add(tool)
+    return ran - failed
+
+
 def list_runs(evidence_root: str) -> List[dict]:
     """Every readable run's manifest, newest first. A run whose manifest is
     on disk but cannot be read is not here: `unreadable_runs` names it, so
@@ -75,11 +88,8 @@ def list_runs(evidence_root: str) -> List[dict]:
         if man is None:
             continue
         man["_dir"] = os.path.dirname(man_path)
-        ok = set()
-        for row in man.get("ledger", []):
-            if row.get("status") == "ok":
-                ok.add(row["tool"])
-        man["_ok_tools"] = ok
+        man["_ok_tools"] = tools_all_ok(
+            (row["tool"], row.get("status", "")) for row in man.get("ledger", []))
         runs.append(man)
     runs.sort(key=lambda m: m.get("run_id", ""), reverse=True)
     return runs
@@ -153,7 +163,8 @@ def diff_runs(older: dict, newer: dict) -> Dict[str, dict]:
                          "unchanged": len(o & n)}
         else:
             missing = "new run" if tool not in new_ok else "previous run"
-            out[tool] = {"silent": True, "reason": "did not run in the %s" % missing,
+            out[tool] = {"silent": True,
+                         "reason": "did not run, or not in full, in the %s" % missing,
                          "added": [], "removed": [], "unchanged": 0}
     return out
 
@@ -994,6 +1005,7 @@ __all__ = [
     'schema_problem',
     'seal_run',
     'target_key',
+    'tools_all_ok',
     'trimmed_parts',
     'unreadable_runs',
     'verify_retention',

@@ -1,7 +1,6 @@
 """Core rules: dates, codes, permissions, profiles, redaction and denominators.
 """
 
-import inspect
 import json
 import os
 import sys
@@ -19,6 +18,7 @@ from support import (
     _get,
     _patch_all,
     _serve,
+    web_sources,
 )
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -761,9 +761,10 @@ class TestNoPageRendersARunTargetRaw:
 
     def _raw_renders(self):
         import re
-        src = inspect.getsource(squawk.web)
         out = []
-        for num, line in enumerate(src.splitlines(), 1):
+        lines = [("%s:%d" % (name, n), line) for name, src in web_sources().items()
+                 for n, line in enumerate(src.splitlines(), 1)]
+        for num, line in lines:
             for hit in re.finditer(r'E\(\s*(\w+)\.get\("target"', line):
                 window = line[max(0, hit.start() - 40):hit.start() + 60]
                 if any(safe in window for safe in self.SAFE):
@@ -775,7 +776,7 @@ class TestNoPageRendersARunTargetRaw:
         raw = self._raw_renders()
         assert not raw, (
             "an account id reaches the page unmasked at:\n" +
-            "\n".join("  line %d: %s" % (n, t[:100]) for n, t in raw))
+            "\n".join("  %s: %s" % (n, t[:100]) for n, t in raw))
 
     def test_the_guard_can_see_an_unmasked_render(self):
         """The guard on the guard. A scanner that matches nothing passes

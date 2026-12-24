@@ -22,6 +22,10 @@ from typing import Callable, Dict, List, Mapping, Optional, Tuple
 # name.
 LOG = logging.getLogger("squawk")
 
+#: The exit code of a program stopped because it ran past its time, as
+#: `timeout(1)` uses it.
+TIMED_OUT = 124
+
 
 def env(name: str) -> Optional[str]:
     """SQUAWK_* first, TOWER_* honoured as the pre-rename name so an existing
@@ -38,7 +42,8 @@ def capture(argv: List[str], timeout: float) -> Tuple[str, str]:
     """Run a short command (a scanner's version query) and return its stdout
     and stderr. Raises what `subprocess.run` raises; the caller decides what a
     failure means."""
-    out = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    out = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                         env=child_env(argv))
     return out.stdout or "", out.stderr or ""
 
 
@@ -48,11 +53,12 @@ def ask(argv: List[str], timeout: float) -> Tuple[int, str, str]:
     program is missing, 124 when it ran past `timeout`, 126 for any other
     start failure, with the reason in stderr."""
     try:
-        out = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        out = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                             env=child_env(argv))
     except FileNotFoundError as exc:
         return 127, "", str(exc)
     except subprocess.TimeoutExpired:
-        return 124, "", "no answer within %ss" % timeout
+        return TIMED_OUT, "", "no answer within %ss" % timeout
     except (OSError, subprocess.SubprocessError) as exc:
         return 126, "", str(exc)
     return out.returncode, out.stdout or "", out.stderr or ""
@@ -206,7 +212,8 @@ def _container_alive(name: str) -> Optional[bool]:
         return None
     try:
         res = subprocess.run([docker, "ps", "-q", "--filter", "name=^/%s$" % name],
-                             capture_output=True, text=True, timeout=20)
+                             capture_output=True, text=True, timeout=20,
+                             env=child_env([docker]))
     except (OSError, subprocess.TimeoutExpired):
         return None
     if res.returncode != 0:
@@ -234,7 +241,7 @@ def stop_container(name: str, wait: float = 10.0) -> Dict[str, object]:
     docker = shutil.which("docker") or "docker"
     try:
         res = subprocess.run([docker, "kill", name], capture_output=True, text=True,
-                             timeout=wait + 20)
+                             timeout=wait + 20, env=child_env([docker]))
         if res.returncode != 0:
             out["detail"] = (res.stderr or res.stdout).strip()[:200]
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -276,6 +283,18 @@ def terminate_children(grace: float = CHILD_GRACE_SECONDS) -> List[Dict[str, obj
     return out
 
 
+#: Credentials Squawk reads for its own requests: the logins of the two
+#: authenticated probes, an AI endpoint's key, the NVD key. No scanner uses them.
+_OWN_SECRETS = ("SQUAWK_WEBAUTH_", "SQUAWK_AUTHZ_", "SQUAWK_NVD_API_KEY", "REST_API_KEY")
+
+
+def without_own_secrets(base: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """An environment, this one unless `base` is given, without the credentials
+    only Squawk itself uses. Every program Squawk starts gets one of these."""
+    return {k: v for k, v in (os.environ if base is None else base).items()
+            if not k.startswith(_OWN_SECRETS)}
+
+
 def aws_child_env(base: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
     """The environment an `aws` child runs with.
 
@@ -287,7 +306,7 @@ def aws_child_env(base: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
     `aws` child gets AWS_EC2_METADATA_DISABLED=true, unless SQUAWK_AWS_IMDS=1
     says the machine's role is the identity meant (credential rule 1: the
     identity is the operator's choice)."""
-    child = dict(os.environ if base is None else base)
+    child = without_own_secrets(base)
     if env("AWS_IMDS") != "1":
         child["AWS_EC2_METADATA_DISABLED"] = "true"
     return child
@@ -324,28 +343,57 @@ def env_set_aside(cmd: List[str]) -> List[str]:
     return sorted(k for k in (names or ()) if k in os.environ)
 
 
+# promptfoo reads provider keys from its environment, and calls home on every
+# start, `--version` included (measured, 0.128.0). So it gets these variables of
+# the caller's and no others, and a closed local port as its proxy. With its own
+# switches set it still makes one connection home; the closed port ends that one.
+_PROMPTFOO_KEEPS = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
+_CLOSED_PORT = "http://127.0.0.1:9"
+
+
+def promptfoo_child_env() -> Dict[str, str]:
+    """The environment a promptfoo child runs with. The stage that runs cases
+    adds the one address promptfoo may reach."""
+    child = {k: os.environ[k] for k in _PROMPTFOO_KEEPS if k in os.environ}
+    child.update({"PROMPTFOO_DISABLE_TELEMETRY": "1", "PROMPTFOO_DISABLE_UPDATE": "1",
+                  "PROMPTFOO_DISABLE_REMOTE_GENERATION": "true"})
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        child[name] = child[name.lower()] = _CLOSED_PORT
+    return child
+
+
 def child_env(cmd: List[str]) -> Optional[Dict[str, str]]:
-    """The environment a scanner runs with, or None to inherit it unchanged."""
+    """The environment a child runs with, or None to inherit it unchanged. No
+    child gets Squawk's own credentials; garak, which sends an AI endpoint's
+    key itself, is handed that one by the stage that runs it."""
+    if cmd and os.path.basename(cmd[0]) == "promptfoo":
+        return promptfoo_child_env()
     if _is_aws(cmd):
         return aws_child_env()
     aside = env_set_aside(cmd)
-    if aside:
-        return {k: v for k, v in os.environ.items() if k not in aside}
-    return None
+    child = {k: v for k, v in without_own_secrets().items() if k not in aside}
+    return child if len(child) < len(os.environ) else None
 
 
-def run_cmd(cmd: List[str], cwd: Optional[str], timeout: int) -> Tuple[int, str, str]:
+def _with_extra(base: Optional[Dict[str, str]],
+                extra: Optional[Mapping[str, str]]) -> Optional[Dict[str, str]]:
+    """A child's environment with the caller's additions, or `base` as it is
+    when there are none (None still means inherit)."""
+    return {**(os.environ if base is None else base), **extra} if extra else base
+
+
+def run_cmd(cmd: List[str], cwd: Optional[str], timeout: int,
+            extra_env: Optional[Mapping[str, str]] = None) -> Tuple[int, str, str]:
     """Run one scanner and capture its output. The child gets its own process
     group and is registered while it runs, so a timeout, a Ctrl-C or a server
     stop ends the scanner and everything it spawned, not only the front
-    process. See `terminate_children`. An `aws` child also gets
-    `aws_child_env`, and a scanner in `SCANNER_ENV_IGNORED` runs without the
-    variables named there; every other child inherits the environment
-    unchanged."""
+    process. See `terminate_children`, and `child_env` for what it can read.
+    `extra_env` is added last."""
     try:
         proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True,
-                                start_new_session=True, env=child_env(cmd))
+                                start_new_session=True,
+                                env=_with_extra(child_env(cmd), extra_env))
     except FileNotFoundError:
         return 127, "", "binary not found"
     except Exception as exc:  # a bad scanner must never crash the run
@@ -360,7 +408,7 @@ def run_cmd(cmd: List[str], cwd: Optional[str], timeout: int) -> Tuple[int, str,
             res, late = _end_child(proc, cmd)
             if late is not None:
                 raise late from None    # the scanner is gone; now honour the Ctrl-C
-            result = (124, "", "timed out after %ss%s" % (timeout, _stop_note(res)))
+            result = (TIMED_OUT, "", "timed out after %ss%s" % (timeout, _stop_note(res)))
         except BaseException as exc:    # Ctrl-C, or the server going down
             res, _late = _end_child(proc, cmd)
             if res is not None:
@@ -385,6 +433,7 @@ __all__ = [
     'LOG',
     'SCANNER_ENV_IGNORED',
     'STOP_REQUESTED',
+    'TIMED_OUT',
     'RunInterrupted',
     'ask',
     'aws_child_env',
@@ -393,7 +442,9 @@ __all__ = [
     'container_of',
     'env',
     'env_set_aside',
+    'promptfoo_child_env',
     'run_cmd',
     'stop_container',
     'terminate_children',
+    'without_own_secrets',
 ]

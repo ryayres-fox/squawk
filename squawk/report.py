@@ -16,7 +16,6 @@ an operator recorded by hand. The second says so on its own line, every time.
 import csv
 import datetime
 import getpass
-import html
 import io
 import json
 import os
@@ -25,7 +24,7 @@ import shutil
 import socket
 import tempfile
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from squawk.core import (
     DISPOSITIONS_FILE,
@@ -41,6 +40,7 @@ from squawk.core import (
 from squawk.engagements import engagement_for, load_engagements
 from squawk.evidence import list_runs, load_findings, load_verify
 from squawk.feeds import EPSS_HOT, cve_of, exploitability, load_feeds
+from squawk.markup import E, script_json
 from squawk.proc import run_cmd
 from squawk.stages import DISPOSITION_SERVICE
 
@@ -78,7 +78,6 @@ __all__ = [
     'report_markdown',
     'retest_for',
     'runs_for_session',
-    'script_json',
     'sessions_of',
     'share_csv',
     'share_file_name',
@@ -94,23 +93,6 @@ __all__ = [
 
 #: The scanner name `write_note` stamps on a finding a person recorded.
 MANUAL_SCANNER = "operator"
-
-
-# What JSON may not carry into an HTML <script> block as written. `</script>`
-# ends the block wherever it appears, even inside a string, so a scanned file
-# named `x</script><img onerror=...>` ran as script on the triage page. `<!--`
-# changes how the block is parsed, `&` and `>` are escaped with `<` for the
-# same reason, and U+2028/U+2029 end a line in older JavaScript. Each becomes
-# its \u escape, which JSON.parse and a script read as the same character.
-_SCRIPT_UNSAFE = {"<": "\\u003c", ">": "\\u003e", "&": "\\u0026",
-                  "\u2028": "\\u2028", "\u2029": "\\u2029"}
-
-
-def script_json(value: object, **dumps_kw: Any) -> str:
-    """`value` as JSON that is safe inside an HTML <script> block: no `<`,
-    `>`, `&` or line separator appears raw, whatever the strings hold."""
-    text = json.dumps(value, **dumps_kw)
-    return "".join(_SCRIPT_UNSAFE.get(ch, ch) for ch in text)
 
 
 def runs_for_session(root: str, session: str) -> List[dict]:
@@ -1793,7 +1775,7 @@ def share_html(model: dict, verify: Optional[dict] = None,
             "<script type='application/json' id='report-data'>%s</script>"
             "<script>%s</script></body></html>"
             % ("Executive summary" if audience == "executive" else "Security review",
-               html.escape(model["session"]), SHARE_CSS, audience, SHARE_BODY, data,
+               E(model["session"]), SHARE_CSS, audience, SHARE_BODY, data,
                SHARE_JS))
 
 

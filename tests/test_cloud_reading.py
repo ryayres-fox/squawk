@@ -24,6 +24,7 @@ from support import (
     _patch_all,
     _post,
     _serve,
+    patch_web,
 )
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -465,8 +466,8 @@ class TestTheAccountIsMaskedOnScreen:
         assert man["target"] == self.ACCOUNT, "the manifest holds the real one"
 
     def test_the_pages_show_the_masked_form(self):
-        assert squawk.web._short_target(self.ACCOUNT) == "********9012"
-        chip = squawk.web._chip("aws", self.ACCOUNT)
+        assert squawk.web.layout._short_target(self.ACCOUNT) == "********9012"
+        chip = squawk.web.scan._chip("aws", self.ACCOUNT)
         assert "********9012" in chip
         # the form still carries the real target, because a rescan needs it,
         # and a form value is not something a screenshot shows
@@ -702,19 +703,19 @@ class TestCloudPageMasksTheAccount:
     answer."""
 
     def test_the_identity_card_masks_the_account_and_the_arn(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(squawk.web, "aws_identity",
+        patch_web(monkeypatch, "aws_identity",
                             lambda *a, **k: ({"Account": "123456789012",
                                               "Arn": "arn:aws:iam::123456789012:role/r",
                                               "UserId": "U"}, ""))
-        monkeypatch.setattr(squawk.web, "cloud_target_ok", lambda: (True, "acked"))
+        patch_web(monkeypatch, "cloud_target_ok", lambda: (True, "acked"))
         html = squawk.web.view_cloud(str(tmp_path))
         assert "123456789012" not in html, "the full account id reached the page"
         assert "********9012" in html, "the masked form should still identify it"
 
     def test_the_run_history_masks_the_target(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(squawk.web, "aws_identity", lambda *a, **k: (None, "no identity"))
-        monkeypatch.setattr(squawk.web, "cloud_target_ok", lambda: (False, "not acked"))
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: [{
+        patch_web(monkeypatch, "aws_identity", lambda *a, **k: (None, "no identity"))
+        patch_web(monkeypatch, "cloud_target_ok", lambda: (False, "not acked"))
+        patch_web(monkeypatch, "list_runs", lambda _r: [{
             "run_id": "20260101T000000Z-aws", "service": "cloudinventory",
             "target": "123456789012", "severities": {"critical": 1},
             "correlations": [{"state": "unknown", "why": "could not read groups"}]}])
@@ -737,7 +738,7 @@ class TestOneBadManifestCannotKillAPage:
         assert squawk.mask_account(12345) == "12345"
 
     def test_short_target_does_not_raise_on_a_null_target(self):
-        assert squawk.web._short_target(None) == ""
+        assert squawk.web.layout._short_target(None) == ""
 
     def test_the_findings_page_renders_beside_a_null_target_run(self, monkeypatch,
                                                                 tmp_path):
@@ -745,8 +746,8 @@ class TestOneBadManifestCannotKillAPage:
                 "target": str(tmp_path), "scope": "repo", "severities": {},
                 "counts": {"total": 0}, "ledger": [], "_dir": str(tmp_path)}
         bad = dict(good, run_id="20260101T000000Z-aws", target=None)
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: [good, bad])
-        monkeypatch.setattr(squawk.web, "load_findings", lambda _d: [])
+        patch_web(monkeypatch, "list_runs", lambda _r: [good, bad])
+        patch_web(monkeypatch, "load_findings", lambda _d: [])
         html = squawk.web.view_findings(str(tmp_path), None)
         assert "20260101T000000Z-aws" in html, "the bad run vanished instead of rendering"
 
@@ -792,10 +793,10 @@ class TestIdentityRedaction:
             "no identifiers here"
 
     def test_the_cli_and_the_page_both_use_it(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(squawk.web, "aws_identity",
+        patch_web(monkeypatch, "aws_identity",
                             lambda *a, **k: ({"Account": "123456789012",
                                               "Arn": self.ARN, "UserId": "U"}, ""))
-        monkeypatch.setattr(squawk.web, "cloud_target_ok", lambda: (True, "ok"))
+        patch_web(monkeypatch, "cloud_target_ok", lambda: (True, "ok"))
         html = squawk.web.view_cloud(str(tmp_path))
         assert "First.Last@example.com" not in html
         assert "123456789012" not in html
@@ -926,7 +927,7 @@ class TestEveryNumberShowsItsWorking:
         (run / "raw").mkdir(parents=True)
         (run / "raw" / "cloud-inventory.json").write_text(
             json.dumps(self._inv()), encoding="utf-8")
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: [
+        patch_web(monkeypatch, "list_runs", lambda _r: [
             {"run_id": run.name, "service": "cloudinventory", "_dir": str(run),
              "ledger": [{"tool": t, "status": "ok", "detail": ""}
                         for t in squawk.web.CLOUD_READINGS]}])
@@ -945,7 +946,7 @@ class TestEveryNumberShowsItsWorking:
         (run / "raw").mkdir(parents=True)
         (run / "raw" / "cloud-inventory.json").write_text(
             json.dumps(self._inv()), encoding="utf-8")
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: [
+        patch_web(monkeypatch, "list_runs", lambda _r: [
             {"run_id": run.name, "service": "cloudinventory", "_dir": str(run),
              "ledger": [{"tool": t, "status": "ok", "detail": ""}
                         for t in squawk.web.CLOUD_READINGS]}])
@@ -961,7 +962,7 @@ class TestEveryNumberShowsItsWorking:
 
     def test_a_missing_reading_says_so_rather_than_showing_zero_rows(
             self, monkeypatch, tmp_path):
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: [])
+        patch_web(monkeypatch, "list_runs", lambda _r: [])
         html = squawk.web.view_cloud_detail(str(tmp_path), "buckets")
         assert "No reading holds this yet" in html
         assert "would read as" in html
@@ -972,7 +973,7 @@ class TestEveryNumberShowsItsWorking:
         (run / "raw").mkdir(parents=True)
         (run / "raw" / "cloud-inventory.json").write_text(
             json.dumps(self._inv(instances=0)), encoding="utf-8")
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: [
+        patch_web(monkeypatch, "list_runs", lambda _r: [
             {"run_id": run.name, "service": "cloudinventory", "_dir": str(run),
              "ledger": [{"tool": t, "status": "ok", "detail": ""}
                         for t in squawk.web.CLOUD_READINGS]}])
@@ -1135,7 +1136,7 @@ class TestNothingOlderIsSubstituted:
         (newest / "raw").mkdir(parents=True)
         (newest / "raw" / "cloud-iam.json").write_text(
             json.dumps({"users": [], "counts": {}}), encoding="utf-8")
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: [
+        patch_web(monkeypatch, "list_runs", lambda _r: [
             {"run_id": newest.name, "service": "cloudinventory",
              "_dir": str(newest),
              "ledger": [{"tool": "cloudiam", "status": "error",
@@ -1153,7 +1154,7 @@ class TestNothingOlderIsSubstituted:
         (run / "raw").mkdir(parents=True)
         (run / "raw" / "cloud-iam.json").write_text(
             json.dumps({"users": [], "counts": {}}), encoding="utf-8")
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: [
+        patch_web(monkeypatch, "list_runs", lambda _r: [
             {"run_id": run.name, "service": "cloudinventory", "_dir": str(run),
              "ledger": [{"tool": "cloudiam", "status": "error",
                          "detail": "could not read the IAM graph"}]}])
@@ -1177,7 +1178,7 @@ class TestNothingOlderIsSubstituted:
         (bad / "raw").mkdir(parents=True)
         (bad / "raw" / "cloud-inventory.json").write_text(
             json.dumps({"reads": {}, "resources": {}}), encoding="utf-8")
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: [
+        patch_web(monkeypatch, "list_runs", lambda _r: [
             {"run_id": bad.name, "service": "cloudinventory", "_dir": str(bad),
              "ledger": [{"tool": "cloudinv", "status": "error",
                          "detail": "denied"}]},
@@ -1348,9 +1349,9 @@ class TestNoAddressLeavesTheMachine:
     def test_a_render_helper_masks_whatever_it_is_given(self):
         """The belt for the braces: a future read that builds its own error
         text is still masked on screen."""
-        assert "someone@example.com" not in squawk.web._why(DENIAL_SHAPES["s3"])
-        assert "111111111111" not in squawk.web._why(DENIAL_SHAPES["s3"])
-        assert squawk.web._why(None) == ""
+        assert "someone@example.com" not in squawk.web.parts._why(DENIAL_SHAPES["s3"])
+        assert "111111111111" not in squawk.web.parts._why(DENIAL_SHAPES["s3"])
+        assert squawk.web.parts._why(None) == ""
 
     def test_read_as_keeps_the_account_and_drops_the_address(self, monkeypatch,
                                                              tmp_path):
@@ -1558,13 +1559,13 @@ class TestEveryRoleCardOpensTheSetItCounts:
                  "escalation": ["iam:PutRolePolicy"]} for i in range(n)]
 
     def test_the_unsettled_count_links_to_its_members(self):
-        html = squawk.web._role_cards(self._rows(3))
+        html = squawk.web.cloud_panels._role_cards(self._rows(3))
         assert "/cloud/detail?what=roles_trust_unsettled" in html, html[:300]
 
     def test_the_count_is_exact_and_the_remainder_is_named(self):
         """Collapsing is not capping. Eleven says eleven, shows eight, and
         says where the other three are."""
-        html = squawk.web._role_cards(self._rows(11))
+        html = squawk.web.cloud_panels._role_cards(self._rows(11))
         assert ">11<" in html
         assert "and 3 more" in html
         assert html.count("<li><b class='mono'>") == 8
@@ -1592,7 +1593,7 @@ class TestEveryRoleCardOpensTheSetItCounts:
     def test_every_card_with_a_drill_key_has_an_extractor(self):
         """A key with no extractor renders as plain text, so a card naming one
         that does not exist would quietly lose its link."""
-        for _keys, _colour, title, _blurb, drill in squawk.web._ROLE_CARDS:
+        for _keys, _colour, title, _blurb, drill in squawk.web.cloud_panels._ROLE_CARDS:
             if drill:
                 assert drill in squawk.CLOUD_DRILL, (title, drill)
 
@@ -1618,7 +1619,7 @@ class TestARuleThatFiredThirtySixTimesIsOneLine:
                 "analyzers": [{"name": "a", "kind": "ACCOUNT", "arn": "arn:x"}],
                 "findings": list(findings), "unreadable": []}}}),
             encoding="utf-8")
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: [
+        patch_web(monkeypatch, "list_runs", lambda _r: [
             {"run_id": run.name, "service": "cloudinventory", "_dir": str(run),
              "ledger": [{"tool": "cloudanalyzer", "status": "ok", "detail": "",
                          "coverage": {"examined": 1, "unit": "regions read"}}]}])
@@ -1754,7 +1755,7 @@ class TestAnOrganizationNobodyCouldEnumerateSaysSo:
         (run / "raw").mkdir(parents=True)
         (run / "raw" / "cloud-org.json").write_text(json.dumps(payload),
                                                     encoding="utf-8")
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: [
+        patch_web(monkeypatch, "list_runs", lambda _r: [
             {"run_id": run.name, "service": "cloudinventory", "_dir": str(run),
              "ledger": [{"tool": "cloudorg", "status": "ok", "detail": "",
                          "coverage": {"examined": 1, "unit": "accounts"}}]}])
@@ -1868,7 +1869,7 @@ class TestEveryPanelSaysWhenPartOfItsReadingFailed:
                          "(AccessDenied)" if partial else "",
                "coverage": {"examined": 1, "unit": "reads that answered",
                             "errors": 1 if partial else 0}}
-        monkeypatch.setattr(squawk.web, "list_runs", lambda _r: [
+        patch_web(monkeypatch, "list_runs", lambda _r: [
             {"run_id": run.name, "service": "cloudinventory", "_dir": str(run),
              "ledger": [row]}])
         return str(tmp_path)

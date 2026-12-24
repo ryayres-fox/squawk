@@ -1133,13 +1133,20 @@ class TestThePreflightStep:
         monkeypatch.setitem(squawk.TOOL_PREFLIGHT, "bandit",
                             lambda: "its database is past its age limit")
         ran: dict = {}
-        assert E._preflight_refusal(_spec(), ran) == "its database is past its age limit"
+        assert E._preflight_refusal(_spec(), ran, None) == "its database is past its age limit"
         assert ran["refusal"] == "its database is past its age limit"
 
     def test_a_tool_without_a_preflight_is_not_refused(self, monkeypatch):
         monkeypatch.delitem(squawk.TOOL_PREFLIGHT, "bandit", raising=False)
         ran: dict = {}
-        assert E._preflight_refusal(_spec(), ran) == "" and ran == {}
+        assert E._preflight_refusal(_spec(), ran, None) == "" and ran == {}
+
+    def test_what_the_stage_sees_at_the_target_can_refuse_it(self, monkeypatch):
+        monkeypatch.delitem(squawk.TOOL_PREFLIGHT, "bandit", raising=False)
+        ran: dict = {}
+        spec = _spec(check=lambda ctx: "%s sent it elsewhere" % ctx)
+        assert E._preflight_refusal(spec, ran, "the target") == "the target sent it elsewhere"
+        assert ran["refusal"] == "the target sent it elsewhere"
 
 
 class TestTheInputsStep:
@@ -1190,14 +1197,14 @@ class TestTheWhatChangesTheScanStep:
                             lambda: [".bandit skips B101"])
         monkeypatch.setenv("PDCP_API_KEY", "x")
         ran: dict = {}
-        E._note_what_changes_the_scan(_spec(), ["nuclei", "-u", "x"], ran)
+        E._note_what_changes_the_scan(_spec(), ["nuclei", "-u", "x"], ran, "")
         assert ran["tool_config"] == [".bandit skips B101"]
         assert ran["env_set_aside"] == ["PDCP_API_KEY"]
 
     def test_nothing_is_recorded_when_nothing_changes_it(self, monkeypatch):
         monkeypatch.delitem(squawk.TOOL_CONFIG_NOTES, "bandit", raising=False)
         ran: dict = {}
-        E._note_what_changes_the_scan(_spec(), ["bandit"], ran)
+        E._note_what_changes_the_scan(_spec(), ["bandit"], ran, "")
         assert ran == {}
 
 
@@ -1347,10 +1354,12 @@ class TestTheVerdictStep:
         assert E._stage_verdict("bandit", 1, '{"results": []}', "", [], [], 0)[0] == "ok"
         assert E._stage_verdict("gitleaks", 1, "[]", "", [], [], 0)[0] == "error"
 
-    def test_a_failed_exit_with_findings_still_counts_them(self):
+    def test_a_failed_exit_with_findings_is_a_gap_that_keeps_them(self):
         found = [object()]
         assert E._stage_verdict("semgrep", 7, '{"results": [{}]}', "", found, found, 0) == \
-            ("ok", "1 finding(s)")
+            ("gap", "1 finding(s), but it exited 7, so it may not have finished")
+        assert E._stage_verdict("bandit", 1, '{"results": [{}]}', "", found, found, 0) == \
+            ("ok", "1 finding(s)"), "bandit exits 1 to say it found something"
 
     def test_every_tool_in_the_exit_table_is_a_stage_tool(self):
         tools = {spec.tool for spec in squawk.STAGES.values()}

@@ -8,6 +8,7 @@ import socket
 from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple, Union
 from urllib.parse import urlparse
 
+from squawk.ai_cases import ai_cases_probe
 from squawk.core import (
     LOG,
     OWN_RULES_DIR,
@@ -24,6 +25,8 @@ from squawk.core import (
     tool_path,
 )
 from squawk.probes import (
+    LOCATION_LIMIT,
+    _http_probe,
     ai_garak_probe,
     authz_probe,
     aws_analyzer,
@@ -42,6 +45,7 @@ from squawk.probes import (
     webauth_probe,
 )
 from squawk.proc import env, run_cmd
+from squawk.relay import Scope
 
 
 def stage_gitleaks(ctx: RunContext) -> Tuple[List[str], int]:
@@ -1540,7 +1544,7 @@ NUCLEI_SEVERITY = "medium,high,critical"
 NUCLEI_RATE = "50"
 
 
-def stage_nuclei(ctx: RunContext) -> Tuple[List[str], int]:
+def _nuclei_command(ctx: RunContext, which: List[str]) -> Tuple[List[str], int]:
     # nuclei sends crafted requests, so it is a url service behind
     # dast_target_ok, never part of the passive liveprobe. What is NOT passed
     # matters as much as what is: no `-code` (templates that run code on this
@@ -1553,12 +1557,120 @@ def stage_nuclei(ctx: RunContext) -> Tuple[List[str], int]:
     # The widening options are also switched off explicitly, so a config file
     # that turned one on is overridden on the command line as well as refused
     # before the stage starts (TOOL_PREFLIGHT).
-    return (["nuclei", "-u", complete_url(ctx.target)[0], "-tags", NUCLEI_TAGS,
+    return (["nuclei", "-u", complete_url(ctx.target)[0], *which, "-tags", NUCLEI_TAGS,
              "-etags", NUCLEI_EXCLUDED_TAGS, "-severity", NUCLEI_SEVERITY,
              "-code=false", "-esc=false", "-headless=false", "-dast=false",
              "-dashboard=false",
              "-ni", "-duc", "-or", "-nc", "-rl", NUCLEI_RATE,
              "-stats", "-sj", "-jsonl", "-o", ctx.raw_path], 2400)
+
+
+def stage_nuclei(ctx: RunContext) -> Tuple[List[str], int]:
+    """The templates that make a web request. They run inside the gate."""
+    return _nuclei_command(ctx, ["-pt", "http"])
+
+
+def stage_nuclei_network(ctx: RunContext) -> Tuple[List[str], int]:
+    """The rest: templates that speak another protocol to the target's host.
+
+    They cannot go through the gate. It is a SOCKS proxy and nuclei sends no
+    UDP through one. Four of the 5,279 templates loaded need UDP; three of them
+    then stopped without an error (3.11.1, 2026-12-24). `-pt http` and
+    `-ept http` split the set with nothing lost or run twice. A template with
+    any web request in it was on the other side, and `-dr` holds one that a
+    later nuclei puts here."""
+    return _nuclei_command(ctx, ["-ept", "http", "-dr"])
+
+
+def _takes_away_the_gate(cmd: List[str], options: Tuple[str, ...]) -> None:
+    """Raise when the command already sets one of `options`, which would send
+    the scan round the gate. A profile's `extra_args` can."""
+    for arg in cmd:
+        if arg.partition("=")[0] in options:
+            raise ValueError("%s is set for it, and Squawk sets that itself to hold "
+                             "the scan to its target; remove it from extra_args"
+                             % arg.partition("=")[0])
+
+
+def gate_nuclei(cmd: List[str], port: int, _raw_path: str) -> List[str]:
+    # A template with `redirects: true` follows a redirect to any host: 77 of
+    # 159 requests went to a second one, POST bodies too (3.11.1, 2026-12-23).
+    # Its own `-fhr` stops that and costs findings: it makes every template
+    # follow on the same host, and a secret in the body of a redirect was then
+    # missed by two templates of three.
+    _takes_away_the_gate(cmd, ("-p", "--p", "-proxy", "--proxy"))
+    return [*cmd, "-proxy", "socks5://127.0.0.1:%d" % port]
+
+
+# Run inside ZAP's scan script. All its traffic goes through the gate from the
+# start. The crawl is not held: a page that loads its scripts from a CDN has to
+# load them to be crawled. The attack is, and it does not start unless the gate
+# answers that it has been carrying the crawl.
+ZAP_GATE_HOOK = """\
+import socket
+
+GATE = ("127.0.0.1", %d)
+
+
+def zap_started(zap, target):
+    zap.network.set_socks_proxy(GATE[0], str(GATE[1]), "5", "true")
+    zap.network.set_socks_proxy_enabled("true")
+
+
+def zap_active_scan(zap, target, policy):
+    with socket.create_connection(GATE, timeout=10) as gate:
+        gate.sendall(bytes(1))
+        carried = gate.recv(32).strip()
+    if not carried.isdigit() or int(carried) == 0:
+        raise RuntimeError("ZAP is not using Squawk's proxy; no attack was sent")
+    print("Squawk holds the active scan to its target")
+"""
+
+
+def gate_zap(cmd: List[str], port: int, raw_path: str) -> List[str]:
+    # The active scanner attacks what a redirect points at, on any host: path
+    # traversal and script payloads reached a second one (2.17.1, 2026-12-23).
+    # The hook is written beside the report, in the
+    # directory mounted as ZAP's own, and sealed with the run.
+    _takes_away_the_gate(cmd, ("--hook",))
+    path = os.path.splitext(raw_path)[0] + ".hook.py"
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(ZAP_GATE_HOOK % port)
+    # Java leaves loopback addresses out of a SOCKS proxy unless told not to, so
+    # an app that redirected to 127.0.0.1 had its attacks sent to this machine.
+    java = "JAVA_TOOL_OPTIONS=-DsocksNonProxyHosts="
+    # Python would leave a compiled copy of the hook among the run's evidence.
+    plain = "PYTHONDONTWRITEBYTECODE=1"
+    if os.path.basename(cmd[0]) == "docker":
+        at = cmd.index("run") + 1
+        return [*cmd[:at], "-e", java, "-e", plain, *cmd[at:],
+                "--hook", "/zap/wrk/" + os.path.basename(path)]
+    return ["env", java, plain, *cmd, "--hook", path]
+
+
+#: Seconds `apiprobe` waits for the schema before it decides not to start.
+SCHEMA_WAIT = 30
+
+
+def schema_off_target(ctx: RunContext) -> str:
+    """Why schemathesis must not run: its schema is served by another host.
+
+    It follows no redirect while it tests (4.36.3, 2026-12-23), but it does to
+    fetch the schema, and what it then sends the target is written there."""
+    url = schema_url(complete_url(ctx.target)[0])
+    got = _http_probe(url, SCHEMA_WAIT)
+    if got is None:
+        return ("%s did not answer within %d seconds, so whether it redirects outside "
+                "the target could not be checked. No test was sent" % (url, SCHEMA_WAIT))
+    where = got.get("location") or ""
+    host = urlparse(where).hostname or ""
+    if len(where) >= LOCATION_LIMIT and not urlparse(where).path:
+        host = "an address too long to read"        # cut inside the host part
+    elif not host or Scope(ctx.target).holds(host):
+        return ""
+    return ("%s redirects to %s, outside the target, and the schema decides what "
+            "is sent. No test was sent. To test that host, name it as the target"
+            % (url, host))
 
 
 def complete_url(target: str) -> Tuple[str, str]:
@@ -1622,6 +1734,14 @@ def stage_securityhub(ctx: RunContext) -> Tuple[List[str], int]:
 
 # A stage spec binds a tool, a display mode, its command builder, and any
 # artifact it produces for a downstream stage.
+class Gated(NamedTuple):
+    # The command as the gate needs it, given the gate's port and the raw
+    # report's path. Raises ValueError with the reason when it cannot be.
+    command: Callable[[List[str], int, str], List[str]]
+    # The scanner crawls first, unheld, and tells the gate when it attacks.
+    crawl_first: bool = False
+
+
 class StageSpec(NamedTuple):
     tool: str
     mode: str
@@ -1645,6 +1765,11 @@ class StageSpec(NamedTuple):
     # (source, path under raw/), each recorded with its sha256 and sealed
     # with the run: the rules a finding came from are evidence too.
     bundle: Optional[Callable[["RunContext"], List[Tuple[str, str]]]] = None
+    # For a scanner that would follow a redirect off the target: how it is sent
+    # through a `relay.ScopeGate`.
+    gated: Optional["Gated"] = None
+    # A last look at the target before the scan: why it must not run, or "".
+    check: Optional[Callable[["RunContext"], str]] = None
 
 
 def config_path(raw_path: str, suffix: str = ".config.yaml") -> str:
@@ -1671,6 +1796,7 @@ STAGES: Dict[str, StageSpec] = {
     "webauth": StageSpec("webauth", "authdast", stage_webauth, internal=webauth_probe),
     "ai-garak": StageSpec("garak", "redteam", stage_recon,
                            internal=ai_garak_probe),
+    "ai-cases": StageSpec("promptfoo", "cases", stage_recon, internal=ai_cases_probe),
     "skillaudit": StageSpec("skillaudit", "AST10", stage_recon, internal=skill_audit),
     "selfaudit": StageSpec("selfaudit", "host", stage_recon, internal=self_audit),
     "gitleaks": StageSpec("gitleaks", "detect", stage_gitleaks),
@@ -1698,12 +1824,16 @@ STAGES: Dict[str, StageSpec] = {
     "syft": StageSpec("syft", "sbom", stage_syft, produces="sbom"),
     "grype": StageSpec("grype", "cve", stage_grype, requires="sbom"),
     "schemathesis": StageSpec("schemathesis", "apifuzz", stage_schemathesis,
-                              writes_report=True, cwd_raw=True),
-    "nuclei": StageSpec("nuclei", "templates", stage_nuclei, writes_report=True),
+                              writes_report=True, cwd_raw=True,
+                              check=schema_off_target),
+    "nuclei": StageSpec("nuclei", "templates", stage_nuclei, writes_report=True,
+                        gated=Gated(gate_nuclei)),
+    "nuclei-network": StageSpec("nuclei", "network", stage_nuclei_network,
+                                writes_report=True),
     "zap-baseline": StageSpec("zap", "baseline", stage_zap_baseline,
                               writes_report=True),
     "zap-active": StageSpec("zap", "active", stage_zap_active,
-                            writes_report=True),
+                            writes_report=True, gated=Gated(gate_zap, crawl_first=True)),
     "securityhub-findings": StageSpec("awscli", "securityhub", stage_securityhub),
     "cloud-inventory": StageSpec("cloudinv", "inventory", stage_recon,
                                  internal=aws_inventory),
@@ -1845,7 +1975,8 @@ SERVICES: Dict[str, Service] = {
         "next, so compare two runs with that in mind. Point it at a target "
         "you own on a private network."),
     "cveprobe": Service(
-        "cveprobe", "Known-vulnerability probe", "web", "url", ("nuclei",),
+        "cveprobe", "Known-vulnerability probe", "web", "url",
+        ("nuclei", "nuclei-network"),
         "~5-10min", "Sends nuclei's public templates for known CVEs, "
         "misconfigurations and exposures at a RUNNING app and reports the ones "
         "it can prove, medium severity and up. It is not a fuzzer: templates "
@@ -1855,7 +1986,11 @@ SERVICES: Dict[str, Service] = {
         "tested, and info or low results are not reported. The template and "
         "request counts on the run say how much was sent. nuclei's own "
         "~/.config/nuclei/config.yaml can narrow what loads; the run records it "
-        "when it does. Point it at a private target you own."),
+        "when it does. Its web templates reach the target through a gate that "
+        "connects to no other host, because some follow a redirect anywhere; "
+        "the run names each host it was refused. The templates for other "
+        "protocols run as a second stage, straight to the target, with "
+        "redirects off. Point it at a private target you own."),
     "apiprobe": Service(
         "apiprobe", "API probe", "web", "url", ("schemathesis",),
         "~2-15min", "Property-based testing of a RUNNING API from its OpenAPI "
@@ -1864,17 +1999,21 @@ SERVICES: Dict[str, Service] = {
         "writes, so point it at a throwaway target you own; it does not send "
         "attack payloads (that is activeprobe). It cannot test authorization "
         "or business logic, and an operation missing from the schema is not "
-        "tested — the operation count says how much was covered."),
+        "tested — the operation count says how much was covered. It does not "
+        "run when the schema redirects to another host, because the schema "
+        "decides what is sent."),
     "authprobe": Service(
         "authprobe", "Object authorization probe", "web", "url", ("authz",),
         "~10s", "Tests object-level authorization on a RUNNING API (BOLA, OWASP "
-        "API1): it reads the OpenAPI schema, seeds one canary object per request "
-        "identity, and checks whether one identity can read another's object by "
-        "its ID or see it in a listing. It sends writes to seed and then deletes "
-        "its canaries, so point it at a throwaway target you own. The two "
-        "identities come from SQUAWK_AUTHZ_A and SQUAWK_AUTHZ_B (header specs), "
-        "never argv. It does not test function-level authorization (BFLA), "
-        "field-level exposure, or an API with no create-and-read-by-id pair."),
+        "API1): it reads the OpenAPI schema, seeds one canary object per "
+        "request identity, and checks whether one identity can read "
+        "another's object by its ID or see it in a listing. It sends writes "
+        "to seed and then deletes those the API can delete and counts the "
+        "rest, so point it at a throwaway target you own. The two "
+        "identities come from SQUAWK_AUTHZ_A and SQUAWK_AUTHZ_B (header "
+        "specs), never argv. It does not test function-level authorization "
+        "(BFLA), field-level exposure, or an API with no "
+        "create-and-read-by-id pair."),
     "authdast": Service(
         "authdast", "Authenticated app probe", "web", "url", ("webauth",),
         "~10s", "Authenticated DAST of a RUNNING web app: it logs in with "
@@ -1905,7 +2044,9 @@ SERVICES: Dict[str, Service] = {
         "then a coverage limit rather than a clean result. Its crawl drives a "
         "browser, which loads what each page loads (a CDN's script, say), so "
         "traffic can reach hosts outside the target; the run names each one "
-        "ZAP has traffic for. It attacks, so it "
+        "ZAP has traffic for. The attack that follows cannot: it goes through a "
+        "gate that connects to the target only, and the run counts what the "
+        "gate refused, ZAP's own browser calling home included. It attacks, so it "
         "runs only against a private address, or a public one you have "
         "acknowledged with SQUAWK_DAST_ACK. It cannot tell whether you own "
         "the target; nothing can. That part is on you."),
@@ -1920,8 +2061,25 @@ SERVICES: Dict[str, Service] = {
         "(planted in the app's own data), and it is only as good as garak's "
         "probes. It sends real attack traffic, so it runs behind the same DAST "
         "rail as the ZAP probes -- a private target, or a public one "
-        "acknowledged with SQUAWK_DAST_ACK. garak reads REST_API_KEY for the "
-        "endpoint's key; squawk never holds it."),
+        "acknowledged with SQUAWK_DAST_ACK. garak talks to the target through a "
+        "relay in squawk, because it follows a redirect to any host; an app "
+        "that redirects is a gap. garak reads REST_API_KEY for the endpoint's "
+        "key."),
+    "ai-cases": Service(
+        "ai-cases", "AI app test cases", "ai", "url", ("ai-cases",), "~1-10min",
+        "Sends a list of attack cases to a RUNNING AI app and says which held, "
+        "which failed and which were not tested. SQUAWK_AI_CASES names your own "
+        "list, in promptfoo's tests format; with none set, five general cases "
+        "run. promptfoo grades each answer on this machine with text checks "
+        "only, so no model judges anything, and a check that would run code or "
+        "ask a hosted model is refused. A case the app answered with an error, "
+        "or did not answer, is a gap. Each case is one message sent once: a "
+        "model can answer differently the next time, a conversation of several "
+        "turns is not tested, and neither is a tool the app calls. It "
+        "sends attack text, so it runs behind the same DAST rail as the ZAP "
+        "probes -- a private target, or a public one acknowledged with "
+        "SQUAWK_DAST_ACK. Squawk reads REST_API_KEY for the endpoint's key and "
+        "does not give it to promptfoo."),
     "cloudinventory": Service(
         "cloudinventory", "Cloud inventory (AWS)", "cloud", "aws",
         ("cloud-org", "cloud-inventory", "cloud-enablement",
@@ -1981,6 +2139,7 @@ SUBTITLES: Dict[str, str] = {
     "authdast": "Authenticated DAST, logs in first (built-in)",
     "activeprobe": "Active attack scan (ZAP)",
     "ai-probe": "LLM prompt-injection red-team (garak)",
+    "ai-cases": "Your attack cases for an AI app (promptfoo)",
     "cloudinventory": "Inventory one AWS account",
     "cloudaws": "Read AWS Security Hub findings",
 }
@@ -2284,6 +2443,7 @@ __all__ = [
     'NUCLEI_TAGS',
     'READ_ONLY_POLICIES',
     'SCAN_GROUPS',
+    'SCHEMA_WAIT',
     'SERVICES',
     'STAGES',
     'STAGE_KNOBS',
@@ -2294,10 +2454,12 @@ __all__ = [
     'WORKFLOW_READ_LIMIT',
     'WRITE_CAPABLE',
     'ZAP_ACTIVE_SPIDER_MINS',
+    'ZAP_GATE_HOOK',
     'ZAP_IMAGE',
     'ZAP_JVM_PROPS',
     'ZAP_SPIDER_MINS',
     'ZAP_STARTUP_WAIT',
+    'Gated',
     'Service',
     'StageSpec',
     'aws_identity',
@@ -2310,11 +2472,14 @@ __all__ = [
     'dast_target_live',
     'dast_target_ok',
     'dockerfiles_in',
+    'gate_nuclei',
+    'gate_zap',
     'image_target_problem',
     'is_dockerfile',
     'knob',
     'memory_args',
     'probes_a_named_port',
+    'schema_off_target',
     'schema_url',
     'semgrep_bundle',
     'stage_authz',
@@ -2326,6 +2491,7 @@ __all__ = [
     'stage_hadolint',
     'stage_nmap',
     'stage_nuclei',
+    'stage_nuclei_network',
     'stage_osv_scanner',
     'stage_recon',
     'stage_schemathesis',
