@@ -91,16 +91,10 @@ def rest(s):
 
 def names(monkeypatch, table):
     """Look names up in `table` instead of DNS."""
-    def one(name):
-        if name not in table:
-            raise OSError("no such name")
-        return table[name][0]
-
     def every(name, _port, **_kw):
         if name not in table:
             raise OSError("no such name")
         return [(0, 0, 0, "", (a, 0)) for a in table[name]]
-    monkeypatch.setattr(R.socket, "gethostbyname", one)
     monkeypatch.setattr(R.socket, "getaddrinfo", every)
 
 
@@ -129,16 +123,48 @@ class TestWhatCountsAsTheTarget:
         assert R.Scope(target).holds(host) is inside
 
     def test_it_connects_to_the_address_that_was_checked(self, monkeypatch):
-        """`dast_target_ok` looks at one address. An IPv6 address beside it is
-        the same app, and is not connected to: nobody checked it."""
-        names(monkeypatch, {"app.example": ["192.0.2.10", "2001:db8::10"]})
-        assert R.Scope("http://app.example").connect_to == ["192.0.2.10"]
+        """One of the target's addresses, looked up once: IPv4 when there is one."""
+        names(monkeypatch, {"app.example": ["2001:db8::10", "203.0.113.7"],
+                            "six.example": ["2001:db8::10"]})
+        assert R.Scope("http://app.example").connect_to == ["203.0.113.7"]
+        assert R.Scope("http://six.example").connect_to == ["2001:db8::10"]
 
     @pytest.mark.parametrize("target", ["http://", "", "http://unknown.example"])
     def test_a_target_with_no_address_is_an_error(self, monkeypatch, target):
         names(monkeypatch, {})
         with pytest.raises((OSError, ValueError)):
             R.Scope(target)
+
+
+class TestEveryAddressIsChecked:
+    """A name can have a private IPv4 address and a public IPv6 one, and a
+    scanner tries IPv6 first. The check read only the first."""
+
+    @pytest.fixture(autouse=True)
+    def no_ack(self, monkeypatch):
+        monkeypatch.delenv("SQUAWK_DAST_ACK", raising=False)
+
+    @pytest.mark.parametrize("addresses, ok", [
+        (["10.0.0.5"], True), (["10.0.0.5", "fd00::5"], True), (["fd00::5"], True),
+        (["10.0.0.5", "2606:4700::1111"], False), (["10.0.0.5", "10.0.0.6", "8.8.8.8"], False),
+        (["2606:4700::1111"], False), ([], False)])
+    def test_one_public_address_is_enough_to_refuse(self, monkeypatch, addresses, ok):
+        names(monkeypatch, {"app.example": addresses})
+        assert stages.dast_target_ok("http://app.example/")[0] is ok
+
+    def test_the_refusal_names_the_public_one(self, monkeypatch):
+        names(monkeypatch, {"app.example": ["10.0.0.5", "2606:4700::1111"]})
+        assert "2606:4700::1111 is a public address" in \
+            stages.dast_target_ok("http://app.example/")[1]
+        monkeypatch.setenv("SQUAWK_DAST_ACK", "1")
+        ok, why = stages.dast_target_ok("http://app.example/")
+        assert ok and "2606:4700::1111 is public" in why
+
+    @pytest.mark.parametrize("address, private", [
+        ("::ffff:8.8.8.8", False), ("::ffff:10.0.0.5", True), ("2002:808:808::1", False),
+        ("2002:a00:5::1", True), ("::1", True), ("fe80::1", True), ("2606:4700::1111", False)])
+    def test_an_ipv4_address_inside_an_ipv6_one_is_judged_as_itself(self, address, private):
+        assert stages.dast_target_ok("http://[%s]/" % address)[0] is private
 
 
 class TestTheGate:
@@ -302,7 +328,8 @@ class TestEachScannerIsHeld:
 
     def test_no_request_is_sent_with_urllibs_own_redirects(self):
         """`urlopen`, and an opener with no redirect handler of ours, both
-        follow a redirect to any host."""
+        follow a redirect to any host. An opener that says nothing of proxies
+        takes one from the environment, which is another host too."""
         plain, openers = set(), 0
         for name, path in package_files().items():
             with open(path, encoding="utf-8") as fh:
@@ -316,7 +343,8 @@ class TestEachScannerIsHeld:
                     openers += 1
                     names = {getattr(n, "id", "") for n in ast.walk(fn)}
                     assert names & {"NoRedirect", "_SameHostRedirect"}, "%s.%s" % (name, fn.name)
-        assert plain == set(self.URLOPEN) and openers >= 5
+                    assert "ProxyHandler" in calls, "%s.%s" % (name, fn.name)
+        assert plain == set(self.URLOPEN) and openers == 3
 
     def test_every_outside_scanner_of_a_url_is_gated_or_named_here(self):
         keys = {key for svc in stages.SERVICES.values() for key in svc.stages

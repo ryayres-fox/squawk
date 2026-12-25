@@ -208,6 +208,8 @@ _TROUBLE = {
 
 def _stage_trouble(result: "StageResult") -> str:
     """One stage's failure, in the words a reader needs."""
+    if result.status == "gap" and result.coverage is not None and result.coverage.examined:
+        return "%s did not read all it was given this run" % result.tool
     shape = _TROUBLE.get(result.status, "%s did not report")
     return shape % result.tool
 
@@ -4463,6 +4465,8 @@ def _ledger_trouble(row: dict) -> str:
     examined = _mapping(row.get("coverage")).get("examined")
     if isinstance(examined, bool) or not isinstance(examined, int):
         return "%s did not run" % tool
+    if examined > 0 and _mapping(row.get("ran")).get("unparsed"):
+        return "%s reported, but not on every file" % tool
     if examined > 0:
         return "%s reported, with a read refused" % tool
     return "%s read nothing" % tool
@@ -4588,7 +4592,7 @@ def squawk_check(root: str, man: dict) -> List[dict]:
     if pos is not None:
         if pos > 0:
             gapped_now = {row.get("tool") for row in ledger
-                          if row.get("status") == "gap"}
+                          if row.get("status") == "gap"} | {"correlation"}
             gone = sorted(same[pos - 1].get("_ok_tools", set())
                           - man.get("_ok_tools", set()) - gapped_now)
             for tool in gone:

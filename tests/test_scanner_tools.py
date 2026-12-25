@@ -364,7 +364,7 @@ class TestNuclei:
                    "target": "http://10.0.0.5:3000", "service_label": "Known-vulnerability probe",
                    "not_covered": "", "counts": {"total": 1}, "ledger": []}
             for name, obj in (("manifest.json", man), ("findings.json", [f._asdict()]),
-                              ("digest.json", {})):
+                              ("identities.json", {}), ("digest.json", {})):
                 with open(os.path.join(d, name), "w") as fh:
                     json.dump(obj, fh)
         md, count = squawk.report.report_markdown(root, "s")
@@ -1102,7 +1102,7 @@ class TestDockle:
         env = squawk.proc.child_env(["/usr/local/bin/dockle", "x"])
         assert "DOCKLE_IGNORES" not in env and "DOCKLE_OUTPUT_FILE" not in env
         assert env["DOCKLE_HOST"] == "unix:///var/run/docker.sock", "how to reach docker stays"
-        assert squawk.proc.child_env(["trivy", "image", "x"]) is None, "others inherit"
+        assert squawk.proc.child_env(["bandit", "-r", "x"]) is None, "others inherit"
 
     def test_the_engine_runs_it_from_the_raw_directory_and_records_what_it_set_aside(
             self, tmp_path, monkeypatch):
@@ -1433,10 +1433,12 @@ class TestSemgrepOwnRules:
         d = self._rules(tmp_path)
         ctx = squawk.RunContext("/t", "repo", str(tmp_path / "run"), "/t")
         assert squawk.STAGES["semgrep"].build(ctx)[0] == [
-            "semgrep", "--config", "auto", "--json", "--quiet", "/t"]
+            "semgrep", "--config", "p/default", "--json", "--verbose",
+            "--disable-nosem", "/t"]
         ctx.profile = self._profile(tmp_path / "ev", '[scanners.semgrep]\nrules = ["%s"]\n' % d)
         assert squawk.STAGES["semgrep"].build(ctx)[0] == [
-            "semgrep", "--config", "auto", "--config", "own-rules", "--json", "--quiet", "/t"]
+            "semgrep", "--config", "p/default", "--config", "own-rules", "--json", "--verbose",
+            "--disable-nosem", "/t"]
         assert squawk.STAGES["semgrep"].cwd_raw is True
         assert not (tmp_path / "run").exists(), "the builder wrote nothing"
 
@@ -1504,7 +1506,7 @@ class TestSemgrepOwnRules:
             _sh.copyfile(str(self._rules(tmp_path, "src-" + place.replace("/", "-"))
                              / "one.yml"), str(raw / "own-rules" / "one.yml"))
             code, out, err = squawk.run_cmd(
-                ["semgrep", "--config", "own-rules", "--json", "--quiet",
+                ["semgrep", "--config", "own-rules", "--json", "--verbose",
                  "--metrics=off", str(target)], str(raw), 300)
             assert code == 0, err[-300:]
             ids.append(sorted(r["check_id"] for r in json.loads(out)["results"]))
@@ -1872,3 +1874,39 @@ class TestSchemathesis:
              "detail": {"rule": "ST103"}}
         assert squawk.report.retest_for(f) == (
             "squawk run apiprobe --target <url>: ST103 no longer reported")
+
+
+class TestNoScannerReportsOnTheScan:
+    """semgrep sent its maker the number of findings and which rules fired, and
+    trivy its usage, after each run (watched through a proxy, 2026-12-24)."""
+
+    @pytest.mark.parametrize("tool, said", [
+        ("semgrep", {"SEMGREP_SEND_METRICS": "off"}),
+        ("trivy", {"TRIVY_DISABLE_TELEMETRY": "true", "TRIVY_SKIP_VERSION_CHECK": "true"})])
+    @pytest.mark.parametrize("before", [None, "on"])
+    def test_the_child_is_told_not_to(self, tmp_path, monkeypatch, tool, said, before):
+        """Through the real runner, whatever the caller's shell says."""
+        for name in said:
+            monkeypatch.delenv(name, raising=False)
+            if before:
+                monkeypatch.setenv(name, before)
+        fake = tmp_path / tool
+        fake.write_text("#!/bin/sh\nenv\n")
+        fake.chmod(0o755)
+        code, out, _err = squawk.run_cmd([str(fake), "scan"], str(tmp_path), 20)
+        seen = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        assert code == 0 and {k: seen.get(k) for k in said} == said
+        assert seen["PATH"] == os.environ["PATH"], "the rest of the environment is kept"
+
+    def test_another_tool_is_told_nothing(self, monkeypatch):
+        for name in list(os.environ):
+            if name.startswith(squawk.proc._OWN_SECRETS):
+                monkeypatch.delenv(name)
+        assert squawk.proc.child_env(["bandit", "-r", "."]) is None
+
+    def test_semgrep_can_run_with_its_reporting_off(self):
+        """`--config auto` stops with an error when it is off, and `--metrics`
+        given twice does too, so a profile's own must be the only one."""
+        cmd, _budget = squawk.stage_semgrep(squawk.RunContext("/t", "repo", "", ""))
+        assert "auto" not in cmd and not [a for a in cmd if a.startswith("--metrics")]
+        assert cmd[:3] == ["semgrep", "--config", "p/default"]

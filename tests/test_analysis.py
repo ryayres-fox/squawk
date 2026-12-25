@@ -57,6 +57,8 @@ class TestAFirstRunHasNoLastTime:
             (d / "manifest.json").write_text(
                 json.dumps(dict(self._man(rid, target), ledger=[], counts={})),
                 encoding="utf-8")
+            (d / "findings.json").write_text("[]", encoding="utf-8")
+            (d / "identities.json").write_text("{}", encoding="utf-8")
         return str(root)
 
     def test_the_first_run_of_a_target_has_no_position_behind_it(self, tmp_path):

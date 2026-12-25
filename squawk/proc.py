@@ -9,6 +9,7 @@ because the package star-imports this module as it does every other. A test
 that patches one of these names patches it in the module that looks it up.
 """
 
+import contextlib
 import logging
 import os
 import shutil
@@ -16,7 +17,7 @@ import signal
 import subprocess
 import threading
 import time
-from typing import Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Callable, Dict, List, Mapping, NamedTuple, Optional, Tuple
 
 # The same logger `core` writes to: `logging.getLogger` returns one object per
 # name.
@@ -25,6 +26,11 @@ LOG = logging.getLogger("squawk")
 #: The exit code of a program stopped because it ran past its time, as
 #: `timeout(1)` uses it.
 TIMED_OUT = 124
+
+#: How a program's output is read. A file name need not be UTF-8, and one name
+#: that was not used to end the run and lose what every scanner had found. The
+#: bytes that are not text read as U+FFFD, which leaves a JSON report readable.
+_BAD_BYTES = "replace"
 
 
 def env(name: str) -> Optional[str]:
@@ -42,8 +48,9 @@ def capture(argv: List[str], timeout: float) -> Tuple[str, str]:
     """Run a short command (a scanner's version query) and return its stdout
     and stderr. Raises what `subprocess.run` raises; the caller decides what a
     failure means."""
-    out = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
-                         env=child_env(argv))
+    out = subprocess.run(argv, capture_output=True, timeout=timeout,
+                         env=child_env(argv),
+                         encoding="utf-8", errors=_BAD_BYTES)
     return out.stdout or "", out.stderr or ""
 
 
@@ -53,8 +60,9 @@ def ask(argv: List[str], timeout: float) -> Tuple[int, str, str]:
     program is missing, 124 when it ran past `timeout`, 126 for any other
     start failure, with the reason in stderr."""
     try:
-        out = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
-                             env=child_env(argv))
+        out = subprocess.run(argv, capture_output=True, timeout=timeout,
+                             env=child_env(argv),
+                             encoding="utf-8", errors=_BAD_BYTES)
     except FileNotFoundError as exc:
         return 127, "", str(exc)
     except subprocess.TimeoutExpired:
@@ -97,23 +105,45 @@ class RunInterrupted(BaseException):
         return "server stopped mid-run"
 
 
+#: How long what is left of a group gets once its first process has gone.
+_WORKER_GRACE_SECONDS = 1.0
+
+
+def _group_alive(pgid: int) -> bool:
+    """Whether any process is left in this process group."""
+    try:
+        os.killpg(pgid, 0)
+    except OSError:
+        return False
+    return True
+
+
 def _kill_group(proc: "subprocess.Popen[str]", grace: float = CHILD_GRACE_SECONDS) -> None:
-    """SIGTERM the child's process group, wait, then SIGKILL what is left."""
+    """SIGTERM the child's process group, wait, then SIGKILL what is left.
+
+    What is left includes the workers of a scanner whose first process has
+    gone. This stopped at that process, so a worker that ignored SIGTERM, or
+    held the output open after the scanner had exited, went on with the scan
+    after the run said it had stopped."""
     for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 1.0)):
         if proc.poll() is not None:
-            return
+            break
         try:
             os.killpg(proc.pid, sig)
-        except (ProcessLookupError, PermissionError, OSError):
+        except OSError:
             try:
                 proc.send_signal(sig)
             except OSError:
-                return
+                break
         try:
             proc.wait(timeout=wait)
-            return
         except subprocess.TimeoutExpired:
             continue
+    until = time.monotonic() + min(grace, _WORKER_GRACE_SECONDS)
+    while _group_alive(proc.pid) and time.monotonic() < until:
+        time.sleep(0.02)
+    with contextlib.suppress(OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
 
 
 #: How many Ctrl-Cs one cleanup step absorbs before it gives up and says so.
@@ -212,8 +242,9 @@ def _container_alive(name: str) -> Optional[bool]:
         return None
     try:
         res = subprocess.run([docker, "ps", "-q", "--filter", "name=^/%s$" % name],
-                             capture_output=True, text=True, timeout=20,
-                             env=child_env([docker]))
+                             capture_output=True, timeout=20,
+                             env=child_env([docker]),
+                             encoding="utf-8", errors=_BAD_BYTES)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if res.returncode != 0:
@@ -240,8 +271,9 @@ def stop_container(name: str, wait: float = 10.0) -> Dict[str, object]:
         return out
     docker = shutil.which("docker") or "docker"
     try:
-        res = subprocess.run([docker, "kill", name], capture_output=True, text=True,
-                             timeout=wait + 20, env=child_env([docker]))
+        res = subprocess.run([docker, "kill", name], capture_output=True,
+                             timeout=wait + 20, env=child_env([docker]),
+                             encoding="utf-8", errors=_BAD_BYTES)
         if res.returncode != 0:
             out["detail"] = (res.stderr or res.stdout).strip()[:200]
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -265,7 +297,7 @@ def terminate_children(grace: float = CHILD_GRACE_SECONDS) -> List[Dict[str, obj
     and for a container whether `docker ps` confirms it is gone. A caller that
     prints "stopped" prints it from this, not from having sent a signal."""
     with _CHILDREN_LOCK:
-        live = [p for p in _CHILDREN.values() if p.poll() is None]
+        live = [p for p in _CHILDREN.values() if p.poll() is None or _group_alive(p.pid)]
     out: List[Dict[str, object]] = []
     for proc in live:
         argv = list(proc.args) if isinstance(proc.args, (list, tuple)) else [str(proc.args)]
@@ -316,31 +348,114 @@ def _is_aws(cmd: List[str]) -> bool:
     return bool(cmd) and os.path.basename(cmd[0]) == "aws"
 
 
-# Environment variables a scanner reads that change what it reports, with
-# nothing in its output to say so. Measured against dockle 0.4.15:
-# DOCKLE_IGNORES=CIS-DI-0006 removed that check and counted it as passed, and
-# DOCKLE_OUTPUT_FILE sends the report to a file and leaves stdout empty. A
-# child of these scanners runs without them, and the run records which were
-# set and set aside.
-SCANNER_ENV_IGNORED: Dict[str, Tuple[str, ...]] = {
+class EnvRule(NamedTuple):
+    """Which of the caller's variables a scanner runs without: every one that
+    starts with one of `prefixes`, and each of `names`, except those that start
+    with one of `keeps`."""
+    prefixes: Tuple[str, ...] = ()
+    names: Tuple[str, ...] = ()
+    keeps: Tuple[str, ...] = ()
+
+
+# Variables that change what a scanner reports, with nothing in its output to
+# say so. A child of these scanners runs without them, and the run records which
+# were set and set aside. The whole prefix goes, not a list of names: trivy,
+# grype, syft and checkov read some hundreds between them, and more with each
+# release. What is kept is how a scanner reaches something: a registry login, a
+# mirror, a cache, a certificate, a time limit. A setting that is meant goes in
+# the profile's `extra_args`, where the run records it.
+#
+# Measured on one small tree, 2026-12-24, each still exiting 0:
+# TRIVY_SEVERITY=CRITICAL took `trivy config` from 17 findings to 0,
+# CKV_FRAMEWORK=helm took checkov from 17 to 0, GITLEAKS_CONFIG took gitleaks
+# from 2 to 0, GRYPE_ONLY_NOTFIXED grype from 14 to 0, SYFT_DEFAULT_CATALOGERS
+# syft from 4 packages to 0, and HADOLINT_IGNORE hadolint from 4 to 2 though
+# its configuration is pinned. SEMGREP_BASELINE_COMMIT and ZIZMOR_CONFIG stop
+# those two with an error. NMAPDIR took `nmap -F` from 100 ports to 1.
+SCANNER_ENV_IGNORED: Dict[str, EnvRule] = {
+    "trivy": EnvRule(("TRIVY_",), keeps=(
+        "TRIVY_USERNAME", "TRIVY_PASSWORD", "TRIVY_REGISTRY_TOKEN", "TRIVY_INSECURE",
+        "TRIVY_CACERT", "TRIVY_CACHE_", "TRIVY_REDIS_", "TRIVY_DOCKER_HOST",
+        "TRIVY_PODMAN_HOST", "TRIVY_TIMEOUT", "TRIVY_DB_REPOSITORY",
+        "TRIVY_JAVA_DB_REPOSITORY", "TRIVY_CHECKS_BUNDLE_REPOSITORY",
+        # A machine with no way out. The age of the database is on the report.
+        "TRIVY_SKIP_DB_UPDATE", "TRIVY_SKIP_JAVA_DB_UPDATE", "TRIVY_SKIP_CHECK_UPDATE",
+        # Set by Squawk itself (SCANNER_ENV_SET), so not set aside.
+        "TRIVY_DISABLE_TELEMETRY", "TRIVY_SKIP_VERSION_CHECK")),
+    "grype": EnvRule(("GRYPE_",), keeps=(
+        "GRYPE_DB_", "GRYPE_REGISTRY_", "GRYPE_CHECK_FOR_APP_UPDATE")),
+    "syft": EnvRule(("SYFT_",), keeps=(
+        "SYFT_REGISTRY_", "SYFT_CACHE_", "SYFT_CHECK_FOR_APP_UPDATE", "SYFT_PARALLELISM")),
+    # BC_API_KEY also makes checkov send its results to its maker's platform.
+    "checkov": EnvRule(("CKV_", "CHECKOV_", "BC_"), keeps=(
+        "BC_CA_BUNDLE", "CKV_CACHE_DIR", "CKV_SKIP_PACKAGE_UPDATE_CHECK")),
+    "gitleaks": EnvRule(("GITLEAKS_",)),
+    "hadolint": EnvRule(("HADOLINT_",)),
+    "zizmor": EnvRule(("ZIZMOR_",)),
+    "semgrep": EnvRule(("SEMGREP_",), keeps=(
+        "SEMGREP_APP_TOKEN", "SEMGREP_APP_URL", "SEMGREP_URL", "SEMGREP_SETTINGS_FILE",
+        "SEMGREP_ENABLE_VERSION_CHECK", "SEMGREP_SEND_METRICS")),
+    # SCHEMATHESIS_HOOKS loads code that can drop a test or a check.
+    "schemathesis": EnvRule(("SCHEMATHESIS_",)),
+    "nmap": EnvRule(names=("NMAPDIR",)),
     # nuclei uploads its results to ProjectDiscovery's cloud when these say so
     # (measured, 0.x and 3.x). A finding about a target leaving the machine is
-    # the thing Squawk exists not to do (PRODUCT rule 6).
-    "nuclei": ("PDCP_API_KEY", "PDCP_TEAM_ID", "PDCP_API_SERVER",
-               "ENABLE_CLOUD_UPLOAD", "PDCP_DASHBOARD_URL"),
-    "dockle": ("DOCKLE_IGNORES", "DOCKLE_ACCEPT_KEYS", "DOCKLE_REJECT_KEYS",
-               "DOCKLE_ACCEPT_FILES", "DOCKLE_REJECT_FILES",
-               "DOCKLE_ACCEPT_FILE_EXTENSIONS", "DOCKLE_REJECT_FILE_EXTENSIONS",
-               "DOCKLE_EXIT_CODE", "DOCKLE_EXIT_LEVEL", "DOCKLE_OUTPUT_FORMAT",
-               "DOCKLE_OUTPUT_FILE"),
+    # the thing Squawk exists not to do (PRODUCT rule 6). NUCLEI_CONFIG_DIR
+    # moves the configuration that `core.nuclei_config_refusal` reads.
+    "nuclei": EnvRule(("PDCP_",), names=("ENABLE_CLOUD_UPLOAD", "NUCLEI_CONFIG_DIR")),
+    # DOCKLE_IGNORES=CIS-DI-0006 removed that check and counted it as passed
+    # (0.4.15), and DOCKLE_OUTPUT_FILE leaves stdout empty.
+    "dockle": EnvRule(("DOCKLE_",), keeps=(
+        "DOCKLE_AUTH_URL", "DOCKLE_USERNAME", "DOCKLE_PASSWORD", "DOCKLE_HOST",
+        "DOCKLE_CERT_PATH", "DOCKLE_INSECURE", "DOCKLE_NON_SSL", "DOCKLE_TIMEOUT")),
 }
+
+
+# What a scanner is told in its environment so that it does not report on the
+# scan. Watched through a proxy, 2026-12-24: semgrep sent metrics.semgrep.dev a
+# lasting user id, the languages, the number of findings and a hash of each rule
+# that fired, and a hash of the repository's address when it ran inside one;
+# trivy asked check.trivy.dev, whose own help calls it anonymous usage data and
+# a version check. In the environment and not on the command line, because
+# semgrep refuses `--metrics` given twice and a profile may give it.
+SCANNER_ENV_SET: Dict[str, Dict[str, str]] = {
+    "semgrep": {"SEMGREP_SEND_METRICS": "off"},
+    "trivy": {"TRIVY_DISABLE_TELEMETRY": "true", "TRIVY_SKIP_VERSION_CHECK": "true"},
+}
+
+
+#: The variables that tell git, and what runs git, to use another repository
+#: than the one it is pointed at. git sets some of them for a hook, so gitleaks
+#: started from one read that repository's history as the target's. The list is
+#: git's own (`git rev-parse --local-env-vars`), less its GIT_CONFIG ones.
+GIT_PLACES = frozenset({
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_DIR", "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE"})
+
+#: The scanners that send requests to a running target. A proxy between the two
+#: is another host: it gets the traffic and any login in it, and its answers
+#: were read as the target's.
+_LIVE_SCANNERS = frozenset({"schemathesis", "nuclei", "nmap"})
+_PROXY_NAMES = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"})
+
+
+def proxies_set() -> List[str]:
+    """The proxy variables in this environment, which no live probe obeys."""
+    return sorted(k for k in os.environ if k.upper() in _PROXY_NAMES)
 
 
 def env_set_aside(cmd: List[str]) -> List[str]:
     """The variables in this environment that `cmd`'s scanner would read and
     Squawk withholds from it."""
-    names = SCANNER_ENV_IGNORED.get(os.path.basename(cmd[0])) if cmd else None
-    return sorted(k for k in (names or ()) if k in os.environ)
+    if not cmd:
+        return []
+    tool = os.path.basename(cmd[0])
+    rule = SCANNER_ENV_IGNORED.get(tool, EnvRule())
+    aside = [k for k in os.environ if k in GIT_PLACES or (
+        (k in rule.names or k.startswith(rule.prefixes)) and not k.startswith(rule.keeps))]
+    return sorted(aside + (proxies_set() if tool in _LIVE_SCANNERS else []))
 
 
 # promptfoo reads provider keys from its environment, and calls home on every
@@ -372,7 +487,8 @@ def child_env(cmd: List[str]) -> Optional[Dict[str, str]]:
         return aws_child_env()
     aside = env_set_aside(cmd)
     child = {k: v for k, v in without_own_secrets().items() if k not in aside}
-    return child if len(child) < len(os.environ) else None
+    told = SCANNER_ENV_SET.get(os.path.basename(cmd[0]), {}) if cmd else {}
+    return {**child, **told} if told or len(child) < len(os.environ) else None
 
 
 def _with_extra(base: Optional[Dict[str, str]],
@@ -391,9 +507,9 @@ def run_cmd(cmd: List[str], cwd: Optional[str], timeout: int,
     `extra_env` is added last."""
     try:
         proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True,
-                                start_new_session=True,
-                                env=_with_extra(child_env(cmd), extra_env))
+                                stderr=subprocess.PIPE, start_new_session=True,
+                                env=_with_extra(child_env(cmd), extra_env),
+                                encoding="utf-8", errors=_BAD_BYTES)
     except FileNotFoundError:
         return 127, "", "binary not found"
     except Exception as exc:  # a bad scanner must never crash the run
@@ -430,10 +546,13 @@ def run_cmd(cmd: List[str], cwd: Optional[str], timeout: int,
 __all__ = [
     'CHILD_GRACE_SECONDS',
     'CLEANUP_TRIES',
+    'GIT_PLACES',
     'LOG',
     'SCANNER_ENV_IGNORED',
+    'SCANNER_ENV_SET',
     'STOP_REQUESTED',
     'TIMED_OUT',
+    'EnvRule',
     'RunInterrupted',
     'ask',
     'aws_child_env',
@@ -443,6 +562,7 @@ __all__ = [
     'env',
     'env_set_aside',
     'promptfoo_child_env',
+    'proxies_set',
     'run_cmd',
     'stop_container',
     'terminate_children',

@@ -1663,6 +1663,8 @@ class TestAssetInventoryPage:
         run = root / rid
         run.mkdir(parents=True)
         (run / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (run / "findings.json").write_text("[]", encoding="utf-8")
+        (run / "identities.json").write_text("{}", encoding="utf-8")
         if assets is not None:
             (run / "assets.json").write_text(json.dumps(assets), encoding="utf-8")
         return run

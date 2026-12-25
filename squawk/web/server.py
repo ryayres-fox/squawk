@@ -108,6 +108,10 @@ class SquawkHandler(BaseHTTPRequestHandler):
     One server serves one evidence root and one default repository, set on a
     subclass by `make_handler`; every request reads them from there."""
     server_version = "Squawk/2"
+    #: Seconds a client may go quiet while it sends a request. Without it, one
+    #: that promises a body and never sends it holds a thread for good. `_send`
+    #: lifts it: a long report down a slow tunnel is not a stalled request.
+    timeout = 30.0
     evidence_root: str = ""
     repo: Optional[str] = None
 
@@ -140,6 +144,7 @@ class SquawkHandler(BaseHTTPRequestHandler):
     def _send(self, body: bytes, code: int = 200,
               ctype: str = "text/html; charset=utf-8",
               headers: Optional[Dict[str, str]] = None) -> None:
+        self.connection.settimeout(None)
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -463,8 +468,18 @@ class SquawkHandler(BaseHTTPRequestHandler):
         length = self._post_length()
         if length is None:
             return
+        raw = self.rfile.read(length)
+        if len(raw) < length:
+            # The client hung up partway. Half a form is still a form: a
+            # sign-off went into the sealed ledger without its note.
+            LOG.warning("REFUSED POST: %s promised %d bytes and sent %d; nothing was recorded",
+                        urlparse(self.path).path, length, len(raw))
+            self._send(page("Refused", empty_state(
+                "shield", "Bad request",
+                "The request stopped partway. Nothing was recorded."), "", ""), 400)
+            return
         try:
-            text = self.rfile.read(length).decode("utf-8")
+            text = raw.decode("utf-8")
         except UnicodeDecodeError:
             LOG.warning("REFUSED POST: the body is not UTF-8")
             self._send(page("Refused", empty_state(

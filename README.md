@@ -22,6 +22,7 @@ python3 squawk.py --doctor                 # what's installed, what's missing, a
 python3 squawk.py --run selfaudit          # audit this machine, not a target
 python3 squawk.py --list-services          # the nineteen services
 python3 squawk.py --run compliance --repo /path/to/checkout
+python3 squawk.py --run contraband --repo /path/to/checkout --strict   # in a script: exit 3 if it could not fully look
 python3 squawk.py sarif > squawk.sarif        # the last run, as SARIF 2.1.0
 
 # an engagement: tag the runs, record what you find by hand, compile it
@@ -55,6 +56,11 @@ one the page says so, and the report's page prints to PDF from any browser.
 `--doctor` exits non-zero on exactly two conditions: no scanner at all, or an
 unwritable evidence root. Every other absence prints as a gap with a reason and
 still exits 0, because it narrows what you can run rather than stopping you.
+
+`--run` exits 0 once the run is written, even when a scanner failed. With
+`--strict` it exits 3 when a scanner did not fully report. Findings do not
+change either code. The table is in
+[`SETUP.md`](docs/SETUP.md#running-it-from-a-script).
 
 To stand it up on Kali against a containerized target end to end, meaning Docker,
 the target, recon, DAST and the full scanner set, follow [`SETUP.md`](docs/SETUP.md).
@@ -269,12 +275,13 @@ The correctness guarantees are the reason it exists:
 - **Stable identity.** A finding's identity carries no timestamp or absolute path,
   so two identical runs diff to nothing and a real change stands out.
 - **Silent is not resolved** (from iteration 2): a scanner that did not run in
-  both runs is reported silent, not fixed.
-- **The scanned code can speak for itself.** gitleaks, bandit, checkov and semgrep
-  obey a config file in the tree they scan, and it can hide a finding. The run
-  names the file. It does not name comments that do the same on one line, such
-  as `# nosec`, so read a clean result from code you do not trust with that in
-  mind.
+  both runs is reported silent, not fixed. The same holds for a file it could not
+  parse, and for a run that stopped partway or was damaged since.
+- **The scanned code can speak for itself.** gitleaks, bandit, checkov, semgrep
+  and osv-scanner obey a config file in the tree they scan, and it can hide a
+  finding. The run names the file. A comment such as `# nosec` cannot hide one: the finding is
+  reported, marked with the comment. trivy is the exception, with no option for
+  it, so the run names the files whose `trivy:ignore` comments it obeyed.
 
 ## The charter
 
@@ -385,7 +392,7 @@ on a command line, where shell history keeps it.
 | `SQUAWK_AWS_IMDS` | yes | no | `1` lets the `aws` CLI use the instance-metadata address, the machine's own role. Unset, Squawk turns it off for every `aws` it starts. |
 | `SQUAWK_CLOUD_ACK` | yes | no | `1` acknowledges that a cloud run reads a live AWS account. Without it a cloud run is refused. |
 | `SQUAWK_CLOUD_PROFILES_ACK` | yes | no | `1` lets the profile probe ask every local AWS CLI profile who it is. That can assume roles and run `credential_process` commands. |
-| `SQUAWK_DAST_ACK` | yes | no | `1` allows a DAST run at a public address. Without it only private, loopback and link-local addresses are allowed. |
+| `SQUAWK_DAST_ACK` | yes | no | `1` allows a DAST run at a public address. Without it every address the name resolves to, IPv6 included, has to be private, loopback or link-local. |
 | `SQUAWK_EDITOR` | no | no | The editor for a hand-written note (then `EDITOR`, then `vi`). |
 | `SQUAWK_EVIDENCE` | yes | no | The evidence root when `--evidence` is not given. |
 | `SQUAWK_GARAK_BIN` | yes | no | The garak executable, for an install that is not on `PATH`. |

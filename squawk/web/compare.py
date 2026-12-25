@@ -76,6 +76,12 @@ def risk_trend(runs: List[dict]) -> str:
             + "".join(dots) + "</svg>")
 
 
+def _coverage_by_tool(man: dict) -> dict:
+    """{tool: (status, coverage)} from a run's ledger."""
+    return {row.get("tool"): (row.get("status"), row.get("coverage"))
+            for row in man.get("ledger", [])}
+
+
 def view_compare(root: str, run_id: Optional[str]) -> str:
     """What a rescan changed against the previous run of the same target:
     remediated (present before, gone now), new, and coverage that moved. A
@@ -127,6 +133,9 @@ def view_compare(root: str, run_id: Optional[str]) -> str:
         if info["silent"]:
             silent.append((tool, info["reason"]))
             continue
+        if info.get("not_read"):
+            silent.append((tool, "%d finding(s) from before are in files it did not read "
+                                 "in full this time" % len(info["not_read"])))
         for ident in info["removed"]:
             if (tool, ident) in old_by:
                 remediated.append(old_by[(tool, ident)])
@@ -135,12 +144,7 @@ def view_compare(root: str, run_id: Optional[str]) -> str:
                 added.append(new_by[(tool, ident)])
         persisting += info["unchanged"]
 
-    def cov_map(m):
-        out = {}
-        for row in m.get("ledger", []):
-            out[row.get("tool")] = (row.get("status"), row.get("coverage"))
-        return out
-    oc, nc = cov_map(prior), cov_map(man)
+    oc, nc = _coverage_by_tool(prior), _coverage_by_tool(man)
     cov_rows = []
     for tool in sorted(set(oc) | set(nc)):
         ostat, ocov = oc.get(tool, (None, None))

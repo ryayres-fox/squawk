@@ -5,6 +5,7 @@ import json
 import os
 import re
 import socket
+import sys
 from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple, Union
 from urllib.parse import urlparse
 
@@ -23,6 +24,7 @@ from squawk.core import (
     redact_identifiers,
     semgrep_rule_files,
     tool_path,
+    walk_tree,
 )
 from squawk.probes import (
     LOCATION_LIMIT,
@@ -45,13 +47,15 @@ from squawk.probes import (
     webauth_probe,
 )
 from squawk.proc import env, run_cmd
-from squawk.relay import Scope
+from squawk.relay import Scope, is_private_address, resolved_addresses
+from squawk.scanners import IGNORE_COMMENTS
 
 
 def stage_gitleaks(ctx: RunContext) -> Tuple[List[str], int]:
     src = ctx.target
     cmd = ["gitleaks", "detect", "--source", src, "--report-format", "json",
-           "--report-path", "-", "--redact", "--exit-code", "0"]
+           "--report-path", "-", "--redact", "--exit-code", "0",
+           IGNORE_COMMENTS["gitleaks"].flag]
     # `--no-git` was decided by SCOPE alone, and scope is what the operator
     # ASKED for; `.git` is what is actually there. Pointed at a directory that
     # holds repositories rather than being one -- "GitHub Repos/example" --
@@ -110,17 +114,22 @@ def stage_trufflehog(ctx: RunContext) -> Tuple[List[str], int]:
     # itself on every run and replaces itself with it.
     return ["trufflehog", "filesystem", ctx.target, "--json",
             "--no-verification", "--no-update", "--no-color",
+            IGNORE_COMMENTS["trufflehog"].flag,
             "--exclude-paths", config_path(ctx.raw_path, TRUFFLEHOG_EXCLUDE_SUFFIX)], 600
 
 
 def stage_semgrep(ctx: RunContext) -> Tuple[List[str], int]:
-    cmd = ["semgrep", "--config", "auto"]
+    # `auto` refuses to run unless semgrep may report on the scan (SCANNER_ENV_SET).
+    # `p/default` loads the same rules: on this repository, 2026-12-24, both ran
+    # 642 rules over 332 files and gave the same 41 findings.
+    cmd = ["semgrep", "--config", "p/default"]
     profile = getattr(ctx, "profile", None)
     if profile is not None and profile.semgrep_rules():
         # Relative on purpose: the stage runs from the raw directory, where
         # the runner has copied the rules (`semgrep_bundle`).
         cmd += ["--config", OWN_RULES_DIR]
-    return [*cmd, "--json", "--quiet", ctx.target], 1200
+    # --verbose, or the report does not list the files semgrep left out.
+    return [*cmd, "--json", "--verbose", IGNORE_COMMENTS["semgrep"].flag, ctx.target], 1200
 
 
 def semgrep_bundle(ctx: RunContext) -> List[Tuple[str, str]]:
@@ -134,7 +143,7 @@ def semgrep_bundle(ctx: RunContext) -> List[Tuple[str, str]]:
 
 
 def stage_bandit(ctx: RunContext) -> Tuple[List[str], int]:
-    return ["bandit", "-r", ctx.target, "-f", "json", "-q"], 600
+    return ["bandit", "-r", ctx.target, "-f", "json", "-q", IGNORE_COMMENTS["bandit"].flag], 600
 
 
 # The names a Dockerfile goes by. `Containerfile` is podman's and buildah's,
@@ -165,7 +174,7 @@ def is_dockerfile(name: str) -> bool:
 HADOLINT_CONFIG = "ignored: []\n"
 
 
-def dockerfiles_in(root: str, limit: int = 500) -> List[str]:
+def dockerfiles_in(root: str) -> List[str]:
     """Every Dockerfile under `root`, sorted, skipping `.git`, `node_modules`
     (a package's own build files are not this repository's) and the
     directories whose findings would be excluded anyway. A file target is
@@ -173,31 +182,39 @@ def dockerfiles_in(root: str, limit: int = 500) -> List[str]:
     if os.path.isfile(root):
         return [root] if is_dockerfile(os.path.basename(root)) else []
     found: List[str] = []
-    for cur, dirs, files in os.walk(root):
+    for cur, dirs, files in walk_tree(root):
         rel = os.path.relpath(cur, root)
-        dirs[:] = sorted(d for d in dirs if d not in (".git", "node_modules")
-                         and not is_contaminated(os.path.join(rel, d)))
-        for name in sorted(files):
-            if is_dockerfile(name):
-                found.append(os.path.join(cur, name))
-                if len(found) >= limit:
-                    return found
+        dirs[:] = [d for d in dirs if d not in (".git", "node_modules")
+                   and not is_contaminated(os.path.join(rel, d))]
+        found += [os.path.join(cur, name) for name in files if is_dockerfile(name)]
     return found
 
 
+#: The most files one command names, so that the command line stays inside what
+#: the system allows. The stage counts the rest as skipped, and is then a gap.
+HANDED_LIMIT = 500
+
+
+def _hand_over(ctx: RunContext, files: List[str], unit: str, none: str) -> List[str]:
+    """The files to put on a scanner's command line, at most `HANDED_LIMIT`.
+    What it was given, and what was left out, go in `ctx.handed` before the run:
+    a report that lists only what it flagged says neither, and a tree with none
+    of them is "examined 0", a gap and not a clean result."""
+    given = [os.path.abspath(f) for f in files[:HANDED_LIMIT]]
+    ctx.handed = Coverage(len(given), unit, len(files) - len(given), 0,
+                          "" if given else none)
+    return given
+
+
 def stage_hadolint(ctx: RunContext) -> Tuple[List[str], int]:
-    files = [os.path.abspath(f) for f in dockerfiles_in(ctx.target)]
-    # hadolint's report names no file it found clean, so what it examined is
-    # what it was given. Recorded here, before the run, so a tree with none is
-    # "examined 0 Dockerfiles" and a gap, not a clean result.
-    ctx.handed = Coverage(len(files), "Dockerfiles", 0, 0,
-                          "" if files else "no Dockerfile in the tree")
+    files = _hand_over(ctx, dockerfiles_in(ctx.target), "Dockerfiles",
+                       "no Dockerfile in the tree")
     if not files:
         return [], 0
     # --no-fail: hadolint exits 1 for "found something", which would leave the
     # exit code unable to tell a finding from a file it could not open.
     return ["hadolint", "-c", config_path(ctx.raw_path), "--no-fail",
-            "--no-color", "-f", "json", *files], 120
+            "--no-color", IGNORE_COMMENTS["hadolint"].flag, "-f", "json", *files], 120
 
 
 _WORKFLOW_SUFFIXES = (".yml", ".yaml")
@@ -1263,12 +1280,10 @@ def workflow_assets(root: str) -> Inventory:
 
 
 def stage_zizmor(ctx: RunContext) -> Tuple[List[str], int]:
-    files = [os.path.abspath(f) for f in workflow_files_in(ctx.target)]
-    # zizmor's report lists what it flagged and nothing else. Recorded here,
-    # before the run, so a tree with no workflow is "examined 0" and a gap; its
-    # own log, when it prints one, replaces this count (scanners._cov_zizmor).
-    ctx.handed = Coverage(len(files), "workflow files", 0, 0,
-                          "" if files else "no GitHub Actions workflow in the tree")
+    # zizmor's own log, when it prints one, replaces this count of what it read
+    # (scanners._cov_zizmor).
+    files = _hand_over(ctx, workflow_files_in(ctx.target, limit=sys.maxsize),
+                       "workflow files", "no GitHub Actions workflow in the tree")
     if not files:
         return [], 0
     # --offline: no request to GitHub, so nothing about the repository leaves
@@ -1293,11 +1308,14 @@ def stage_checkov(ctx: RunContext) -> Tuple[List[str], int]:
 
 
 def stage_trivy_config(ctx: RunContext) -> Tuple[List[str], int]:
-    return ["trivy", "config", "-f", "json", "-q", ctx.target], 900
+    # Never -q: trivy names a file it could not parse in its log and nowhere else.
+    return ["trivy", "config", "-f", "json", ctx.target], 900
 
 
 def stage_trivy_fs(ctx: RunContext) -> Tuple[List[str], int]:
-    return ["trivy", "fs", "-f", "json", "-q", ctx.target], 900
+    # --debug: a broken lock file is logged at that level only. The runner keeps
+    # what matters of it (scanners.trivy_log).
+    return ["trivy", "fs", "-f", "json", "--debug", ctx.target], 900
 
 
 def stage_dockle(ctx: RunContext) -> Tuple[List[str], int]:
@@ -1307,7 +1325,7 @@ def stage_dockle(ctx: RunContext) -> Tuple[List[str], int]:
 
 
 def stage_trivy_image(ctx: RunContext) -> Tuple[List[str], int]:
-    return ["trivy", "image", "-f", "json", "-q", ctx.target], 900
+    return ["trivy", "image", "-f", "json", "--debug", ctx.target], 900
 
 
 def stage_osv_scanner(ctx: RunContext) -> Tuple[List[str], int]:
@@ -1331,14 +1349,24 @@ def stage_osv_scanner(ctx: RunContext) -> Tuple[List[str], int]:
 
 def stage_syft(ctx: RunContext) -> Tuple[List[str], int]:
     # syft scans a directory path or an image name identically by position.
-    return ["syft", "-q", "-o", "syft-json", ctx.target], 900
+    return ["syft", "-c", config_path(ctx.raw_path), "-q", "-o", "syft-json",
+            ctx.target], 900
 
 
 def stage_grype(ctx: RunContext) -> Tuple[List[str], int]:
     sbom = ctx.artifacts.get("sbom")
     if not sbom:
         return [], 0  # signals "skipped — no SBOM to read"
-    return ["grype", "-q", "-o", "json", "sbom:%s" % sbom], 900
+    return ["grype", "-c", config_path(ctx.raw_path), "-q", "-o", "json",
+            "sbom:%s" % sbom], 900
+
+
+# syft and grype each read a file of their own from the working directory and
+# from the home directory, and `exclude:` or `ignore:` there drops packages and
+# matches unsaid: `~/.grype.yaml` took a run from 14 to 0, `~/.syft.yaml` from 4
+# packages to 1 (0.124.0 and 1.58.0). `-c` with an empty one stops both. A
+# profile's `-c` comes after this one and still counts.
+ANCHORE_CONFIG = "{}\n"
 
 
 # The ZAP image by digest, not by the `stable` tag, which was a different
@@ -1806,23 +1834,28 @@ STAGES: Dict[str, StageSpec] = {
     # From the raw directory, so the profile's rules copied there are
     # named `own-rules.<id>` wherever Squawk runs. The registry's rules and
     # the files scanned were measured the same from either directory.
-    "semgrep": StageSpec("semgrep", "auto", stage_semgrep, cwd_raw=True,
+    "semgrep": StageSpec("semgrep", "default", stage_semgrep, cwd_raw=True,
                          bundle=semgrep_bundle),
     "bandit": StageSpec("bandit", "recursive", stage_bandit),
-    "checkov": StageSpec("checkov", "directory", stage_checkov),
+    # checkov and trivy obey a `.checkov.yaml`, `trivy.yaml` or `.trivyignore` in
+    # their working directory: started beside one, trivy went from 17 findings
+    # to 0. The run's raw directory holds none.
+    "checkov": StageSpec("checkov", "directory", stage_checkov, cwd_raw=True),
     "hadolint": StageSpec("hadolint", "dockerfile", stage_hadolint,
                           config=HADOLINT_CONFIG),
     "zizmor": StageSpec("zizmor", "workflows", stage_zizmor),
-    "trivy-config": StageSpec("trivy", "config", stage_trivy_config),
-    "trivy-fs": StageSpec("trivy", "fs", stage_trivy_fs),
-    "trivy-image": StageSpec("trivy", "image", stage_trivy_image),
+    "trivy-config": StageSpec("trivy", "config", stage_trivy_config, cwd_raw=True),
+    "trivy-fs": StageSpec("trivy", "fs", stage_trivy_fs, cwd_raw=True),
+    "trivy-image": StageSpec("trivy", "image", stage_trivy_image, cwd_raw=True),
     # dockle reads `.dockleignore` from its working directory: one there
     # holding CIS-DI-0001 removed the root-user warning from the run and
     # counted it as passed (0.4.15). The run's raw directory holds none.
     "dockle": StageSpec("dockle", "image", stage_dockle, cwd_raw=True),
     "osv-scanner": StageSpec("osv-scanner", "source", stage_osv_scanner),
-    "syft": StageSpec("syft", "sbom", stage_syft, produces="sbom"),
-    "grype": StageSpec("grype", "cve", stage_grype, requires="sbom"),
+    "syft": StageSpec("syft", "sbom", stage_syft, produces="sbom",
+                      config=ANCHORE_CONFIG),
+    "grype": StageSpec("grype", "cve", stage_grype, requires="sbom",
+                       config=ANCHORE_CONFIG),
     "schemathesis": StageSpec("schemathesis", "apifuzz", stage_schemathesis,
                               writes_report=True, cwd_raw=True,
                               check=schema_off_target),
@@ -2345,11 +2378,13 @@ def dast_target_ok(url: str) -> Tuple[bool, str]:
     loopback bind guard. Aiming an active scan at something you do not own is
     the one-line mistake this rail exists to stop.
 
-    What it checks is the **resolved address**, not the name: a hostname that
-    answers with a public A record is refused, and one that answers with
-    `127.0.0.1` is allowed. Decimal and hexadecimal spellings of an address
-    normalise, a URL with a port is handled, and a name that does not resolve
-    fails closed.
+    What it checks is **every address the name resolves to**, not the name: one
+    public address among them, IPv6 included, is refused, because a scanner may
+    try that one first. A name that answers only with `127.0.0.1` is allowed.
+    Decimal and hexadecimal spellings of an address normalise, a URL with a
+    port is handled, and a name that does not resolve fails closed. The name
+    could answer differently a moment later; the stages that run behind the
+    gate (`relay.ScopeGate`) hold the address, the others look it up again.
 
     What it does **not** check is ownership, because nothing can. A private
     address is not an owned address: every RFC1918 host inside a corporate
@@ -2369,15 +2404,13 @@ def dast_target_ok(url: str) -> Tuple[bool, str]:
         return False, "no host in target URL"
     if host == "localhost":
         return True, "localhost"
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        try:
-            ip = ipaddress.ip_address(socket.gethostbyname(host))
-        except OSError:
-            return False, "could not resolve %s" % host
-    if ip.is_private or ip.is_loopback or ip.is_link_local:
-        return True, "%s is private" % ip
+    ips = resolved_addresses(host)
+    if not ips:
+        return False, "could not resolve %s" % host
+    public = [ip for ip in ips if not is_private_address(ip)]
+    if not public:
+        return True, "%s is private" % ", ".join(ips)
+    ip = public[0]
     if env("DAST_ACK"):
         return True, "%s is public — allowed by SQUAWK_DAST_ACK" % ip
     LOG.warning("REFUSED dast target: %s resolves to public %s", host, ip)
@@ -2432,10 +2465,12 @@ def dast_target_live(url: str, timeout: float = 4.0) -> Tuple[bool, str]:
 
 
 __all__ = [
+    'ANCHORE_CONFIG',
     'DISCOVERY_STAGES',
     'DISPOSITION_SERVICE',
     'DOMAINS',
     'HADOLINT_CONFIG',
+    'HANDED_LIMIT',
     'NOTE_SERVICE',
     'NUCLEI_EXCLUDED_TAGS',
     'NUCLEI_RATE',

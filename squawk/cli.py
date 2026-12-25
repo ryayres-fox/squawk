@@ -13,6 +13,7 @@ import time
 from typing import Callable, Dict, List, Optional, Tuple
 
 from squawk.analysis import (
+    _run_incomplete,
     comparable_runs,
     compare_readings,
     diff_lines,
@@ -408,6 +409,54 @@ def _execute_until_stopped(service: Service, target: str, root: str, base: str,
     return outcome
 
 
+# `run --strict`, for a run that did not fully look. The same number `verify`
+# uses for "nothing was wrong and something could not be checked".
+RUN_EXIT_INCOMPLETE = 3
+
+
+def _print_reading(root: str, run_id: str) -> bool:
+    """Print what a finished run means: its correlations, its inventory, and
+    the squawk codes it raised. True when every source fully reported.
+
+    "Fully reported" is what the reader was just told: no 7600, and not a run
+    the web UI draws as incomplete. A run that cannot be read back is False."""
+    man = next((m for m in list_runs(root) if m["run_id"] == run_id), None)
+    if man is None:
+        return False
+    for c in (man.get("correlations") or []):
+        if c.get("state") == "fired":
+            print("  CORRELATION [%s] %s: %s"
+                  % (c.get("severity", "?"), c.get("key", ""), c.get("why", "")))
+        else:
+            print("  correlation not evaluable: %s (%s)"
+                  % (c.get("key", ""), c.get("why", "")))
+    for d in (man.get("differential") or []):
+        print("  differential: %s" % d["note"])
+    for line in inventory_lines(man):
+        print(line)
+    # The alarm. Printed after the run because that is when it is actionable,
+    # and printed even when nothing fires so silence is a stated result.
+    raised = squawk_check(root, man)
+    print("")
+    if raised:
+        for line in squawk_lines(raised):
+            print(line)
+    else:
+        # The third clause is the outcome of a comparison against the
+        # previous comparable run. On a first run there is no previous one,
+        # the comparison is skipped, and claiming its result would be a
+        # confident sentence about a check that never ran (I1). Two of the
+        # three claims still hold, so the line says those and says why the
+        # third is missing.
+        _same, pos = comparable_runs(root, man)
+        print("No squawk. Nothing critical, nothing under attack, and %s"
+              % ("every source that reported last time reported again."
+                 if pos else
+                 "this is the first run of this target, so there is "
+                 "nothing to compare it against."))
+    return not (_run_incomplete(man) or any(r["code"] == "7600" for r in raised))
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     service = SERVICES.get(args.run)
     if not service:
@@ -488,7 +537,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             print("No repo resolved. Pass --repo <checkout>.")
             return 2
     else:  # dir
-        target = args.target or args.repo or os.getcwd()
+        target = os.path.abspath(args.target or args.repo or os.getcwd())
         base = target
 
     print("Service : %s (%s) · usually %s" % (service.label, service.scope,
@@ -560,41 +609,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     if outcome is None:
         return 130
 
-    # The alarm. Printed after the run because that is when it is actionable,
-    # and printed even when nothing fires so silence is a stated result.
     print("Coverage NOT included: %s" % service.not_covered)
-    man = next((m for m in list_runs(root) if m["run_id"] == outcome["run_id"]),
-               None)
-    if man:
-        for c in (man.get("correlations") or []):
-            if c.get("state") == "fired":
-                print("  CORRELATION [%s] %s: %s"
-                      % (c.get("severity", "?"), c.get("key", ""), c.get("why", "")))
-            else:
-                print("  correlation not evaluable: %s (%s)"
-                      % (c.get("key", ""), c.get("why", "")))
-        for d in (man.get("differential") or []):
-            print("  differential: %s" % d["note"])
-        for line in inventory_lines(man):
-            print(line)
-        raised = squawk_check(root, man)
-        print("")
-        if raised:
-            for line in squawk_lines(raised):
-                print(line)
-        else:
-            # The third clause is the outcome of a comparison against the
-            # previous comparable run. On a first run there is no previous one,
-            # the comparison is skipped, and claiming its result would be a
-            # confident sentence about a check that never ran (I1). Two of the
-            # three claims still hold, so the line says those and says why the
-            # third is missing.
-            _same, pos = comparable_runs(root, man)
-            print("No squawk. Nothing critical, nothing under attack, and %s"
-                  % ("every source that reported last time reported again."
-                     if pos else
-                     "this is the first run of this target, so there is "
-                     "nothing to compare it against."))
+    looked = _print_reading(root, str(outcome["run_id"]))
+    if args.strict and not looked:
+        print("\nStrict: exit %d. This run could not look at everything, so it cannot be "
+              "read as clean." % RUN_EXIT_INCOMPLETE)
+        return RUN_EXIT_INCOMPLETE
     return 0
 
 
@@ -1389,6 +1409,15 @@ def cmd_intel(root: str, force: bool = False) -> bool:
     return ok
 
 
+def _add_run_flags(p: argparse.ArgumentParser) -> None:
+    """The headless run, and how it reports to a script."""
+    p.add_argument("--run", metavar="SERVICE", help="run one service headless and exit")
+    p.add_argument("--strict", action="store_true",
+                   help="with run: exit %d when a source did not fully report "
+                        "(SQUAWK 7600). Findings do not change the exit code"
+                        % RUN_EXIT_INCOMPLETE)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="squawk",
@@ -1444,7 +1473,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--update", action="store_true",
                    help="update the OS, the scanners, their vulnerability "
                         "databases and the ZAP image")
-    p.add_argument("--run", metavar="SERVICE", help="run one service headless and exit")
+    _add_run_flags(p)
     p.add_argument("--list-services", action="store_true", help="list kiosk services")
     p.add_argument("--sync-baselines", action="store_true",
                    help="pull per-finding baselines from GitHub issues and exit")
@@ -1594,6 +1623,22 @@ def _translate_argv(argv: Optional[List[str]]) -> List[str]:
     return [*SUBCOMMANDS[head], *rest]
 
 
+def _misplaced_flag(args: argparse.Namespace) -> str:
+    """The refusal for a flag given to a command that would take it and drop
+    it, or "" when every flag has its command. The operator would believe the
+    reason was kept, the feed fetched, or the exit code checked."""
+    for flag, given in (("--attack", args.attack), ("--intel", args.intel),
+                        ("--refetch", args.refetch)):
+        if given and not args.feeds:
+            return "%s goes with `squawk feeds`; nothing else fetches" % flag
+    if args.reason and args.watch is None:
+        return ("--reason goes with `squawk watch add|remove CVE`; "
+                "nothing else records it")
+    if args.strict and args.run is None:
+        return "--strict goes with `squawk run SERVICE`; nothing else reads it"
+    return ""
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(_translate_argv(argv))
     # Whether a port was TYPED is a fact only the parser knows, and it is the
@@ -1607,18 +1652,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     port_typed = args.port is not None
     if not port_typed:
         args.port = DEFAULT_PORT
-    # `--reason` is recorded only by `watch add|remove`. Any other command would
-    # take it and drop it, and the operator would believe it was kept.
-    # The feed flags only mean something to `feeds`; anywhere else they would
-    # be taken and dropped, and /intel would keep saying "not fetched".
-    for flag, given in (("--attack", args.attack), ("--intel", args.intel),
-                        ("--refetch", args.refetch)):
-        if given and not args.feeds:
-            sys.stderr.write("%s goes with `squawk feeds`; nothing else fetches\n" % flag)
-            return 2
-    if args.reason and args.watch is None:
-        sys.stderr.write("--reason goes with `squawk watch add|remove CVE`; "
-                         "nothing else records it\n")
+    misplaced = _misplaced_flag(args)
+    if misplaced:
+        sys.stderr.write(misplaced + "\n")
         return 2
 
     # The floor, said on every command rather than only in `doctor`. Below it
@@ -1744,6 +1780,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 __all__ = [
+    'RUN_EXIT_INCOMPLETE',
     'SUBCOMMANDS',
     'build_parser',
     'cmd_config',

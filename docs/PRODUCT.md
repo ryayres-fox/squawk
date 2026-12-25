@@ -88,7 +88,8 @@ Written down so scope creep has to argue with something.
 ## What the evidence chain proves, and what it does not
 
 Every run writes `digest.json` last, holding the sha256 of every other file in
-the run and the id and digest hash of the run before it anywhere in the store.
+the run and the id and digest hash of the run before it anywhere in the store,
+and of any run that finished out of order and that no other run links to.
 Every decision in the ledger carries the hash of the decision before it.
 `squawk verify` walks both and names the first thing that does not hold.
 

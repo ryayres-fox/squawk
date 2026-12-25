@@ -39,6 +39,22 @@ def view_history(root: str, engagement: Optional[str] = None,
     return body[:cut] + _unreadable_card(bad) + body[cut:]
 
 
+def _diff_cell(info: dict) -> str:
+    """What changed for one scanner, from its `diff_runs` entry."""
+    if info["silent"]:
+        return "<span class='silent'>silent — %s</span>" % E(info["reason"])
+    parts = []
+    if info["added"]:
+        parts.append("<span class='added'>+%d new</span>" % len(info["added"]))
+    if info["removed"]:
+        parts.append("<span class='removed'>&minus;%d resolved</span>" % len(info["removed"]))
+    if info.get("not_read"):
+        parts.append("<span class='silent'>%d in files not read</span>" % len(info["not_read"]))
+    if not parts:
+        parts.append("<span class='muted'>no change (%d)</span>" % info["unchanged"])
+    return " · ".join(parts)
+
+
 def _history_runs(root: str, engagement: Optional[str] = None,
                   target: Optional[str] = None) -> str:
     runs = list_runs(root)
@@ -105,22 +121,8 @@ def _history_runs(root: str, engagement: Optional[str] = None,
             d = diff_runs(group_sorted[1], newest)
             rows = []
             for tool, info in d.items():
-                if info["silent"]:
-                    cell = "<span class='silent'>silent — %s</span>" % E(info["reason"])
-                else:
-                    parts = []
-                    if info["added"]:
-                        parts.append("<span class='added'>+%d new</span>"
-                                     % len(info["added"]))
-                    if info["removed"]:
-                        parts.append("<span class='removed'>&minus;%d resolved</span>"
-                                     % len(info["removed"]))
-                    if not parts:
-                        parts.append("<span class='muted'>no change (%d)</span>"
-                                     % info["unchanged"])
-                    cell = " · ".join(parts)
                 rows.append("<tr><td class='mono' style='width:90px'>%s</td>"
-                            "<td>%s</td></tr>" % (E(tool), cell))
+                            "<td>%s</td></tr>" % (E(tool), _diff_cell(info)))
             body = ("<div class='muted' style='font-size:.75rem;margin-bottom:.3rem'>"
                     "%s &rarr; %s</div><table><tbody>%s</tbody></table>"
                     "<a class='btn ghost' style='margin-top:.6rem' "

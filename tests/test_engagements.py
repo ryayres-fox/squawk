@@ -132,6 +132,8 @@ class TestEngagements:
             (d / "manifest.json").write_text(json.dumps(
                 {"run_id": rid, "service": "x", "scope": "image",
                  "target": target, "session": session}), encoding="utf-8")
+            (d / "findings.json").write_text("[]", encoding="utf-8")
+            (d / "identities.json").write_text("{}", encoding="utf-8")
         self.E.assign(root, "Acme", ["acme-*"])      # acme-notes is mapped, untagged
         got = {m["target"] for m in squawk.report.runs_for_session(root, "Acme")}
         assert got == {"acme-notes", "a-note"}         # mapped run + tagged note, both

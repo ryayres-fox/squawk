@@ -34,6 +34,7 @@ from squawk.core import (
     RunContext,
     StageResult,
     __version__,
+    _rel,
     build_id,
     fingerprint,
     human_seconds,
@@ -45,6 +46,9 @@ from squawk.core import (
     slug,
     tool_path,
     tree_config_found,
+    unread_by,
+    unread_paths,
+    writable,
 )
 from squawk.evidence import (
     HISTORY_FILE,
@@ -56,21 +60,33 @@ from squawk.evidence import (
     record_aborted_run,
     remediation_timeline,
     seal_run,
-    tools_all_ok,
+    tools_and_unread,
     write_digest,
+    write_json,
 )
-from squawk.proc import STOP_REQUESTED, TIMED_OUT, RunInterrupted, env_set_aside, run_cmd
+from squawk.proc import (
+    STOP_REQUESTED,
+    TIMED_OUT,
+    RunInterrupted,
+    env_set_aside,
+    proxies_set,
+    run_cmd,
+)
 from squawk.relay import ScopeGate
 from squawk.scanners import (
+    FILE_BY_FILE,
     JSON_LINES,
     NORMALIZERS,
     REPORT_SHAPES,
     SCRUBBERS,
+    STDERR_KEEPS,
+    mark_ignored,
     report_unreadable,
     stage_coverage,
 )
 from squawk.stages import (
     DISPOSITION_SERVICE,
+    HANDED_LIMIT,
     NOTE_SERVICE,
     SERVICES,
     STAGE_KNOBS,
@@ -367,8 +383,8 @@ def _apply_coverage(tool: str, out: str, findings: list, status: str,
     # A count that ignores them overstates coverage. "Examined 200 files" when
     # 12 failed to parse is a different, weaker claim. Surfaced, not swallowed.
     notes = []
-    if cov.errors:
-        notes.append("%d unreadable" % cov.errors)
+    if cov.errors > len(cov.unparsed):        # `_with_unread` names the rest
+        notes.append("%d unreadable" % (cov.errors - len(cov.unparsed)))
     if cov.skipped:
         notes.append("%d skipped" % cov.skipped)
     if notes and status in ("ok", "gap"):
@@ -424,8 +440,10 @@ def _run_and_keep(cmd: List[str], spec: "StageSpec", raw_file: str,
     """run_cmd; if the run is stopped mid-scan, keep what the scanner had
     printed in raw/ before the stop goes on up."""
     try:
-        return run_cmd(cmd, cwd=os.path.dirname(raw_file) if spec.cwd_raw else None,
-                       timeout=timeout)
+        code, out, err = run_cmd(
+            cmd, cwd=os.path.dirname(raw_file) if spec.cwd_raw else None, timeout=timeout)
+        keeps = STDERR_KEEPS.get(spec.tool)
+        return code, out, keeps(err) if keeps else err
     except BaseException as exc:
         _keep_stopped_output(exc, spec, raw_file)
         raise
@@ -502,6 +520,7 @@ def _run_one_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
     # another is a claim about a control that was never measured.
     started = time.monotonic()
     _note_what_changes_the_scan(spec, cmd, ran, ctx.target)
+    _note_unread(spec, cmd, ran, ctx)
     code, out, err = _run_scanner(cmd, spec, raw_file, timeout, ctx.target, ran)
     ran.update(elapsed=round(time.monotonic() - started, 1), exit_code=code)
     # Before anything is written or read: a scanner that prints the secret it
@@ -517,7 +536,7 @@ def _run_one_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
         # syft's stdout IS the SBOM; nmap's XML is the port list recon reads.
         ctx.artifacts[spec.produces] = raw_file
 
-    findings = NORMALIZERS[spec.tool](out, base)
+    findings = mark_ignored(spec.tool, NORMALIZERS[spec.tool](out, base), base)
     kept = [f for f in findings if not is_contaminated(f.path)]
     excluded = len(findings) - len(kept)
 
@@ -528,9 +547,11 @@ def _run_one_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
         spec.tool, out, kept, status, detail, stdout, err,
         inherited=_upstream_coverage(ctx, spec.requires) if spec.requires else None,
         handed=ctx.handed, target=ctx.target)
+    _note_unparsed(spec, cmd, cov, ran, base)
     if status in ("error", "gap"):
         detail = _explain_failure(detail, spec.tool, timeout, ran)
-    status, detail = _with_off_target(status, _with_tool_config(detail, ran), ran)
+    status, detail = _with_off_target(
+        *_with_unread(status, _with_tool_config(detail, ran), ran, spec.tool), ran)
     if status == "gap":
         LOG.warning("GAP %s %s", spec.tool, detail)
     return StageResult(spec.tool, spec.mode, status, detail, rel_raw, kept,
@@ -600,7 +621,18 @@ def _run_internal_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
     return StageResult(spec.tool, spec.mode, status, detail, rel_raw, kept,
                        len(findings) - len(kept), cov,
                        {"internal": True,
-                        "elapsed": round(time.monotonic() - started, 1)})
+                        "elapsed": round(time.monotonic() - started, 1),
+                        **_proxies_unused(ctx)})
+
+
+def _proxies_unused(ctx: RunContext) -> Dict[str, List[str]]:
+    """The proxy variables a live probe of Squawk's own did not use, for the
+    record. A cloud or a file stage sends nothing to a target."""
+    aside = proxies_set() if ctx.scope in ("url", "host") else []
+    if aside:
+        LOG.warning("this probe goes to the target itself, not through the proxy in %s",
+                    ", ".join(aside))
+    return {"env_set_aside": aside} if aside else {}
 
 
 def _cannot_start(spec: StageSpec, ctx: RunContext) -> Optional[StageResult]:
@@ -709,6 +741,48 @@ def _stage_inputs(spec: StageSpec, ctx: RunContext, raw_file: str,
     return ""
 
 
+def _note_unread(spec: StageSpec, cmd: List[str], ran: dict, ctx: RunContext) -> None:
+    """Record, and log, what this scanner would have read in the tree and will
+    not: paths this user may not open, and files past what one command names."""
+    if ctx.scope in ("repo", "dir"):
+        if ctx.unread is None:
+            ctx.unread = unread_paths(ctx.target)
+        paths = unread_by(spec.tool, spec.mode, cmd, ctx.unread)
+        if paths:
+            ran["unread"] = paths
+            LOG.warning("%s cannot read %d path(s) in the target: %s", spec.tool,
+                        len(paths), ", ".join(paths[:_PATHS_NAMED]))
+    if ctx.handed is not None and ctx.handed.skipped:
+        ran["left_out"] = {"files": ctx.handed.skipped, "unit": ctx.handed.unit}
+
+
+def _is_empty(path: str) -> bool:
+    """Whether this is a file with nothing in it, so with nothing to miss."""
+    try:
+        return os.path.isfile(path) and os.path.getsize(path) == 0
+    except OSError:
+        return False
+
+
+def _note_unparsed(spec: StageSpec, cmd: List[str], cov: Optional[Coverage], ran: dict,
+                   base: str) -> None:
+    """Record, and log, the files this scanner opened and did not read in full. One
+    line of broken syntax used to take every old finding in the file off the
+    run, which then listed them as fixed. A scanner that counts such a file and
+    does not name it (zizmor) names the ones it did read, so what is left of
+    the files it was handed is them."""
+    names = cov.unparsed if cov is not None else ()
+    if spec.tool == "zizmor" and cov is not None and cov.errors:
+        names = tuple(a for a in cmd[1:] if os.path.isabs(a) and a not in cov.paths)
+    rel = [_rel(n, base) if os.path.isabs(base) else n for n in names]
+    lost = sorted({r for r in rel if not is_contaminated(r)
+                   and not _is_empty(os.path.join(base, r))})
+    if lost:
+        ran["unparsed"] = lost
+        LOG.warning("%s did not read %d file(s) in full: %s", spec.tool, len(lost),
+                    _name_some(lost))
+
+
 def _note_what_changes_the_scan(spec: StageSpec, cmd: List[str], ran: dict,
                                 target: str) -> None:
     """Record, and log, what outside the command changes what the scanner runs:
@@ -720,7 +794,7 @@ def _note_what_changes_the_scan(spec: StageSpec, cmd: List[str], ran: dict,
         ran["tool_config"] = narrows
         LOG.warning("%s reads its own configuration, which changes what it runs: %s",
                     spec.tool, "; ".join(narrows))
-    in_tree = tree_config_found(spec.tool, target)
+    in_tree = tree_config_found(spec.tool, target, spec.mode)
     if in_tree:
         ran["tree_config"] = in_tree
         LOG.warning("%s obeys files in the target, which can hide findings: %s",
@@ -728,8 +802,9 @@ def _note_what_changes_the_scan(spec: StageSpec, cmd: List[str], ran: dict,
     aside = env_set_aside(cmd)
     if aside:
         ran["env_set_aside"] = aside
-        LOG.warning("%s runs without %s from the environment: each changes what "
-                    "it reports", spec.tool, ", ".join(aside))
+        LOG.warning("%s runs without %s from the environment, which can change what "
+                    "it reports unsaid; the profile's extra_args can set it",
+                    spec.tool, ", ".join(aside))
 
 
 def _keep_stderr(err: str, cmd: List[str], raw_file: str, run_dir: str,
@@ -782,7 +857,7 @@ def _read_report(spec: StageSpec, out: str, raw_file: str,
             with open(log_file, "w", encoding="utf-8") as fh:
                 fh.write(stdout)
         try:
-            with open(raw_file, encoding="utf-8") as fh:
+            with open(raw_file, encoding="utf-8", errors="replace") as fh:
                 out = fh.read()
         except OSError:
             out = ""
@@ -861,7 +936,10 @@ def _stage_verdict(tool: str, code: int, out: str, err: str, findings: list,
     finding(s)" here (found 2026-12-18). Coverage happened to catch that one,
     because semgrep scanned nothing; the verdict does not rely on it."""
     drift = report_unreadable(tool, out) if not findings else None
-    first = err.strip().splitlines()[0][:120] if err.strip() else ""
+    lines = err.strip().splitlines()
+    fatal = next((ln for ln in lines if "\tFATAL\t" in ln), "")      # trivy warns first
+    first = (fatal.partition("\tFATAL\t")[2].replace("\t", ": ")
+             or (lines or [""])[0])[:120]
     if code != 0 and not findings and not out.strip():
         return "error", first or "exited %d and wrote nothing" % code
     silent = _silent_run(tool, err) if code == 0 and not out.strip() else ""
@@ -962,7 +1040,13 @@ def _explain_failure(detail: str, tool: str, timeout: int, ran: dict) -> str:
 
 
 #: How many of the target's own files the stage line names; the record has all.
-_TREE_CONFIG_NAMED = 3
+_PATHS_NAMED = 3
+
+
+def _name_some(paths: List[str]) -> str:
+    """The first few of these paths, and how many more there are."""
+    left = len(paths) - _PATHS_NAMED
+    return ", ".join(paths[:_PATHS_NAMED]) + (", and %d more" % left if left > 0 else "")
 
 
 def _with_tool_config(detail: str, ran: dict) -> str:
@@ -975,11 +1059,33 @@ def _with_tool_config(detail: str, ran: dict) -> str:
         detail += "  ·  its own config: %s" % "; ".join(notes)
     tree = ran.get("tree_config") or []
     if tree:
-        left = len(tree) - _TREE_CONFIG_NAMED
-        more = ", and %d more" % left if left > 0 else ""
-        detail += ("  ·  the target's own %s%s can hide findings from this scanner"
-                   % (", ".join(tree[:_TREE_CONFIG_NAMED]), more))
+        detail += ("  ·  the target's own %s can hide findings from this scanner"
+                   % _name_some(tree))
     return detail
+
+
+def _with_unread(status: str, detail: str, ran: dict, tool: str) -> Tuple[str, str]:
+    """The stage's verdict and line, with what in the target it did not read. A
+    count over part of a tree is a floor, so a finished scan becomes a gap: a
+    finding in a file that has since become unreadable was not fixed."""
+    notes = []
+    unread = ran.get("unread") or []
+    if unread:
+        notes.append("%d path(s) in the target could not be read, so were not scanned: %s"
+                     % (len(unread), _name_some(unread)))
+    unparsed = ran.get("unparsed") or []
+    if unparsed:
+        notes.append("%d file(s) were not read in full, so findings in them may be missing "
+                     "from this count: %s" % (len(unparsed), _name_some(unparsed)))
+    left_out = ran.get("left_out")
+    if left_out:
+        notes.append("%d %s past the first %d were not scanned"
+                     % (left_out["files"], left_out["unit"], HANDED_LIMIT))
+    if not notes:
+        return status, detail
+    if unparsed and len(notes) == 1 and status == "ok" and tool in FILE_BY_FILE:
+        ran["rest_read"] = True               # evidence.tools_and_unread
+    return ("gap" if status == "ok" else status), "  ·  ".join([detail, *notes])
 
 
 def _with_off_target(status: str, detail: str, ran: dict) -> Tuple[str, str]:
@@ -1009,6 +1115,10 @@ def execute_service(service: Service, target: str, evidence_root: str,
     already created is written up as aborted, under its target, rather than
     left as a nameless directory that no page can see."""
     seen: Dict[str, str] = {}
+    if service.scope in ("repo", "dir"):
+        # Some scanners run from the run's own directory. Given `.`, semgrep
+        # scanned that directory there and reported a clean tree.
+        target, base = os.path.abspath(target), os.path.abspath(base)
     # _execute_service_inner binds the run id once it has one; this puts back
     # what the thread had before, however the run ends.
     outside = RUN_ID.set("")
@@ -1120,7 +1230,7 @@ def _execute_service_inner(service: Service, target: str, evidence_root: str,
             progress({"phase": "start", "i": idx, "n": total,
                       "tool": spec.tool, "mode": spec.mode})
 
-        res = _run_one_stage(spec, ctx, raw_file, base, run_dir, progress=progress)
+        res = writable(_run_one_stage(spec, ctx, raw_file, base, run_dir, progress=progress))
         results.append(res)
         ledger_rows.append("%s\t%s\t%s\t%s\t%s" % (
             res.tool, res.mode, res.status, res.detail, res.raw_file or "-"))
@@ -1161,7 +1271,7 @@ def _execute_service_inner(service: Service, target: str, evidence_root: str,
 
 def _collect_identities(results: List[StageResult]) -> Dict[str, List[str]]:
     by_scanner: Dict[str, List[str]] = {}
-    whole = tools_all_ok((r.tool, r.status) for r in results)
+    whole, _unread = tools_and_unread((r.tool, r.status, r.ran) for r in results)
     for r in results:
         if r.tool not in whole:
             continue
@@ -1463,6 +1573,101 @@ def _inventory_dict(inv: "Inventory",
     return {"state": state, "note": note, "assets": assets, "skipped": skipped}
 
 
+def _log_inventory(run_dir: str, inv_doc: dict) -> None:
+    """The inventory verdict on the run's own log, with a stable token, so a
+    content-read failure or an `unknown` state is not confined to assets.json
+    and the page: a run that could not fully inventory the tree says so where
+    the run is read (I12). The count is per kind, and every skipped path is
+    named with its reason."""
+    kind_counts: Dict[str, int] = {}
+    for a in inv_doc.get("assets", []):
+        kind_counts[a["kind"]] = kind_counts.get(a["kind"], 0) + 1
+    counts = ", ".join("%d %s" % (n, k)
+                       for k, n in sorted(kind_counts.items())) or "0 assets"
+    skips = inv_doc.get("skipped", [])
+    skip_txt = ("; skipped: %s" % ", ".join(
+        "%s (%s)" % (s.get("name"), s.get("reason")) for s in skips)) if skips else ""
+    level = logging.WARNING if inv_doc.get("state") == "unknown" else logging.INFO
+    LOG.log(level, "INVENTORY run=%s state=%s %s%s",
+            os.path.basename(run_dir), inv_doc.get("state"), counts, skip_txt)
+
+
+def _write_inventory(run_dir: str, target: str, results: List[StageResult]) -> None:
+    """Write what EXISTS in the scanned tree to assets.json, beside the other
+    evidence and BEFORE the digest so the chain covers it (I17). Only a local
+    target has a tree to inventory; a URL or an image target does not, and
+    writes no assets.json rather than an empty one that would read as "we looked
+    and there is nothing here"."""
+    if not (os.path.isdir(target) or os.path.isfile(target)):
+        return
+    try:
+        inventory = workflow_assets(target)
+        # The join: an asset kind is `examined` when its stage ran and
+        # produced a readable result in this run. A service with no workflow
+        # scanner leaves every workflow `unknown` — exists, not checked
+        # (I8). Per file where the examiner names what it read (zizmor logs
+        # a `completed <path>` line per input), per kind otherwise. A
+        # workflow zizmor failed to parse is handed but not completed, so it
+        # is in neither set and reads `unknown` — honestly not examined (I8).
+        # It makes the stage a gap; the ones it completed are still read.
+        ok_by_tool = {r.tool: r for r in results if r.status == "ok" or (
+            r.status == "gap" and r.coverage is not None and r.coverage.paths)}
+        tgt = os.path.abspath(target)
+        examined_names: set = set()
+        examined_kinds: set = set()
+        on_dir = os.path.isdir(target)
+        for kind, tool in _ASSET_EXAMINERS.items():
+            res = ok_by_tool.get(tool)
+            if res is None:
+                continue                   # examiner did not run ok -> unknown
+            paths = res.coverage.paths if res.coverage else ()
+            if paths and on_dir:
+                examined_names.update(os.path.relpath(p, tgt) for p in paths)
+            elif res.document_ok:
+                # Produced a recognised document but named no paths: per
+                # kind. Gated on a real document so an examiner that printed
+                # NOTHING does not mark the kind examined (§21-O).
+                examined_kinds.add(kind)
+        # What is wrong with each asset: every finding, grouped by the
+        # repo-relative path it sits in, each carrying its severity and the
+        # rule that raised it, so `_inventory_dict` can place an identity's
+        # permission findings on its own row and count each finding once.
+        findings_by_path: Dict[str, List[Tuple[str, str]]] = {}
+        for r in results:
+            for f in r.findings:
+                rule = str((f.detail or {}).get("rule") or "")
+                findings_by_path.setdefault(f.path, []).append(
+                    (f.severity, rule))
+        # Cross-check: a path where zizmor's `self-hosted-runner` audit fired
+        # but the text scan listed no `runner` asset. A real parser saw a
+        # self-hosted runner the scan missed, so the list is not complete —
+        # name the path and go `unknown` (the text scan is the asset source;
+        # zizmor guards it). Only when zizmor actually ran.
+        runner_paths = {a.name for a in inventory.assets if a.kind == "runner"}
+        flagged = {p for p, sevs in findings_by_path.items()
+                   if any(rule in _RUNNER_FINDING_RULES for _s, rule in sevs)}
+        cross = tuple(sorted(flagged - runner_paths))
+        inv_doc = _inventory_dict(inventory, frozenset(examined_kinds),
+                                  frozenset(examined_names), findings_by_path,
+                                  runner_cross_check=cross)
+    except Exception as exc:  # the seal must outrank the inventory
+        # Inventorying the tree must never stop the run from sealing (I17).
+        # An asset source that raises — a read that runs the process out of
+        # memory, anything — leaves an honest `unknown` assets.json that the
+        # digest still covers, rather than aborting AFTER the manifest and
+        # BEFORE the seal, which left the run unsealed yet reading as
+        # finished with every stage `ok`.
+        LOG.warning("run %s: inventory failed, recording unknown: %s: %s",
+                    os.path.basename(run_dir), type(exc).__name__, exc)
+        inv_doc = {"state": "unknown",
+                   "note": "the inventory could not be built (%s); absence "
+                           "here proves nothing" % type(exc).__name__,
+                   "assets": [], "skipped": []}
+    inv_doc = writable(inv_doc)
+    write_json(os.path.join(run_dir, "assets.json"), inv_doc)
+    _log_inventory(run_dir, inv_doc)
+
+
 def _write_evidence(run_dir: str, service: Service, target: str,
                     results: List[StageResult], ledger_rows: List[str],
                     correlations: Optional[List[dict]] = None,
@@ -1526,12 +1731,10 @@ def _write_evidence(run_dir: str, service: Service, target: str,
     }
     all_findings = [_finding_dict(f) for r in results for f in r.findings]
 
-    with open(os.path.join(run_dir, "manifest.json"), "w", encoding="utf-8") as fh:
-        json.dump(manifest, fh, indent=2)
-    with open(os.path.join(run_dir, "identities.json"), "w", encoding="utf-8") as fh:
-        json.dump(identities, fh, indent=2)
-    with open(os.path.join(run_dir, "findings.json"), "w", encoding="utf-8") as fh:
-        json.dump(all_findings, fh, indent=2)
+    # The manifest last: once a run has one, a page reads the other two as well.
+    write_json(os.path.join(run_dir, "identities.json"), identities)
+    write_json(os.path.join(run_dir, "findings.json"), all_findings)
+    write_json(os.path.join(run_dir, "manifest.json"), manifest)
     with open(os.path.join(run_dir, ".ledger.tsv"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(ledger_rows) + "\n")
 
@@ -1545,94 +1748,9 @@ def _write_evidence(run_dir: str, service: Service, target: str,
     me = next((m for m in list_runs(root) if m["run_id"] == rid), None)
     if me is not None:
         entries = remediation_timeline(root, me)
-        with open(os.path.join(run_dir, HISTORY_FILE), "w", encoding="utf-8") as fh:
-            json.dump(history_document(rid, entries), fh, indent=2)
+        write_json(os.path.join(run_dir, HISTORY_FILE), history_document(rid, entries))
 
-    # The inventory of what EXISTS in the scanned tree, written beside the
-    # other evidence BEFORE the digest so the chain covers it (I17). Only a
-    # local target has a tree to inventory; a URL or an image target does not,
-    # and writes no assets.json rather than an empty one that would read as "we
-    # looked and there is nothing here".
-    if os.path.isdir(target) or os.path.isfile(target):
-        try:
-            inventory = workflow_assets(target)
-            # The join: an asset kind is `examined` when its stage ran and
-            # produced a readable result in this run. A service with no workflow
-            # scanner leaves every workflow `unknown` — exists, not checked
-            # (I8). Per file where the examiner names what it read (zizmor logs
-            # a `completed <path>` line per input), per kind otherwise. A
-            # workflow zizmor failed to parse is handed but not completed, so it
-            # is in neither set and reads `unknown` — honestly not examined (I8).
-            ok_by_tool = {r.tool: r for r in results if r.status == "ok"}
-            tgt = os.path.abspath(target)
-            examined_names: set = set()
-            examined_kinds: set = set()
-            on_dir = os.path.isdir(target)
-            for kind, tool in _ASSET_EXAMINERS.items():
-                res = ok_by_tool.get(tool)
-                if res is None:
-                    continue                   # examiner did not run ok -> unknown
-                paths = res.coverage.paths if res.coverage else ()
-                if paths and on_dir:
-                    examined_names.update(os.path.relpath(p, tgt) for p in paths)
-                elif res.document_ok:
-                    # Produced a recognised document but named no paths: per
-                    # kind. Gated on a real document so an examiner that printed
-                    # NOTHING does not mark the kind examined (§21-O).
-                    examined_kinds.add(kind)
-            # What is wrong with each asset: every finding, grouped by the
-            # repo-relative path it sits in, each carrying its severity and the
-            # rule that raised it, so `_inventory_dict` can place an identity's
-            # permission findings on its own row and count each finding once.
-            findings_by_path: Dict[str, List[Tuple[str, str]]] = {}
-            for r in results:
-                for f in r.findings:
-                    rule = str((f.detail or {}).get("rule") or "")
-                    findings_by_path.setdefault(f.path, []).append(
-                        (f.severity, rule))
-            # Cross-check: a path where zizmor's `self-hosted-runner` audit fired
-            # but the text scan listed no `runner` asset. A real parser saw a
-            # self-hosted runner the scan missed, so the list is not complete —
-            # name the path and go `unknown` (the text scan is the asset source;
-            # zizmor guards it). Only when zizmor actually ran.
-            runner_paths = {a.name for a in inventory.assets if a.kind == "runner"}
-            flagged = {p for p, sevs in findings_by_path.items()
-                       if any(rule in _RUNNER_FINDING_RULES for _s, rule in sevs)}
-            cross = tuple(sorted(flagged - runner_paths))
-            inv_doc = _inventory_dict(inventory, frozenset(examined_kinds),
-                                      frozenset(examined_names), findings_by_path,
-                                      runner_cross_check=cross)
-        except Exception as exc:  # the seal must outrank the inventory
-            # Inventorying the tree must never stop the run from sealing (I17).
-            # An asset source that raises — a read that runs the process out of
-            # memory, anything — leaves an honest `unknown` assets.json that the
-            # digest still covers, rather than aborting AFTER the manifest and
-            # BEFORE the seal, which left the run unsealed yet reading as
-            # finished with every stage `ok`.
-            LOG.warning("run %s: inventory failed, recording unknown: %s: %s",
-                        os.path.basename(run_dir), type(exc).__name__, exc)
-            inv_doc = {"state": "unknown",
-                       "note": "the inventory could not be built (%s); absence "
-                               "here proves nothing" % type(exc).__name__,
-                       "assets": [], "skipped": []}
-        with open(os.path.join(run_dir, "assets.json"), "w", encoding="utf-8") as fh:
-            json.dump(inv_doc, fh, indent=2)
-        # The inventory verdict on the run's own log, with a stable token, so a
-        # content-read failure or an `unknown` state is not confined to
-        # assets.json and the page — a run that could not fully inventory the
-        # tree says so where the run is read (I12). The count is per kind, and
-        # every skipped path is named with its reason.
-        kind_counts: Dict[str, int] = {}
-        for a in inv_doc.get("assets", []):
-            kind_counts[a["kind"]] = kind_counts.get(a["kind"], 0) + 1
-        counts = ", ".join("%d %s" % (n, k)
-                           for k, n in sorted(kind_counts.items())) or "0 assets"
-        skips = inv_doc.get("skipped", [])
-        skip_txt = ("; skipped: %s" % ", ".join(
-            "%s (%s)" % (s.get("name"), s.get("reason")) for s in skips)) if skips else ""
-        level = logging.WARNING if inv_doc.get("state") == "unknown" else logging.INFO
-        LOG.log(level, "INVENTORY run=%s state=%s %s%s",
-                os.path.basename(run_dir), inv_doc.get("state"), counts, skip_txt)
+    _write_inventory(run_dir, target, results)
 
     # The digest is written LAST and covers every other file in the run, plus
     # the run that came before it anywhere in the store. Written last because a
