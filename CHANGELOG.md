@@ -23,6 +23,145 @@ Where a decision looks arbitrary, one of four documents says why:
 [`CORRELATION-DESIGN.md`](docs/CORRELATION-DESIGN.md) for how findings are
 joined across layers.
 
+## 0.17.0 — 2026-12-25
+
+### Before you upgrade
+
+- A scan of the same code can show more findings. Ones that a comment such as
+  `# nosec` used to hide are now reported, each marked with the comment. Record a
+  decision on them in Triage.
+- A target whose name also has a public address is now refused without
+  `SQUAWK_DAST_ACK=1`.
+- A scan with `authdast` can show findings it used to miss, on an app whose login
+  page is over 8 KB.
+- A profile that passes semgrep `--config auto` now stops it with an error. Use
+  `p/default`, or add `--metrics=on` beside it.
+- Scanner settings in your shell, `~/.syft.yaml` and `~/.grype.yaml` are no longer
+  used. Put the ones you want in the profile's `extra_args`. `docs/SETUP.md` lists
+  what is kept.
+- A folder with files you cannot read now shows gaps, and `--strict` exits 3 for it.
+- A target given as `.` or another relative path is now recorded by its full path,
+  so its history starts again under that name.
+- A file a scanner could not parse now makes that scanner's stage a gap, and
+  `--strict` exits 3 for it. A Helm template, a Python 2 file or a broken test
+  fixture does this in every run. Findings that an earlier version showed as fixed
+  after a file broke may still be there.
+- If you ran `authprobe` against an address without a port, and you do not trust
+  whoever wrote that API's schema, replace the two test credentials. The schema
+  could send them to another host.
+- `authprobe` now needs two logins that work, on an API that shows an owner their
+  own object. Anything less is a gap. It used to be `ok`.
+- A live probe no longer uses the proxy in your shell. If a target can only be
+  reached through one, the probe now fails to reach it.
+- A run whose findings file is missing or damaged is no longer in the lists;
+  History names it. A run that never finished no longer counts in a finding's
+  history, so some findings shown as fixed can be open again.
+
+### Added
+
+- **`run --strict` tells a script when a scanner did not report.** `run` exits 0
+  once the run is written, even when a scanner failed. With `--strict` it exits 3
+  whenever the run says SQUAWK 7600. Without the option nothing changes.
+
+### Fixed
+
+- **A comment in the scanned code cannot hide a finding.** `gitleaks:allow`,
+  `trufflehog:ignore`, `nosemgrep`, `# nosec`, `checkov:skip` and
+  `hadolint ignore` each made the scanner drop one, and the run did not say so.
+  It is now reported and marked. trivy has no option for this and no count: one
+  comment took a Terraform file from 8 findings to 0. The run names the files
+  whose `trivy:ignore` comments it obeyed.
+- **The check that a target is private reads every address its name has.** It read
+  one IPv4 address. A name with a private IPv4 address and a public IPv6 one
+  passed, and a scanner may try IPv6 first. An IPv4 address written inside an
+  IPv6 one is judged as the IPv4 it leads to.
+- **`verify` notices when a run that overlapped another is deleted.** Runs were
+  linked by start time, so nothing linked to one that started first and finished
+  last. The next run to finish now links to any run nothing links to, older
+  ones included.
+- **An answer that was cut is not graded.** For `ai-probe`, Squawk read at most
+  10 MB of an app's answer and passed on what it had as if it were all of it, and
+  did the same when the app hung up partway. garak then judged half an answer. It
+  now skips that one, the rest of the attacks still run, and the run says how many
+  were not judged. `ai-cases` had the same fault with an app that hung up.
+- **The web UI does not act on half a form.** A sign-off whose connection dropped
+  partway was recorded without its note. It is refused, and so is any other form
+  that stops. A client that goes quiet while sending is dropped after 30 seconds;
+  it used to hold a thread until it left.
+- **`authprobe` and `authdast` say when they did not read a whole answer.**
+  `authprobe` looked for the other user's object in whatever part of an answer
+  came, so an API that shows every object to everyone read as `ok` when its
+  answers stopped early. A finding in the part that came still counts. Finding
+  nothing there, or a page that never answered, is now a gap.
+- **`authdast` compares whole pages.** It read 8 KB of a login page, so one that
+  gives away which usernames exist after a long menu had no finding. It read
+  128 KB of other pages, so two that differ after that were reported as a page
+  open to anyone.
+- **semgrep and trivy no longer report on the scan.** After each run semgrep sent
+  its maker a lasting user id, the languages, how many findings there were and a
+  hash of each rule that fired; trivy sent usage data. Both are now turned off.
+  semgrep runs `p/default` in place of `auto`, which will not run with reporting
+  off. On one repository both gave the same rules and the same 41 findings.
+  `docs/SETUP.md` lists which hosts the scanners contact.
+- **Your shell and your own scanner files cannot hide a finding.** With
+  `TRIVY_SEVERITY=CRITICAL` set, trivy went from 17 findings to 0 and the run read
+  `ok`. Settings for checkov, gitleaks, hadolint, syft and grype did the same, and
+  so did a `trivy.yaml` in the folder Squawk was started from and a `~/.grype.yaml`.
+  Scanners now run without them. checkov always reads `~/.checkov.yaml`, so the run
+  names what it sets.
+- **`--target .` scans the folder you are in.** semgrep runs from the run's own
+  folder, so given `.` it scanned that and reported `ok` with 0 findings. Any other
+  relative path stopped it with an error.
+- **A file that could not be read is reported.** gitleaks skipped one and printed
+  `no leaks found`. Each scanner that would have read it is now a gap, and the
+  stage line names the path.
+- **More than 500 Dockerfiles or workflow files is a gap.** hadolint and zizmor
+  were given the first 500, and nothing said there were more.
+- **A very deep folder does not stop a scan.** On Python 3.11 and older, one 1,500
+  levels deep raised an error.
+- **A file the scanner could not read in full is named, and is not a fix.** One line
+  of broken syntax took a file's findings out of the run, the stage read `ok`, and
+  the next comparison listed them as fixed. This held for bandit, checkov, semgrep,
+  zizmor, trivy, syft, grype and osv-scanner. The stage is now a gap that names the
+  file. bandit, semgrep and zizmor judge each file on its own, so what they say of
+  the other files still counts, and only findings in that file are held.
+- **`authprobe` stays on its target.** A path in the target's own schema that did
+  not start with `/` changed the host, and both test tokens went there.
+- **`authprobe` proves it could have seen the flaw.** With one login run out, or an
+  API that does not show the value the probe wrote, it read as `ok` with 0 findings
+  over an API open to everyone. Each owner now reads its own object first.
+- **A live probe talks to the target itself.** With `http_proxy` set, logins, tokens
+  and requests went to the proxy, and its answers were read as the target's. The
+  run names the variable it did not use.
+- **`authdast` does not count a check that could not judge.** Its test for telling
+  usernames apart sent the login without the form's hidden token, so every try was
+  turned away alike. It now sends the whole form. The session-key check says when
+  there is no Flask cookie to test, or when your key file could not be read.
+- **A full disk does not read as everything fixed.** A run that stopped while it
+  wrote its evidence showed every finding as fixed, and as back in the next run.
+  Evidence is now written whole or not at all, and a run that did not finish says
+  nothing about any finding.
+- **A damaged run does not read as clean.** A cut-off findings file was shown as "a
+  clean result". History now names the run and what is wrong with it.
+- **A combined finding is not fixed because one of its scanners fell short.**
+- **`skillaudit` says what it passed over.** A config with a comment in it, one in
+  VS Code's form and one in a folder it could not open were left out unsaid. It
+  now reads VS Code's, and the other two are a gap.
+- **semgrep's own exclusions are on the stage line.** It leaves out files over its
+  size limit and folders such as `tests/`. The count of those was always 0.
+- **An `osv-scanner.toml` in the scanned tree is named.** It can switch off every
+  advisory for a package, and osv-scanner does not say so. In a small test two of
+  14 findings went.
+- **osv-scanner without a network is a gap.** With its database at hand and the
+  lookup of a manifest's indirect packages failing, those packages were left out
+  and the stage read `ok`.
+- **git variables in your shell cannot point a scan elsewhere.** Started from a git
+  hook, gitleaks could read another repository in place of the target.
+- **A file name that is not UTF-8 does not end the run.** One lost every finding.
+- **A stopped scanner takes its workers with it.** One that ignored the stop signal,
+  or outlived the scanner, went on scanning after the run said it had stopped.
+- **A workflow file with a space in its name is counted as read.**
+
 ## 0.16.0 — 2026-12-24
 
 ### Before you upgrade

@@ -19,10 +19,12 @@ way the real CLI does with no credentials, so the tests' outcomes do not
 change, and it records each call in SQUAWK_TEST_AWS_LOG for the guard tests.
 Subprocesses inherit PATH, so the zipapp runs reach the fake too."""
 import atexit
+import http.server
 import os
 import shutil
 import sys
 import tempfile
+import threading
 
 import pytest
 
@@ -67,3 +69,55 @@ def _fresh_db_ages():
     squawk.core._DB_AGES.clear()
     yield
     squawk.core._DB_AGES.clear()
+
+
+class LiveApp:
+    """A server on one loopback address. `reply(method, path, headers, body)`
+    gives (status, headers, body), or None to drop the connection."""
+
+    def __init__(self, address, reply):
+        self.got = []
+        app = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def answer(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                app.got.append((self.command, self.path, dict(self.headers), body))
+                got = reply(self.command, self.path, self.headers, body)
+                if got is None:
+                    self.close_connection = True
+                    return
+                self.send_response(got[0])
+                for key, value in got[1].items():
+                    self.send_header(key, value)
+                if "Content-Length" not in got[1]:
+                    self.send_header("Content-Length", str(len(got[2])))
+                self.end_headers()
+                self.wfile.write(got[2])
+            do_GET = do_POST = do_DELETE = answer
+
+            def log_message(self, *_a):
+                pass
+        self.server = http.server.ThreadingHTTPServer((address, 0), Handler)
+        self.server.daemon_threads = True
+        self.url = "http://%s:%d" % (address, self.server.server_address[1])
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+@pytest.fixture
+def app():
+    made = []
+
+    def start(address, reply):
+        made.append(LiveApp(address, reply))
+        return made[-1]
+    yield start
+    for one in made:
+        one.server.shutdown()
+        one.server.server_close()
+
+
+@pytest.fixture
+def elsewhere(app):
+    """A host nobody approved. Its log must stay empty."""
+    return app("127.0.0.2", lambda *_a: (200, {}, b'{"id": 7}'))

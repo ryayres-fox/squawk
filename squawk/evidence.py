@@ -1,9 +1,11 @@
 """Reading runs back from the evidence root: manifests, findings, identities, history."""
 
+import contextlib
+import functools
 import json
 import os
 import time
-from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple, Union
 
 from squawk.core import (
     FEEDS_DIRNAME,
@@ -69,27 +71,104 @@ def tools_all_ok(stages: Iterable[Tuple[str, str]]) -> Set[str]:
     """The tools whose every stage ended `ok`, from (tool, status) pairs. A
     service can run one tool twice. When one of the two fails, what it would
     have found is missing, and counting the tool as `ok` on the strength of the
-    other read those findings as fixed."""
+    other read those findings as fixed.
+
+    `correlation` joins what the others found, so it is whole only when they all
+    are: a combination that fired before, over a secret in a file gitleaks could
+    not read this time, was not fixed."""
     ran, failed = set(), set()
     for tool, status in stages:
         ran.add(tool)
         if status != "ok":
             failed.add(tool)
-    return ran - failed
+    return ran - failed - ({"correlation"} if failed else set())
+
+
+def tools_and_unread(rows: Iterable[Tuple[str, str, Optional[dict]]]
+                     ) -> Tuple[Set[str], Dict[str, FrozenSet[str]]]:
+    """The tools whose findings can be compared, and the files each of those did
+    not read in full, from (tool, status, ran) rows. A tool that judges each file
+    on its own and read the rest is one of them. Without that, one Helm template
+    semgrep cannot parse kept every finding it has from ever reading as fixed."""
+    stages: List[Tuple[str, str]] = []
+    unread: Dict[str, Set[str]] = {}
+    for tool, status, ran in rows:
+        ran = ran or {}
+        partly = status == "gap" and bool(ran.get("rest_read"))
+        if partly:
+            unread.setdefault(tool, set()).update(ran.get("unparsed") or [])
+        stages.append((tool, "ok" if partly else status))
+    ok = tools_all_ok(stages)
+    if unread:
+        ok.discard("correlation")
+    return ok, {t: frozenset(held) for t, held in unread.items() if t in ok}
+
+
+def _paths_found(run_dir: str) -> Dict[Tuple[str, str], str]:
+    """{(scanner, identity): path} for what a run found."""
+    return {(f.get("scanner", ""), f.get("identity", "")): f.get("path", "")
+            for f in load_findings(run_dir)}
+
+
+#: The two files that hold what a run found, and the shape of each.
+_FOUND_FILES = (("identities.json", dict, "an object"), ("findings.json", list, "a list"))
+
+
+@functools.lru_cache(maxsize=8192)
+def _json_problem(path: str, _mtime_ns: int, _size: int, shape: type, words: str) -> str:
+    """Why this file does not hold the JSON it should, or "". Kept by time and
+    size, since a sealed run does not change and every page asks."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            held = json.load(fh)
+    except OSError as exc:
+        return "cannot be opened: %s" % (exc.strerror or exc)
+    except ValueError as exc:
+        return "is not valid JSON: %s" % exc
+    return "" if isinstance(held, shape) else "does not hold %s" % words
+
+
+def _found_problem(run_dir: str) -> str:
+    """Why what this run found cannot be read, or "". Read as empty, a cut-off
+    findings.json was "a clean result", and every finding in the run before it
+    was listed as fixed."""
+    for name, shape, words in _FOUND_FILES:
+        path = os.path.join(run_dir, name)
+        try:
+            info = os.stat(path)
+        except OSError as exc:
+            return "%s cannot be opened: %s" % (name, exc.strerror or exc)
+        why = _json_problem(path, info.st_mtime_ns, info.st_size, shape, words)
+        if why:
+            return "%s %s" % (name, why)
+    return ""
+
+
+def _read_run(man_path: str) -> Tuple[Optional[dict], str]:
+    """A run's manifest, or None and why the run cannot be read: its manifest,
+    or the files that hold what it found."""
+    man, why = _read_manifest(man_path)
+    why = why or _found_problem(os.path.dirname(man_path))
+    return (None, why) if why else (man, "")
 
 
 def list_runs(evidence_root: str) -> List[dict]:
-    """Every readable run's manifest, newest first. A run whose manifest is
-    on disk but cannot be read is not here: `unreadable_runs` names it, so
-    the pages can say so instead of showing fewer runs and no reason."""
+    """Every readable run's manifest, newest first. A run that is on disk but
+    cannot be read is not here: `unreadable_runs` names it, so the pages can say
+    so instead of showing fewer runs and no reason.
+
+    A run that never finished has no tool that ended `ok`, whatever its ledger
+    says: with a full disk it kept the ledger and lost the findings, and they
+    all read as fixed, then as back in the run after."""
     runs: List[dict] = []
     for _name, man_path in _manifest_paths(evidence_root):
-        man, _why = _read_manifest(man_path)
+        man, _why = _read_run(man_path)
         if man is None:
             continue
         man["_dir"] = os.path.dirname(man_path)
-        man["_ok_tools"] = tools_all_ok(
-            (row["tool"], row.get("status", "")) for row in man.get("ledger", []))
+        man["_ok_tools"], man["_unread"] = tools_and_unread(
+            (row["tool"], row.get("status", ""), row.get("ran"))
+            for row in ([] if man.get("aborted") else man.get("ledger", [])))
         runs.append(man)
     runs.sort(key=lambda m: m.get("run_id", ""), reverse=True)
     return runs
@@ -97,11 +176,12 @@ def list_runs(evidence_root: str) -> List[dict]:
 
 def unreadable_runs(evidence_root: str) -> List[Tuple[str, str]]:
     """(run directory name, why) for each run whose manifest.json is on disk
-    but cannot be read, parsed, or is not an object. `count_runs` counts these
-    and `list_runs` cannot show them; a page that lists runs names them."""
+    but which cannot be read: that file, or the ones that hold what it found.
+    `count_runs` counts these and `list_runs` cannot show them; a page that
+    lists runs names them."""
     out = []
     for name, man_path in _manifest_paths(evidence_root):
-        man, why = _read_manifest(man_path)
+        man, why = _read_run(man_path)
         if man is None:
             out.append((name, why))
     return sorted(out)
@@ -127,7 +207,7 @@ def load_identities(run_dir: str) -> Dict[str, List[str]]:
     try:
         with open(os.path.join(run_dir, "identities.json"), encoding="utf-8") as fh:
             return json.load(fh)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return {}
 
 
@@ -135,7 +215,7 @@ def load_findings(run_dir: str) -> List[dict]:
     try:
         with open(os.path.join(run_dir, "findings.json"), encoding="utf-8") as fh:
             return json.load(fh)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return []
 
 
@@ -149,7 +229,8 @@ def target_key(man: dict) -> str:
 def diff_runs(older: dict, newer: dict) -> Dict[str, dict]:
     """Per-scanner identity diff. A scanner that did not run OK in BOTH runs is
     reported as silent, never as resolved — otherwise a one-tool run would read
-    as everything else being fixed."""
+    as everything else being fixed. A finding in a file the newer run did not
+    read in full is under `not_read`, and is not removed."""
     old_ids = load_identities(older["_dir"])
     new_ids = load_identities(newer["_dir"])
     old_ok = older.get("_ok_tools", set())
@@ -158,9 +239,16 @@ def diff_runs(older: dict, newer: dict) -> Dict[str, dict]:
     for tool in sorted(set(old_ids) | set(new_ids) | old_ok | new_ok):
         if tool in old_ok and tool in new_ok:
             o, n = set(old_ids.get(tool, [])), set(new_ids.get(tool, []))
+            held: Set[str] = set()
+            if newer.get("_unread", {}).get(tool):
+                paths = _paths_found(older["_dir"])
+                held = {i for i in o - n
+                        if paths.get((tool, i), "") in newer["_unread"][tool]}
             out[tool] = {"silent": False,
-                         "added": sorted(n - o), "removed": sorted(o - n),
+                         "added": sorted(n - o), "removed": sorted(o - n - held),
                          "unchanged": len(o & n)}
+            if held:
+                out[tool]["not_read"] = sorted(held)
         else:
             missing = "new run" if tool not in new_ok else "previous run"
             out[tool] = {"silent": True,
@@ -231,13 +319,20 @@ def remediation_timeline(root: str, man: dict) -> Dict[Tuple[str, str], dict]:
     regressed, if it had been resolved); absent from such a run after having
     been seen is resolved, dated to that run. A run where the scanner was a
     gap, an error or skipped changes nothing, so a disabled scanner never reads
-    as a fix. Reconstructed from the immutable run evidence rather than kept in
-    a mutable ledger, so it cannot drift from what was recorded."""
+    as a fix. Nor does a file the scanner did not read in full. Reconstructed
+    from the immutable run evidence rather than kept in a mutable ledger, so it
+    cannot drift from what was recorded."""
     key = target_key(man)
     same = sorted((m for m in list_runs(root)
                    if target_key(m) == key and m["run_id"] <= man["run_id"]),
                   key=lambda m: m["run_id"])
     state: Dict[Tuple[str, str], dict] = {}
+    dirs = {m["run_id"]: m["_dir"] for m in same}
+
+    @functools.lru_cache(maxsize=None)
+    def paths(rid: str) -> Dict[Tuple[str, str], str]:
+        return _paths_found(dirs[rid])
+
     for run in same:
         rid = run["run_id"]
         ids = load_identities(run["_dir"])
@@ -257,10 +352,14 @@ def remediation_timeline(root: str, man: dict) -> Dict[Tuple[str, str], dict]:
                     h["status"] = "regressed"
                     h["regressed_on"] = rid
                     h["regressions"] += 1
+            unread = run.get("_unread", {}).get(tool, frozenset())
             for (t, ident), h in state.items():
-                if t == tool and ident not in present and h["status"] != "resolved":
-                    h["status"] = "resolved"
-                    h["resolved_on"] = rid
+                if t != tool or ident in present or h["status"] == "resolved":
+                    continue
+                if unread and paths(h["last_seen"]).get((t, ident), "") in unread:
+                    continue
+                h["status"] = "resolved"
+                h["resolved_on"] = rid
     return state
 
 
@@ -515,17 +614,45 @@ def digest_sha256(run_dir: str) -> str:
         return ""
 
 
-def chain_fields(root: str, run_id: str) -> Dict[str, Optional[str]]:
-    """The two fields that link a run to the one before it. Computed at write
-    time, when the previous run is whatever was newest in the store."""
+def _unlinked_runs(root: str, run_id: str) -> Dict[str, str]:
+    """{run id: digest hash} for each finished run that no other run links to.
+
+    `previous_run` goes by id, which is when a run started. One that started
+    first and finished last is older than the runs that finished before it, so
+    none of them links to it and nor does the next: it could be deleted and
+    nothing would miss it. Whoever finishes next links to it here."""
+    linked, digests = set(), {}
+    for rid in run_ids(root):
+        doc = load_digest(os.path.join(root, rid)) if rid != run_id else None
+        if doc is None:
+            continue
+        digests[rid] = digest_sha256(os.path.join(root, rid))
+        linked.add(str(doc.get("prev_run")))
+        linked.update(_also_follows(doc))
+    return {rid: sha for rid, sha in digests.items() if sha and rid not in linked}
+
+
+def _also_follows(doc: dict) -> Dict[str, str]:
+    """The links a digest holds besides `prev_run`, {run id: digest hash}."""
+    also = doc.get("also_follows")
+    return {str(k): str(v) for k, v in also.items()} if isinstance(also, dict) else {}
+
+
+def chain_fields(root: str, run_id: str) -> Dict[str, Union[str, Dict[str, str], None]]:
+    """The fields that link a run to those before it: the newest finished run
+    with an older id, and in `also_follows` every other finished run that
+    nothing links to yet. Computed at write time."""
     prev = previous_run(root, run_id)
+    also = _unlinked_runs(root, run_id)
+    also.pop(str(prev), None)
+    links: Dict[str, Union[str, Dict[str, str], None]] = {"also_follows": also} if also else {}
     if prev is None:
-        return {"prev_run": None, "prev_digest_sha256": None}
+        return {"prev_run": None, "prev_digest_sha256": None, **links}
     sha: Optional[str] = digest_sha256(os.path.join(root, prev)) or None
     if sha is None:
         drop = dropped_runs(root).get(prev) or {}
         sha = str(drop.get("digest_sha256", "")) or None
-    return {"prev_run": prev, "prev_digest_sha256": sha}
+    return {"prev_run": prev, "prev_digest_sha256": sha, **links}
 
 
 def _own_folder(path: str) -> None:
@@ -577,6 +704,25 @@ def _unverifiable_why(run_dir: str, man: dict, doc: Optional[dict]) -> str:
     return schema_problem(doc, "digest.json")
 
 
+def _broken_link(root: str, prev: str, prev_sha: str, dropped: Dict[str, dict],
+                 notes: List[str]) -> str:
+    """Why a link to an earlier run does not hold, or "". A run retention
+    removed still holds its link, through its record, and is noted."""
+    have = digest_sha256(os.path.join(root, prev))
+    tomb = dropped.get(prev)
+    if not have and tomb:
+        have = tomb.get("digest_sha256", "")
+        notes.append("previous run %s was removed by retention on %s"
+                     % (prev, tomb.get("at", "an unrecorded date")))
+    if not have:
+        return ("expected the run before it to be %s; that run is "
+                "gone and nothing records its removal" % prev)
+    if prev_sha and have != prev_sha:
+        return ("the run before it (%s) does not match what was "
+                "recorded here: expected %s, found %s" % (prev, prev_sha[:16], have[:16]))
+    return ""
+
+
 def verify_run(root: str, run_id: str, dropped: Dict[str, dict],
                trimmed: Optional[Dict[str, List[str]]] = None) -> dict:
     """One run against its own digest and against the run before it."""
@@ -624,24 +770,11 @@ def verify_run(root: str, run_id: str, dropped: Dict[str, dict],
     # in later with an older id is only noted here. `_written_into_the_past`
     # fails it once a verify has seen a later run; before that, nothing can.
     prev = doc.get("prev_run")
-    prev_sha = doc.get("prev_digest_sha256")
-    if prev:
-        have = digest_sha256(os.path.join(root, str(prev)))
-        tomb = dropped.get(str(prev))
-        if not have and tomb:
-            have = tomb.get("digest_sha256", "")
-            out["notes"].append("previous run %s was removed by retention on %s"
-                                % (prev, tomb.get("at", "an unrecorded date")))
-        if not have:
+    links = [(str(prev), str(doc.get("prev_digest_sha256") or ""))] if prev else []
+    for linked, sha in links + sorted(_also_follows(doc).items()):
+        out["detail"] = _broken_link(root, linked, sha, dropped, out["notes"])
+        if out["detail"]:
             out["state"] = "chain broken"
-            out["detail"] = ("expected the run before it to be %s; that run is "
-                             "gone and nothing records its removal" % prev)
-            return out
-        if prev_sha and have != prev_sha:
-            out["state"] = "chain broken"
-            out["detail"] = ("the run before it (%s) does not match what was "
-                             "recorded here: expected %s, found %s"
-                             % (prev, str(prev_sha)[:16], have[:16]))
             return out
     actual = previous_run(root, run_id)
     if actual != (prev or None):
@@ -844,6 +977,20 @@ def _aborted_manifest(name: str, st: dict, reason: str) -> dict:
             "started_at": st.get("started_at", "")}
 
 
+def write_json(path: str, held: object, sort_keys: bool = False) -> None:
+    """Write `held` as JSON, whole or not at all: to a temporary name first, then
+    moved over `path`. A write that fails (a full disk) leaves what was there."""
+    part = path + ".part"
+    try:
+        with open(part, "w", encoding="utf-8") as fh:
+            json.dump(held, fh, indent=2, sort_keys=sort_keys)
+        os.replace(part, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(part)
+        raise
+
+
 def record_aborted_run(run_dir: str, reason: str) -> bool:
     """Record a run that never finished as aborted, and seal it, so it reads as
     incomplete everywhere and stays verifiable. True if it recorded one.
@@ -890,8 +1037,7 @@ def record_aborted_run(run_dir: str, reason: str) -> bool:
         man["aborted_reason"] = reason
         man["aborted_at"] = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         try:
-            with open(manifest_path, "w", encoding="utf-8") as fh:
-                json.dump(man, fh, indent=2, sort_keys=True)
+            write_json(manifest_path, man, sort_keys=True)
         except OSError:
             return False
     else:
@@ -914,8 +1060,7 @@ def record_aborted_run(run_dir: str, reason: str) -> bool:
     for fname, obj in (("findings.json", []), ("identities.json", {})):
         fpath = os.path.join(run_dir, fname)
         if not os.path.exists(fpath):
-            with open(fpath, "w", encoding="utf-8") as fh:
-                json.dump(obj, fh)
+            write_json(fpath, obj)
     # The digest goes last and covers what actually exists, so a run that never
     # finished is still provably unaltered since it was abandoned. An aborted
     # run is evidence too, and evidence that cannot be verified is a gap.
@@ -1006,10 +1151,12 @@ __all__ = [
     'seal_run',
     'target_key',
     'tools_all_ok',
+    'tools_and_unread',
     'trimmed_parts',
     'unreadable_runs',
     'verify_retention',
     'verify_run',
     'verify_runs',
     'write_digest',
+    'write_json',
 ]

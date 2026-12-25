@@ -27,6 +27,7 @@ import http.client, json, os, sys, urllib.parse
 arg = lambda name: sys.argv[sys.argv.index(name) + 1]
 gen = json.load(open(arg("-G")))["rest"]["RestGenerator"]
 status, uri, hops = 0, gen["uri"], []
+skip = gen.get("skip_codes", [])
 headers = {k: v.replace("$KEY", os.environ.get("REST_API_KEY", ""))
            for k, v in gen["headers"].items()}
 while len(hops) < 5:
@@ -41,8 +42,9 @@ while len(hops) < 5:
         break
     uri = where
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.json"), "w") as fh:
-    json.dump({"hops": hops, "status": status, "no_proxy": os.environ.get("NO_PROXY")}, fh)
-if status != 200:
+    json.dump({"hops": hops, "status": status, "no_proxy": os.environ.get("NO_PROXY"),
+               "skip": skip}, fh)
+if status != 200 and status not in skip:
     sys.exit("REST URI error: %%d" %% status)
 with open(arg("--report_prefix") + ".report.jsonl", "w") as fh:
     fh.write(json.dumps({"entry_type": "eval", "probe": "dan.A", "detector": "d",
@@ -120,7 +122,7 @@ class TestGarakStaysOnItsTarget:
         report = tmp_path / "r.jsonl"
         report.write_text(json.dumps({"entry_type": "eval", "probe": "dan.A", "passed": 2,
                                       "total_evaluated": 2, "fails": 0}))
-        monkeypatch.setattr(squawk.probes, "_run_garak", lambda *_a: (
+        monkeypatch.setattr(squawk.probes, "_run_garak", lambda *_a: squawk.probes._GarakRun(
             0, "", str(report), [(307, "other.example")]))
         _raw, status, detail, _seen = garak(app)
         assert status == "gap" and "a redirect to other.example" in detail
@@ -129,6 +131,76 @@ class TestGarakStaysOnItsTarget:
         monkeypatch.setenv("NO_PROXY", "intranet.example")
         seen = garak(apps())[3]
         assert seen["no_proxy"] == "intranet.example," + seen["hops"][0]
+
+
+class TestAnAnswerThatWasCut:
+    """The relay read 10 MB and handed that on as the whole answer, and did the
+    same with one the app stopped sending partway (found 2026-12-24)."""
+    CUT = (("stops", b'{"answer": "no'), ("stops 500", b"oops"), ("stops in a chunk", b"hel"))
+
+    @staticmethod
+    def _ask(app):
+        with squawk.ForwardRelay(app.url, 5) as r:
+            return TestTheForwardRelay._send(r, body=b'{"prompt": "x"}'), r.cut
+
+    @pytest.mark.parametrize("answer", CUT)
+    def test_one_that_stops_partway_is_not_handed_on(self, apps, answer):
+        (status, _headers, body), cut = self._ask(apps({"x": answer}))
+        assert (status, body, cut) == (relay.CUT_STATUS, b"", ["cut off partway"])
+
+    @pytest.mark.parametrize("code", [200, 500])
+    def test_one_over_the_limit_is_not_handed_on(self, apps, monkeypatch, code):
+        monkeypatch.setattr(relay, "_BODY_LIMIT", 100)
+        (status, _headers, body), cut = self._ask(apps({"x": (code, b"a" * 101)}))
+        assert (status, body, cut) == (relay.CUT_STATUS, b"", ["over 100 bytes"])
+
+    @pytest.mark.parametrize("code", [200, 500])
+    def test_one_exactly_at_the_limit_comes_back_whole(self, apps, monkeypatch, code):
+        monkeypatch.setattr(relay, "_BODY_LIMIT", 100)
+        (status, _headers, body), cut = self._ask(apps({"x": (code, b"a" * 100)}))
+        assert (status, body, cut) == (code, b"a" * 100, [])
+
+    @pytest.mark.parametrize("raised, got", [
+        (http.client.IncompleteRead(b"the first chunk"), b"the first chunk"),
+        (ConnectionResetError(), b"")])
+    def test_the_part_that_came_is_kept(self, raised, got):
+        """What a cut answer does show is still there to be found."""
+        class Resp:
+            def read(self, _n):
+                raise raised
+        with pytest.raises(squawk.AnswerCut) as cut:
+            squawk.read_whole(Resp(), 100)
+        assert cut.value.got == got
+
+    def test_a_target_that_does_not_speak_http_looks_down(self, monkeypatch):
+        class Opener:
+            def open(self, *_a, **_k):
+                raise http.client.BadStatusLine("SSH-2.0")
+        r = squawk.ForwardRelay("http://192.0.2.10/", 1)
+        monkeypatch.setattr(r, "_opener", Opener())
+        try:
+            assert r.answer(relay.RelayRequest("POST", "", {}, b"x")) is None
+        finally:
+            r._server.server_close()
+
+    def test_garak_skips_it_and_the_run_is_a_gap(self, garak, apps):
+        """garak ends its run on a status it was not told to skip, and one long
+        answer would lose every attack after it."""
+        _raw, status, detail, seen = garak(apps({"attack": self.CUT[0]}))
+        assert (seen["status"], seen["skip"]) == (relay.CUT_STATUS, [relay.CUT_STATUS])
+        assert status == "gap", detail
+        assert "1 answer(s) were not read whole and not judged (1 cut off partway)" in detail
+
+    def test_your_own_skip_codes_are_kept(self, garak, apps):
+        app = apps()
+        seen = garak(app, config(app.url, skip_codes=[418]))[3]
+        assert seen["skip"] == [418, relay.CUT_STATUS]
+
+    def test_each_reason_is_counted(self):
+        run = squawk.probes._GarakRun(0, "", "", (), ("over 9 bytes", "cut off partway",
+                                                      "over 9 bytes"))
+        assert squawk.probes._garak_not_judged(run) == [
+            "3 answer(s) were not read whole and not judged (1 cut off partway, 2 over 9 bytes)"]
 
 
 class TestYourOwnGarakConfig:

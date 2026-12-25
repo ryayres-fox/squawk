@@ -210,9 +210,10 @@ class TestErrorChannel:
     is partial. The count was stored and never shown, which overstates what was
     examined. Surfaced now."""
 
-    def test_unreadable_files_are_named_in_the_detail(self):
+    def test_an_error_that_names_no_file_is_counted_in_the_detail(self):
+        """One that names its file is named: tests/test_whole_answers.py."""
         raw = '{"metrics":{"a.py":{},"b.py":{},"_totals":{}},' \
-              '"errors":[{"filename":"c.py","reason":"syntax error"}],"results":[]}'
+              '"errors":[{"reason":"syntax error"}],"results":[]}'
         _s, detail, cov = squawk.engine._apply_coverage("bandit", raw, [], "ok", "0 finding(s)")
         assert cov.errors == 1
         assert "1 unreadable" in detail, detail
@@ -263,6 +264,7 @@ class TestReviewFindings:
             d = os.path.join(root, rid)
             os.makedirs(d)
             json.dump([], open(os.path.join(d, "findings.json"), "w"))
+            json.dump({}, open(os.path.join(d, "identities.json"), "w"))
             json.dump({"run_id": rid, "target": "t", "scope": "repo",
                        "service": "x",
                        "ledger": [{"tool": "semgrep", "mode": "auto",

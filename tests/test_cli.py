@@ -315,6 +315,137 @@ class TestACtrlCEndsInOneLine:
         assert "is recorded as aborted" not in err, err
 
 
+class TestStrictExit:
+    """`run` exits 0 once the run is written, whatever a scanner did, so a
+    script that read only the exit code took a broken scanner for a clean scan
+    (found 2026-12-24). `--strict` exits 3 when the run raised 7600."""
+
+    @staticmethod
+    def _run(tmp_path, monkeypatch, capsys, *flags, gitleaks="exit 0", trufflehog="exit 0"):
+        """A real `run contraband` in this process, with fake scanners on PATH."""
+        bins, repo = tmp_path / "bin", tmp_path / "repo"
+        for d in (bins, repo):
+            d.mkdir(exist_ok=True)
+        (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+        for name, body in (("gitleaks", gitleaks), ("trufflehog", trufflehog)):
+            (bins / name).write_text("#!/bin/sh\n%s\n" % body, encoding="utf-8")
+            (bins / name).chmod(0o755)
+        _patch_all(monkeypatch, "tool_path",
+                   lambda name: str(bins / name) if (bins / name).exists() else None)
+        monkeypatch.setenv("PATH", str(bins) + os.pathsep + os.environ["PATH"])
+        _patch_all(monkeypatch, "vuln_db_ages", lambda max_age=0.0: [])
+        rc = squawk.cli.main(["run", "contraband", "--repo", str(repo),
+                              "--evidence", str(tmp_path / "ev"), *flags])
+        return rc, capsys.readouterr()
+
+    # What gitleaks 8 and trufflehog 3 print when they read one 6-byte file,
+    # copied from a real run: the stage reads `ok` only on lines like these.
+    TRUFFLE_OK = ("""echo '{"level":"info-0","msg":"finished scanning","chunks":1,"""
+                  """"bytes":6,"verified_secrets":0,"unverified_secrets":0}' >&2""")
+
+    @staticmethod
+    def _gitleaks_ok(rows="[]"):
+        return ("echo '%s'\necho '1:25PM INF 1 commits scanned.' >&2\n"
+                "echo '1:25PM INF scanned ~6 bytes (6 bytes) in 14.5ms' >&2" % rows)
+
+    def _status(self, tmp_path):
+        man = squawk.list_runs(str(tmp_path / "ev"))[0]
+        return {row["tool"]: row["status"] for row in man["ledger"]
+                if row["tool"] != "correlation"}
+
+    def test_a_scanner_that_failed_exits_3(self, tmp_path, monkeypatch, capsys):
+        rc, said = self._run(tmp_path, monkeypatch, capsys, "--strict",
+                             gitleaks="echo broken >&2; exit 7", trufflehog=self.TRUFFLE_OK)
+        assert self._status(tmp_path) == {"gitleaks": "error", "trufflehog": "ok"}
+        assert rc == 3, said.out
+        assert "SQUAWK 7600" in said.out and "Strict: exit 3" in said.out
+
+    def test_without_strict_the_exit_code_is_what_it_was(self, tmp_path, monkeypatch, capsys):
+        rc, said = self._run(tmp_path, monkeypatch, capsys,
+                             gitleaks="echo broken >&2; exit 7", trufflehog=self.TRUFFLE_OK)
+        assert rc == 0
+        assert "SQUAWK 7600" in said.out and "Strict" not in said.out
+
+    def test_a_run_where_every_scanner_reported_exits_0(self, tmp_path, monkeypatch, capsys):
+        rc, said = self._run(tmp_path, monkeypatch, capsys, "--strict",
+                             gitleaks=self._gitleaks_ok(), trufflehog=self.TRUFFLE_OK)
+        assert self._status(tmp_path) == {"gitleaks": "ok", "trufflehog": "ok"}, said.out
+        assert rc == 0, said.out
+        assert "No squawk." in said.out and "Strict" not in said.out
+
+    def test_a_finding_does_not_change_the_exit_code(self, tmp_path, monkeypatch, capsys):
+        row = ('[{"RuleID":"aws-access-token","Description":"key","File":"a.py",'
+               '"StartLine":1,"Fingerprint":"a.py:aws-access-token:1"}]')
+        rc, said = self._run(tmp_path, monkeypatch, capsys, "--strict",
+                             gitleaks=self._gitleaks_ok(row), trufflehog=self.TRUFFLE_OK)
+        man = squawk.list_runs(str(tmp_path / "ev"))[0]
+        assert sum(man["severities"].values()) == 1, said.out
+        assert rc == 0, said.out
+
+    def test_a_scanner_that_is_not_installed_exits_3(self, tmp_path, monkeypatch, capsys):
+        _patch_all(monkeypatch, "vuln_db_ages", lambda max_age=0.0: [])
+        _patch_all(monkeypatch, "tool_path", lambda name: None)
+        rc = squawk.cli.main(["run", "contraband", "--strict", "--repo", str(tmp_path),
+                              "--evidence", str(tmp_path / "ev")])
+        assert rc == 3, capsys.readouterr().out
+
+    def test_an_old_vulnerability_database_exits_3(self, tmp_path, monkeypatch, capsys):
+        """No stage failed, and the reader was told 7600: the exit code has to
+        agree with the screen."""
+        rc, _said = self._run(tmp_path, monkeypatch, capsys, "--strict",
+                              gitleaks=self._gitleaks_ok(), trufflehog=self.TRUFFLE_OK)
+        assert rc == 0
+        _patch_all(monkeypatch, "vuln_db_ages", lambda max_age=0.0: [("grype", 99, "")])
+        rc = squawk.cli.main(["run", "contraband", "--strict", "--repo", str(tmp_path / "repo"),
+                              "--evidence", str(tmp_path / "ev")])
+        out = capsys.readouterr().out
+        assert rc == 3 and "SQUAWK 7600" in out, out
+
+    def test_a_run_the_web_ui_calls_incomplete_is_not_a_reading(self, tmp_path, monkeypatch):
+        """A run with no ledger raises no code: nothing in it says a source
+        was silent. It has no record that it looked, either."""
+        _patch_all(monkeypatch, "vuln_db_ages", lambda max_age=0.0: [])
+        man = {"run_id": "r1", "_dir": str(tmp_path), "ledger": [], "target": "t"}
+        monkeypatch.setattr(squawk.cli, "list_runs", lambda root: [man])
+        monkeypatch.setattr(squawk.cli, "squawk_check", lambda root, m: [])
+        monkeypatch.setattr(squawk.cli, "comparable_runs", lambda root, m: ([man], 0))
+        assert squawk.cli._print_reading(str(tmp_path), "r1") is False
+        man["ledger"] = [{"tool": "gitleaks", "status": "ok"}]
+        assert squawk.cli._print_reading(str(tmp_path), "r1") is True
+
+    def test_only_7600_counts(self, tmp_path, monkeypatch, capsys):
+        """7700 says a finding is critical. Every scanner reported."""
+        man = {"run_id": "r1", "_dir": str(tmp_path), "target": "t",
+               "ledger": [{"tool": "gitleaks", "status": "ok"}]}
+        monkeypatch.setattr(squawk.cli, "list_runs", lambda root: [man])
+        for code, looked in (("7700", True), ("7500", True), ("7600", False)):
+            monkeypatch.setattr(squawk.cli, "squawk_check", lambda root, m, c=code: [
+                {"code": c, "why": "w", "detail": []}])
+            assert squawk.cli._print_reading(str(tmp_path), "r1") is looked, code
+            assert "SQUAWK " + code in capsys.readouterr().out
+
+    def test_a_run_that_cannot_be_read_back_exits_3(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setattr(squawk.cli, "list_runs", lambda root: [])
+        rc, said = self._run(tmp_path, monkeypatch, capsys, "--strict",
+                             gitleaks=self._gitleaks_ok(), trufflehog=self.TRUFFLE_OK)
+        assert rc == 3, said.out
+
+    @pytest.mark.parametrize("argv, said", [
+        (["doctor", "--strict"], "--strict goes with `squawk run SERVICE`"),
+        (["verify", "--strict"], "--strict goes with `squawk run SERVICE`"),
+        (["--strict"], "--strict goes with `squawk run SERVICE`"),
+        (["doctor", "--intel"], "--intel goes with `squawk feeds`"),
+        (["doctor", "--attack"], "--attack goes with `squawk feeds`"),
+        (["doctor", "--refetch"], "--refetch goes with `squawk feeds`"),
+        (["doctor", "--reason", "x"], "--reason goes with `squawk watch add|remove CVE`"),
+    ])
+    def test_a_flag_on_another_command_is_refused(self, argv, said, capsys):
+        """Taken and dropped, it would read as a check that ran, a feed that
+        was fetched or a reason that was kept."""
+        assert squawk.cli.main(argv) == 2
+        assert said in capsys.readouterr().err
+
+
 class TestTheFloorIsSaidOnEveryCommand:
     """Below Python 3.9 a run still completed and wrote evidence that looked
     exactly like evidence from a supported interpreter — measured on

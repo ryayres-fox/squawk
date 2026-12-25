@@ -4,7 +4,7 @@ import hashlib
 import json
 import os
 import re
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
 from squawk.core import (
@@ -126,16 +126,44 @@ def report_unreadable(tool: str, raw: str) -> Optional[str]:
             % ("/".join(markers), seen))
 
 
+def _named(paths: Iterable[object]) -> Tuple[str, ...]:
+    """These paths once each, sorted, without the empty ones."""
+    return tuple(sorted({str(p) for p in paths if p}))
+
+
+#: Why semgrep left a file out, as the stage line says it. A file it could not
+#: parse is under this too, and is named from its error instead.
+_SEMGREP_LEFT_OUT = (("exceeded_size_limit", "over its size limit"),
+                     ("semgrepignore_patterns_match", "on its own ignore list"))
+
+
+def _semgrep_snippet(err: dict) -> bool:
+    """Whether a semgrep error is about text inside a file, which one rule tried
+    to read as another language. The file itself was read."""
+    return ("When parsing a snippet" in str(err.get("message") or "")
+            or os.path.basename(str(err.get("path") or "")).startswith("semgrep-core"))
+
+
 def _cov_semgrep(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
+    """The files semgrep scanned, those it did not read in full, and how many it left
+    out. It lists what it left out only when run with `--verbose`."""
     d = _report(raw, dict)
     paths = d.get("paths") if isinstance(d.get("paths"), dict) else {}
     scanned = paths.get("scanned")
-    skipped = paths.get("skipped")
     n = len(scanned) if isinstance(scanned, list) else None
-    note = "empty ruleset or nothing matched" if n == 0 else ""
-    return Coverage(n, "files",
-                    len(skipped) if isinstance(skipped, list) else 0,
-                    len(d.get("errors") or []), note)
+    why = [str(s.get("reason") or "") for s in _rows(paths.get("skipped"))]
+    why = [w for w in why if not w.startswith("analysis_failed")]
+    left = ["%d %s" % (why.count(code), words) for code, words in _SEMGREP_LEFT_OUT
+            if code in why]
+    errors = _rows(d.get("errors"))
+    real = [e for e in errors if not _semgrep_snippet(e)]
+    notes = ["empty ruleset or nothing matched"] if n == 0 else []
+    if left:
+        notes.append("semgrep left out %s" % " and ".join(left))
+    if len(errors) > len(real):
+        notes.append("%d snippet(s) inside files not parsed" % (len(errors) - len(real)))
+    return Coverage(n, "files", len(why), len(real), " · ".join(notes),
+                    unparsed=_named(e.get("path") for e in real))
 
 
 def _cov_zizmor(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
@@ -143,7 +171,7 @@ def _cov_zizmor(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     each input it audited and a `failed to parse input` warning for each it
     could not (zizmor 1.31.1). Its JSON names neither. With no log line at all
     the count the stage handed it stands (engine._apply_coverage)."""
-    paths = tuple(re.findall(r"\bcompleted (\S+)", stderr or ""))
+    paths = tuple(re.findall(r"\bcompleted (\S.*?)\s*$", stderr or "", re.M))
     failed = len(re.findall(r"failed to parse input", stderr or ""))
     if not paths and not failed:
         return NO_COVERAGE
@@ -156,24 +184,99 @@ def _cov_bandit(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     d = _report(raw, dict)
     metrics = d.get("metrics") if isinstance(d.get("metrics"), dict) else {}
     files = [k for k in metrics if k != "_totals"]
-    return Coverage(len(files) if metrics else None, "files", 0,
-                    len(d.get("errors") or []),
-                    "no files examined" if metrics and not files else "")
+    errors = d.get("errors") or []
+    return Coverage(len(files) if metrics else None, "files", 0, len(errors),
+                    "no files examined" if metrics and not files else "",
+                    unparsed=_named(e.get("filename") for e in _rows(errors)))
+
+
+#: The scanners that judge each file on its own. When one of these did not read
+#: a file, what it said of the others still stands. checkov and trivy are not
+#: here: they read a Terraform folder as one, so a broken file changes what they
+#: find beside it.
+FILE_BY_FILE = frozenset({"bandit", "semgrep", "zizmor"})
+
+#: What a file must hold to be one of these. checkov tries CloudFormation on any
+#: YAML or JSON with the word `Resources` somewhere in it, and a Terraform plan
+#: on any JSON, and lists each it could not parse: a Kubernetes policy with
+#: `matchResources`, or a file of JSON lines.
+_CHECKOV_KINDS = {
+    "cloudformation": re.compile(
+        rb"""(?m)(?:^|[{,])\s*["']?Resources["']?\s*:|AWSTemplateFormatVersion|AWS::"""),
+    "terraform_plan": re.compile(rb"terraform_version|planned_values|resource_changes")}
+
+
+def _checkov_could_read(kind: object, path: object) -> bool:
+    """Whether this file could have held a finding of this checkov framework. One
+    that cannot be opened might have."""
+    marks = _CHECKOV_KINDS.get(str(kind))
+    if marks is None:
+        return True
+    try:
+        with open(str(path), "rb") as fh:
+            return bool(marks.search(fh.read()))
+    except OSError:
+        return True
 
 
 def _cov_checkov(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     total = None
+    broken: List[object] = []
     for block in _checkov_blocks(raw):
+        listed = _obj(block.get("results")).get("parsing_errors")
+        broken += [p for p in (listed if isinstance(listed, list) else [])
+                   if _checkov_could_read(block.get("check_type"), p)]
         summ = block.get("summary")
         if not isinstance(summ, dict) and "resource_count" in block:
             summ = block          # the empty-tree shape: the summary IS the report
         if isinstance(summ, dict) and isinstance(summ.get("resource_count"), int):
             total = (total or 0) + summ["resource_count"]
-    return Coverage(total, "resources", 0, 0,
-                    "no resources parsed" if total == 0 else "")
+    unparsed = _named(broken)            # one file is listed once a framework
+    return Coverage(total, "resources", 0, len(unparsed),
+                    "no resources parsed" if total == 0 else "", unparsed=unparsed)
+
+
+#: The three ways trivy 0.77 logs a file it could not parse. The report itself
+#: has nothing about them.
+_TRIVY_UNPARSED = (
+    re.compile(r'\tERROR\t.*?\bfile_path="([^"]+)"'),            # config
+    re.compile(r'\bWalk error\tfile_path="([^"]+)"'),            # fs, image
+    re.compile(r'\bAnalysis error\terr="(?:failed to parse )?([^":]+)'))  # image
+
+
+def trivy_log(err: str) -> str:
+    """trivy's log without its DEBUG and INFO lines, except the DEBUG ones that
+    name a file it could not parse. Only `--debug` prints those, with about
+    nine lines more for each file read. `--debug` also spreads one fatal error
+    over a stack trace, which is put back on one line."""
+    kept: List[str] = []
+    fatal = False
+    for line in err.splitlines():
+        if fatal and line.startswith("  "):
+            if line.startswith("  - "):
+                kept[-1] += " " + line[4:].strip()
+            continue
+        fatal = "\tFATAL\t" in line
+        if ("Walk error\t" in line or "Analysis error\t" in line
+                or not ("\tDEBUG\t" in line or "\tINFO\t" in line)):
+            kept.append(line)
+    return "\n".join(kept) + ("\n" if kept else "")
+
+
+#: Scanner -> what of its stderr is kept, for one that must be run louder than
+#: a reader wants. Applied before anything reads it or writes it down.
+STDERR_KEEPS: Dict[str, Callable[[str], str]] = {"trivy": trivy_log}
 
 
 def _cov_trivy(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
+    cov = _trivy_targets(raw)
+    unparsed = _named(m for line in (stderr or "").splitlines()
+                      for pattern in _TRIVY_UNPARSED for m in pattern.findall(line))
+    return cov._replace(errors=len(unparsed), unparsed=unparsed)
+
+
+def _trivy_targets(raw: str) -> Coverage:
+    """How many targets trivy scanned, from its report."""
     d = _report(raw, dict)
     results = d.get("Results")
     if not isinstance(results, list):
@@ -196,8 +299,15 @@ def _cov_syft(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     d = _report(raw, dict)
     arts = d.get("artifacts")
     n = len(arts) if isinstance(arts, list) else None
-    return Coverage(n, "packages", 0, 0,
-                    "empty SBOM — nothing catalogued" if n == 0 else "")
+    # `unknowns` also lists each executable that no package owns, which is not
+    # a file syft failed to read.
+    unparsed = _named(
+        _obj(f.get("location")).get("path") for f in _rows(d.get("files"))
+        if any(not str(u).startswith("unknowns-labeler:") for u in f.get("unknowns") or []))
+    if _obj(d.get("source")).get("type") == "directory":
+        unparsed = tuple(p.lstrip("/") for p in unparsed)      # rooted at the target
+    return Coverage(n, "packages", 0, len(unparsed),
+                    "empty SBOM — nothing catalogued" if n == 0 else "", unparsed=unparsed)
 
 
 # Scanner -> how to read its coverage. A scanner absent from this map publishes
@@ -290,11 +400,16 @@ def _cov_authz(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     tested = d.get("tested")
     if not isinstance(tested, int):
         return NO_COVERAGE
-    note = "" if tested else (d.get("note") or "no cross-identity read was made")
-    left = d.get("not_deleted")
-    if isinstance(left, int) and left:
-        note += "%s%d test object(s) it made were not deleted" % (" · " if note else "", left)
-    return Coverage(tested, "cross-identity reads", 0, 0, _tls_note(d, note))
+    notes = [] if tested else [d.get("note") or "no cross-identity read was made"]
+    for key, words in (("not_tested", "%d more resource(s) in the schema not tested"),
+                       ("not_deleted", "%d test object(s) it made were not deleted")):
+        n = d.get(key)
+        if isinstance(n, int) and n:
+            notes.append(words % n)
+    away = d.get("off_target")
+    if isinstance(away, list) and away:
+        notes.append("%d path(s) in the schema point off the target, not sent to" % len(away))
+    return Coverage(tested, "cross-identity reads", 0, 0, _tls_note(d, " · ".join(notes)))
 
 
 def _cov_webauth(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
@@ -1272,6 +1387,13 @@ def _cov_dockle(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
 
 
 _OSV_FILTERED = re.compile(r"Filtered (\d+) vulnerabilit(?:y|ies) from output")
+#: A lock file osv-scanner could not read, or a manifest it could not look up the
+#: indirect packages of (no network). It drops the path's first slash. The first
+#: wording is osv-scanner 2.7.0's and the second 2.8.0's. A line without a path is
+#: about its own database, which ends the scan with an error.
+_OSV_UNPARSED = re.compile(r"^Error (?:during extraction: \(extracting as [^)]*\)"
+                           r"|running \S+ (?:extractor|enricher):) "
+                           r"(?:failed resolution for )?([^:\n]*/[^:\n]*): ", re.M)
 
 
 def _osv_packages(raw: str) -> Tuple[Optional[int], int]:
@@ -1301,7 +1423,8 @@ def _cov_osv_scanner(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     if filtered:
         notes.append("%s filtered out by the target's own osv-scanner.toml"
                      % filtered.group(1))
-    return Coverage(n, "packages", 0, 0, " · ".join(notes))
+    unparsed = _named("/" + p.lstrip("/") for p in _OSV_UNPARSED.findall(stderr or ""))
+    return Coverage(n, "packages", 0, len(unparsed), " · ".join(notes), unparsed=unparsed)
 
 
 COVERAGE: Dict[str, Callable[..., Coverage]] = {
@@ -1519,6 +1642,61 @@ def _source_line(base: Optional[str], rel: str, line, context: int = 0) -> str:
         return ""
     lo, hi = max(0, n - 1 - context), min(len(lines), n + context)
     return "".join(lines[lo:hi]).rstrip("\n")[:400]
+
+
+class IgnoreComment(NamedTuple):
+    """How a scanner is told, in the code it scans, to say nothing."""
+
+    flag: str       # makes it report the finding anyway
+    words: str      # the comment, as a pattern
+    above: bool     # whether the comment may sit on the line above
+
+
+#: A comment in the tree being scanned cannot drop a finding: each stage passes
+#: the flag, and `mark_ignored` says on the finding that a comment asked for
+#: silence. Measured 2026-12-24: each scanner reported one finding fewer with
+#: its comment, and all of them with the flag. checkov lists what a comment
+#: skipped (`norm_checkov`). trivy has no flag and no list, so the run names the
+#: files whose comments it obeys (`core.tree_config_found`).
+IGNORE_COMMENTS: Dict[str, IgnoreComment] = {
+    "gitleaks": IgnoreComment("--ignore-gitleaks-allow", r"gitleaks:allow", False),
+    "trufflehog": IgnoreComment("--no-ignore-tag", r"trufflehog:ignore", False),
+    "semgrep": IgnoreComment("--disable-nosem", r"\bnosem(grep)?\b", True),
+    "bandit": IgnoreComment("--ignore-nosec", r"#\s*nosec\b", False),
+    "hadolint": IgnoreComment("--disable-ignore-pragma", r"#\s*hadolint\s+ignore\s*=", True),
+}
+IGNORED_NOTE = " (a comment in the code says to ignore it)"
+
+
+def mark_ignored(tool: str, findings: List[Finding], base: str) -> List[Finding]:
+    """`findings`, each one a comment asked `tool` to ignore marked as such. Only
+    the comment's own words are kept: the line it sits on may hold a secret."""
+    how = IGNORE_COMMENTS.get(tool)
+    if how is None:
+        return findings
+    out, files = [], {}
+    for f in findings:
+        detail = f.detail or {}
+        # gitleaks keeps the line only at the end of its fingerprint.
+        line = str(detail.get("line") or f.identity.rsplit(":", 1)[-1])
+        if f.path not in files:
+            files[f.path] = _ignore_lines(os.path.join(base or "", f.path), how.words)
+        at = int(line) if line.isdigit() else 0
+        said = files[f.path].get(at) or (how.above and files[f.path].get(at - 1))
+        if said:
+            f = f._replace(title=f.title + IGNORED_NOTE, detail={**detail, "suppressed": said})
+        out.append(f)
+    return out
+
+
+def _ignore_lines(path: str, words: str) -> Dict[int, str]:
+    """{line number: the comment's words} for the lines of a file that match."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            hits = ((n, re.search(words, text)) for n, text in enumerate(fh, 1))
+            return {n: hit.group(0) for n, hit in hits if hit}
+    except (OSError, ValueError):
+        return {}
 
 
 def _title(s: Optional[str], limit: int = 120) -> str:
@@ -1907,7 +2085,9 @@ def norm_checkov(raw: str, base: str) -> List[Finding]:
         results = block.get("results") if isinstance(block, dict) else None
         if not isinstance(results, dict):
             continue
-        for r in _rows(results.get("failed_checks")):
+        skipped = _rows(results.get("skipped_checks"))
+        for r in [*_rows(results.get("failed_checks")), *skipped]:
+            told = r in skipped
             cid = r.get("check_id", "CKV")
             # checkov reports file_path as "/terraform/x.tf" — relative to the
             # scanned directory, with a leading slash, NOT filesystem-absolute.
@@ -1931,12 +2111,14 @@ def norm_checkov(raw: str, base: str) -> List[Finding]:
             desc = (r.get("description") or r.get("short_description")
                     or r.get("check_name") or "")
             out.append(Finding("checkov", ident, "medium",
-                               _title(r.get("check_name") or cid), rel,
+                               _title(r.get("check_name") or cid)
+                               + (IGNORED_NOTE if told else ""), rel,
                                {"description": desc,
                                 "evidence": evidence_for(
                                     code, cid,
                                     "%s %s" % (r.get("check_name") or "", desc)),
                                 "reference": r.get("guideline") or "",
+                                "suppressed": "checkov:skip" if told else "",
                                 "rule": cid}))
     return out
 
@@ -2615,16 +2797,22 @@ __all__ = [
     'CREDENTIAL_MARKERS',
     'CREDENTIAL_RULES',
     'EVIDENCE_WITHHELD',
+    'FILE_BY_FILE',
+    'IGNORED_NOTE',
+    'IGNORE_COMMENTS',
     'JSON_LINES',
     'NORMALIZERS',
     'REPORT_SHAPES',
     'SCRUBBERS',
+    'STDERR_KEEPS',
     'TARGET_COVERAGE',
     'ZAP_EVIDENCE_KEPT',
+    'IgnoreComment',
     'evidence_for',
     'function_count',
     'image_name',
     'is_credential_rule',
+    'mark_ignored',
     'message_for',
     'norm_ai_cases',
     'norm_ai_garak',
@@ -2665,4 +2853,5 @@ __all__ = [
     'scrub_nuclei',
     'scrub_trufflehog',
     'stage_coverage',
+    'trivy_log',
 ]

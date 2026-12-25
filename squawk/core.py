@@ -15,7 +15,18 @@ import sys
 import threading
 import time
 import zipfile
-from typing import Callable, Dict, List, Mapping, NamedTuple, Optional, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Pattern,
+    Tuple,
+)
 
 # The process code (the scanner subprocess, the children registry, stopping
 # them, each child's environment) is `squawk.proc`. Only what
@@ -77,7 +88,8 @@ def setup_logging(evidence_root, verbose=False):
     try:
         os.makedirs(evidence_root, exist_ok=True)
         handler = logging.handlers.RotatingFileHandler(
-            path, maxBytes=LOG_MAX_BYTES, backupCount=LOG_KEEP, encoding="utf-8")
+            path, maxBytes=LOG_MAX_BYTES, backupCount=LOG_KEEP, encoding="utf-8",
+            errors="backslashreplace")
         # Owner-only, both of them. The host self-audit flagged this on its
         # first real run: the evidence root and the log were being created with
         # the default umask, so every finding, target and refusal this tool
@@ -758,7 +770,25 @@ def fingerprint(identities: List[str]) -> str:
     """The per-scanner fingerprint the dashboards and baselines both use:
     sha256 over the sorted identity set, first 16 hex chars."""
     joined = "\n".join(sorted(identities))
-    return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(joined.encode("utf-8", "backslashreplace")).hexdigest()[:16]
+
+
+def writable(held: Any) -> Any:
+    """`held` with every text in it one that can be written as UTF-8.
+
+    A file name need not be UTF-8. Python reads the bytes that are not as half
+    characters no file, page or hash will take, and one such name used to end
+    the run there and lose every finding in it. They are spelled out instead:
+    a latin-1 `caf\\xe9.py` is listed as `caf\\udce9.py`."""
+    if isinstance(held, str):
+        return held.encode("utf-8", "backslashreplace").decode("utf-8")
+    if isinstance(held, dict):
+        return {writable(k): writable(v) for k, v in held.items()}
+    if isinstance(held, tuple) and hasattr(held, "_fields"):
+        return type(held)(*map(writable, held))
+    if isinstance(held, (list, tuple)):
+        return type(held)(map(writable, held))
+    return held
 
 
 # --------------------------------------------------------------------------- #
@@ -995,7 +1025,7 @@ SUPPORTING = {
 
 DB_STALE_DAYS = 7          # vulnerability data is published daily
 STALE_SCAN_DAYS = 7        # the overview's own words: a week with no scan is a gap
-__version__ = "0.16.0"
+__version__ = "0.17.0"
 PID_FILENAME = "squawk.pid"      # under the evidence root; who is serving, where
 SERVE_LOG = "squawk-serve.log"   # stdout/stderr of a background (--daemon) server
 ABORT_SWEEP_AGE = 3 * 3600       # an unfinished run older than this is recorded aborted
@@ -1445,12 +1475,16 @@ def _nuclei_config_dir(home: Optional[str] = None) -> str:
 
 
 def _nuclei_config_keys(home: Optional[str] = None) -> Dict[str, str]:
-    """Top-level keys in nuclei's config.yaml and the value on their line, read
-    as plain lines so a malformed file is still read."""
+    """Top-level keys in nuclei's config.yaml and the value on their line."""
+    return _top_level_keys(os.path.join(_nuclei_config_dir(home), "config.yaml"))
+
+
+def _top_level_keys(path: str) -> Dict[str, str]:
+    """The top-level keys of a YAML file and the value on their line, read as
+    plain lines so a malformed file is still read; none when it is not there."""
     keys: Dict[str, str] = {}
     try:
-        with open(os.path.join(_nuclei_config_dir(home), "config.yaml"),
-                  encoding="utf-8", errors="replace") as fh:
+        with open(path, encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 if not line.strip() or line.lstrip().startswith("#") or line[:1] in " \t-":
                     continue
@@ -1516,9 +1550,21 @@ def nuclei_config_narrowing(home: Optional[str] = None) -> List[str]:
     return found
 
 
+def checkov_config_narrowing(home: Optional[str] = None) -> List[str]:
+    """The settings in checkov's own file in the home directory. checkov reads
+    it whatever `--config-file` names, so it cannot be pinned the way grype's
+    is: `check: [CKV_DOCKER_3]` there took a run from 17 findings to 1 either
+    way (3.4.15). It is named instead."""
+    base = home or os.path.expanduser("~")
+    return ["~/%s sets %s" % (name, ", ".join(keys))
+            for name in TREE_CONFIG_FILES["checkov"][0]
+            for keys in [sorted(_top_level_keys(os.path.join(base, name)))] if keys]
+
+
 #: Per tool, what its own configuration changes about the run, read when the
 #: stage starts and recorded with it.
 TOOL_CONFIG_NOTES: Dict[str, Callable[[], List[str]]] = {
+    "checkov": checkov_config_narrowing,
     "nuclei": nuclei_config_narrowing,
 }
 
@@ -1526,26 +1572,146 @@ TOOL_CONFIG_NOTES: Dict[str, Callable[[], List[str]]] = {
 #: finding, and whether it reads one below the top directory. Measured one file
 #: at a time, 2026-12-24: gitleaks 8.30.1, bandit, checkov and semgrep each
 #: reported less with the file than without it. trivy, hadolint, grype, syft and
-#: trufflehog did not: they read theirs from the working directory, which is the
-#: run's own. osv-scanner says so itself, and its coverage line repeats it.
+#: trufflehog did not. trivy reads its own from the working directory, so it runs
+#: from the run's raw directory; hadolint, grype and syft are given one to read
+#: (`StageSpec.config`). osv-scanner (2.7.0 and 2.8.0) counts the advisories its
+#: file ignores by id, which its coverage line repeats, and says nothing of a
+#: package whose advisories the file switches off (2026-12-25).
 TREE_CONFIG_FILES: Dict[str, Tuple[Tuple[str, ...], bool]] = {
     "gitleaks": ((".gitleaks.toml", ".gitleaksignore"), False),
     "bandit": ((".bandit",), True),
     "checkov": ((".checkov.yaml", ".checkov.yml"), False),
     "semgrep": ((".semgrepignore",), True),
+    "osv-scanner": (("osv-scanner.toml",), True),
 }
 
 
-def tree_config_found(tool: str, target: str) -> List[str]:
+#: The files `trivy config` reads, and the comment that makes it drop a finding
+#: there. It has no option to report one anyway and no count of them: a comment
+#: took a Terraform file from 8 findings to 0 with nothing in the report to say
+#: so (0.77.0, 2026-12-24).
+_TRIVY_READS = re.compile(r"(\.(tf|tofu|ya?ml|json|hcl|tpl)"
+                          r"|(^|[./-])(docker|container)file.*)$", re.I)
+_TRIVY_IGNORES = re.compile(rb"(#|//|/\*)\s*(trivy|tfsec):ignore:")
+_TRIVY_FILE_LIMIT = 5 * 1024 * 1024
+
+
+def walk_tree(root: str, onerror: Optional[Callable[[OSError], None]] = None
+              ) -> Iterator[Tuple[str, List[str], List[str]]]:
+    """`os.walk(root)` with every list sorted, and without its recursion: before
+    Python 3.12 `os.walk` calls itself for each level, and a tree 1,500 deep
+    raised RecursionError. The caller may prune the directories it is given, and
+    `onerror` gets each directory that could not be listed. A linked directory is
+    listed and not entered."""
+    stack = [root]
+    while stack:
+        here = stack.pop()
+        dirs: List[str] = []
+        files: List[str] = []
+        links = set()
+        try:
+            with os.scandir(here) as entries:
+                for entry in entries:
+                    try:
+                        is_dir = entry.is_dir()
+                    except OSError:
+                        is_dir = False
+                    (dirs if is_dir else files).append(entry.name)
+                    if entry.is_symlink():
+                        links.add(entry.name)
+        except OSError as err:
+            if onerror is not None:
+                onerror(err)
+            continue
+        dirs.sort()
+        files.sort()
+        yield here, dirs, files
+        stack.extend(os.path.join(here, d) for d in reversed(dirs) if d not in links)
+
+
+class Unread(NamedTuple):
+    """What in a scanned tree this user may not read, as paths in the tree."""
+    dirs: Tuple[str, ...] = ()
+    files: Tuple[str, ...] = ()
+
+
+def unread_paths(target: str) -> Unread:
+    """The directories and files under `target` that this user may not read, so
+    that no scanner Squawk starts can either. `.git`, links and the directories
+    whose findings would be excluded anyway are left out."""
+    dirs: List[str] = []
+    files: List[str] = []
+
+    def refused(err: OSError) -> None:
+        dirs.append(os.path.relpath(err.filename or target, target))
+
+    if os.path.isfile(target):
+        return Unread((), () if os.access(target, os.R_OK) else (os.path.basename(target),))
+    for here, subdirs, names in walk_tree(target, refused):
+        rel = os.path.relpath(here, target)
+        subdirs[:] = [d for d in subdirs
+                      if d != ".git" and not is_contaminated(os.path.join(rel, d))]
+        for name in names:
+            path = os.path.join(here, name)
+            if not os.access(path, os.R_OK) and not os.path.islink(path):
+                files.append(os.path.relpath(path, target))
+    return Unread(tuple(dirs), tuple(files))
+
+
+#: The files each scanner of a tree would have read, by name; None is any file.
+#: One it would not have opened is no loss to it. A directory that cannot be
+#: listed is a loss to all of them. gitleaks is here for `--no-git`: over a
+#: repository it reads the history and not the files.
+_READS: Dict[str, Optional[Pattern[str]]] = {
+    "gitleaks": None, "trufflehog": None, "semgrep": None, "trivy": None,
+    "syft": None, "grype": None, "osv-scanner": None,
+    "checkov": _TRIVY_READS,
+    "bandit": re.compile(r"\.pyw?$", re.I),
+    "hadolint": re.compile(r"(^|[./-])(docker|container)file.*$", re.I),
+    "zizmor": re.compile(r"(^|/)(\.github/workflows/[^/]+|action)\.ya?ml$", re.I),
+}
+
+
+def unread_by(tool: str, mode: str, cmd: List[str], unread: Unread) -> List[str]:
+    """The paths in `unread` that this scanner would have read."""
+    if tool not in _READS or (tool == "gitleaks" and "--no-git" not in cmd):
+        return []
+    reads = _TRIVY_READS if (tool, mode) == ("trivy", "config") else _READS[tool]
+    return sorted([d + "/" for d in unread.dirs]
+                  + [f for f in unread.files if reads is None or reads.search(f)])
+
+
+def _trivy_ignores(target: str) -> List[str]:
+    """The files in the tree whose comments tell trivy to drop a finding."""
+    found = []
+    for here, dirs, files in walk_tree(target):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        for name in files:
+            path = os.path.join(here, name)
+            rel = os.path.relpath(path, target)
+            if not _TRIVY_READS.search(name) or is_contaminated(rel):
+                continue
+            try:
+                with open(path, "rb") as fh:
+                    if _TRIVY_IGNORES.search(fh.read(_TRIVY_FILE_LIMIT)):
+                        found.append(rel)
+            except OSError:
+                continue
+    return found
+
+
+def tree_config_found(tool: str, target: str, mode: str = "") -> List[str]:
     """The files in the scanned tree that change what `tool` reports, by their
     path in the tree. Whoever wrote the tree wrote these too, so a count of
     findings has to be read beside them."""
+    if (tool, mode) == ("trivy", "config"):
+        return _trivy_ignores(target)
     names, nested = TREE_CONFIG_FILES.get(tool, ((), False))
     if not names:
         return []
     found = []
-    for here, dirs, files in os.walk(target):
-        dirs[:] = sorted(d for d in dirs if d != ".git") if nested else []
+    for here, dirs, files in walk_tree(target):
+        dirs[:] = [d for d in dirs if d != ".git"] if nested else []
         found += [os.path.relpath(os.path.join(here, n), target) for n in names if n in files]
     return found
 
@@ -1661,6 +1827,11 @@ class Coverage(NamedTuple):
     # asset to whether it was examined; these are the scanner's own paths, which
     # may be absolute, so they are never written to the sealed evidence (I5).
     paths: Tuple[str, ...] = ()
+    # The inputs the scanner said it did not read in full, by its names for them:
+    # it could not parse them, or a rule ran out of time on them. Their old
+    # findings may be missing from this run and were not fixed, so any of these
+    # makes the stage a gap (engine._with_unread).
+    unparsed: Tuple[str, ...] = ()
 
 
 NO_COVERAGE = Coverage(None, "", 0, 0, "tool publishes no coverage")
@@ -1719,6 +1890,9 @@ class RunContext:
         # and nothing else; the files it linted are the ones it was handed. Set
         # by the builder, cleared by the runner before each stage.
         self.handed: "Optional[Coverage]" = None
+        # What in the target this user may not read, looked up once per run by
+        # the first stage that scans a tree.
+        self.unread: "Optional[Unread]" = None
 
 
 # --------------------------------------------------------------------------- #
@@ -2634,11 +2808,13 @@ __all__ = [
     'Setting',
     'Skipped',
     'StageResult',
+    'Unread',
     'app_sources',
     'append_chained',
     'as_text',
     'asset_identity',
     'build_id',
+    'checkov_config_narrowing',
     'disposition_problems',
     'entry_file',
     'evidence_writable',
@@ -2678,8 +2854,12 @@ __all__ = [
     'tool_path',
     'tool_version',
     'tree_config_found',
+    'unread_by',
+    'unread_paths',
     'version_reported',
     'version_text',
     'vuln_db_ages',
     'walk_chain',
+    'walk_tree',
+    'writable',
 ]

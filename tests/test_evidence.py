@@ -411,6 +411,57 @@ class TestTamperEvidence:
         assert report["status"] == "ok" and report["exit"] == 0
         assert report["counts"]["ok"] == 3
 
+    def _overlapped(self, root):
+        """Run aaa starts first and finishes after bbb. ccc comes last."""
+        for rid in ("20260102T000000Z-bbb", "20260101T000000Z-aaa", "20260103T000000Z-ccc"):
+            self._run(root, rid)
+        return root
+
+    def test_a_run_that_overlapped_another_is_linked_to(self, tmp_path):
+        """The next run linked only to the newest by start time, so nothing
+        named aaa and it could be deleted with every run still `ok`."""
+        import shutil
+        root = self._overlapped(str(tmp_path / "ev"))
+        aaa = os.path.join(root, "20260101T000000Z-aaa")
+        ccc = squawk.load_digest(os.path.join(root, "20260103T000000Z-ccc"))
+        assert ccc["prev_run"] == "20260102T000000Z-bbb"
+        assert ccc["also_follows"] == {
+            "20260101T000000Z-aaa": squawk.sha256_file(os.path.join(aaa, "digest.json"))}
+        assert squawk.verify_root(root)["status"] == "ok"
+        shutil.rmtree(aaa)
+        row = self._row(squawk.verify_root(root), "20260103T000000Z-ccc")
+        assert row["state"] == "chain broken"
+        assert "20260101T000000Z-aaa; that run is gone" in row["detail"]
+
+    def test_it_is_linked_to_once(self, tmp_path):
+        root = self._overlapped(str(tmp_path / "ev"))
+        self._run(root, "20260104T000000Z-ddd")
+        assert "also_follows" not in squawk.load_digest(
+            os.path.join(root, "20260104T000000Z-ddd"))
+
+    def test_a_rewritten_overlapped_run_breaks_the_link(self, tmp_path):
+        root = self._overlapped(str(tmp_path / "ev"))
+        path = os.path.join(root, "20260101T000000Z-aaa", "digest.json")
+        self._writable(path)
+        with open(path, "a") as fh:
+            fh.write("\n")
+        row = self._row(squawk.verify_root(root), "20260103T000000Z-ccc")
+        assert row["state"] == "chain broken" and "does not match" in row["detail"]
+
+    def test_an_overlapped_run_retention_removed_is_accounted_for(self, tmp_path):
+        import shutil
+        root = self._overlapped(str(tmp_path / "ev"))
+        aaa = os.path.join(root, "20260101T000000Z-aaa")
+        squawk.record_prune(root, "drop", "20260101T000000Z-aaa", "/repo/a",
+                            digest_sha256=squawk.sha256_file(os.path.join(aaa, "digest.json")))
+        shutil.rmtree(aaa)
+        assert squawk.verify_root(root)["exit"] == 0
+
+    def test_runs_in_order_need_no_extra_link(self, tmp_path):
+        root = self._estate(str(tmp_path / "ev"))
+        assert all("also_follows" not in squawk.load_digest(os.path.join(root, rid))
+                   for rid in squawk.evidence.run_ids(root))
+
     def test_altering_one_byte_is_named_and_exits_one(self, tmp_path):
         root = self._estate(str(tmp_path / "ev"))
         victim = os.path.join(root, "20260102T000000Z-bbb", "findings.json")
@@ -1001,6 +1052,8 @@ class TestWatchingAScanIsCheap:
         root = tmp_path / "ev"
         (root / "run1").mkdir(parents=True)
         (root / "run1" / "manifest.json").write_text('{"run_id": "run1"}')
+        (root / "run1" / "findings.json").write_text("[]")
+        (root / "run1" / "identities.json").write_text("{}")
         (root / "broken").mkdir()
         (root / "broken" / "manifest.json").write_text("{not json")
         # list_runs drops the unreadable one; the count is of runs on disk, and

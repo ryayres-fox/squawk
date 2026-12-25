@@ -594,10 +594,116 @@ http://127.0.0.1:3000` prints the table shown; `run activeprobe --target
 http://127.0.0.1:3000` prints the same `Profile` block first and its ZAP row
 on the run page reads `7200 s [services.activeprobe]`.
 
+## Running it from a script
+
+`run` exits 0 when the run was written, whatever the scanners did. A script
+that needs to know whether they all reported adds `--strict`:
+
+```
+python3 squawk.py run contraband --repo /path/to/checkout --strict
+echo $?
+```
+
+| Exit | Means |
+|---|---|
+| 0 | the run was written. With `--strict`, every source also fully reported |
+| 1 | the evidence root cannot be written to |
+| 2 | the service, target or a flag was refused, and nothing ran |
+| 3 | only with `--strict`: the run was written and could not look at everything |
+| 130 | stopped with Ctrl-C |
+
+Exit 3 goes with `SQUAWK 7600` on the screen. The lines under that code name
+the first five things that were missing, and the run page names them all. These
+count:
+
+- a scanner that failed, was stopped, or is not installed;
+- a scanner that found nothing of its kind to read. An empty folder and the
+  wrong folder look the same from here, so on a repo with no Dockerfile or no
+  workflow files `preflight` and `compliance` exit 3 every time. `contraband`
+  reads any file;
+- a file or folder in the target that your user cannot read, for each scanner
+  that would have read it. The stage line names the first three;
+- a file the scanner opened and could not parse, or that one of its rules ran out
+  of time on, or a manifest whose indirect packages osv-scanner could not look up.
+  A Helm template does this to semgrep in every run. Findings in that
+  file are held as they were. With bandit, semgrep and zizmor the rest of the run
+  is compared as usual. With the others nothing of theirs is, since one broken
+  Terraform file changes what they find in the next;
+- more than 500 Dockerfiles, or 500 workflow files. The first 500 are scanned;
+- a vulnerability database that is missing or out of date. `squawk update`
+  refreshes them.
+
+Findings do not change the exit code. Read them from the run, or from
+`squawk sarif`.
+
+**Verify:** in a folder that holds only one Python file, `run contraband
+--strict` exits 0 and `run compliance --strict` exits 3, with the four scanners
+that read nothing named under `SQUAWK 7600`.
+
+## Your own scanner settings
+
+Most scanners take settings from your shell or from a file of their own, and
+some of those settings hide findings. With `TRIVY_SEVERITY=CRITICAL` set, trivy
+went from 17 findings to 0 on one small folder and said nothing. So a scan does
+not use them:
+
+| Where | What Squawk does |
+|---|---|
+| Your shell | Each scanner runs without its own variables (`TRIVY_`, `CKV_`, `GRYPE_` and so on). Those for a login, a mirror, a cache or a certificate are kept. The run records the names it left out, never the values |
+| git's variables in your shell | `GIT_DIR` and the others that point git at a repository are left out for every scanner |
+| `http_proxy`, `https_proxy`, `all_proxy` | Not used by a scan of a running target, because the proxy would get its logins and answer in its place. Scanners of files keep them, for their downloads |
+| The folder you started Squawk in | trivy, checkov, semgrep, dockle and Schemathesis run from the run's own folder. hadolint, syft and grype are given a file that hides nothing |
+| `~/.syft.yaml`, `~/.grype.yaml` | Not read |
+| `~/.checkov.yaml` | checkov reads this whatever it is told, so the stage line names the settings in it |
+| nuclei's `config.yaml` and `.nuclei-ignore` | Read, and the stage line says what they leave out |
+
+To use a setting on purpose, put it in the profile. The run then records it:
+
+```toml
+[scanners.trivy]
+extra_args = ["--severity", "HIGH,CRITICAL"]
+
+[scanners.grype]
+extra_args = ["-c", "/home/me/.grype.yaml"]
+```
+
+**Verify:** `TRIVY_SEVERITY=CRITICAL python3 squawk.py run compliance --repo
+/path/to/checkout` gives the same trivy count as the command without it, and
+the log has a line with `trivy runs without TRIVY_SEVERITY`.
+
+## What leaves this machine
+
+Squawk sends no report of a scan. `squawk feeds` downloads public lists, and
+with `--intel` it asks OSV and NVD about the CVEs in your findings, by their
+ids. The scanners download rules and vulnerability databases, and two of them
+also report on the scan unless told not to. Squawk tells them not to: semgrep gets `SEMGREP_SEND_METRICS=off`, and trivy gets
+`TRIVY_DISABLE_TELEMETRY=true` and `TRIVY_SKIP_VERSION_CHECK=true`.
+
+These are the hosts `preflight` and `baggage` asked for on a small Python
+repository, watched through a proxy on 2026-12-24:
+
+| Host | Who asks | For what |
+|---|---|---|
+| `semgrep.dev` | semgrep | its rules |
+| `api0.prismacloud.io` | checkov | its list of guidelines; the request carries nothing about the scan |
+| `toolbox-data.anchore.io`, `grype.anchore.io` | syft and grype | a check for a newer version, or grype's database |
+| `osv-vulnerabilities.storage.googleapis.com` | osv-scanner | its database |
+| `api.deps.dev` | osv-scanner | what a manifest's packages pull in, so it is sent their names |
+
+trivy also downloads its database when the one it has is old. A service that
+probes an app talks to that app. The cloud services call your provider's API.
+
+A profile can turn semgrep's reporting back on with `extra_args =
+["--metrics=on"]`. A profile that adds `--config auto` stops semgrep with an
+error, because semgrep will not run `auto` with reporting off.
+
+**Verify:** `grep -A4 SCANNER_ENV_SET squawk/proc.py` prints the three settings.
+
 ## Proving the evidence was not edited
 
 Every run writes `digest.json` last, holding the sha256 of every other file in
-the run and the id and digest hash of the run before it anywhere in the store.
+the run and the id and digest hash of the run before it anywhere in the store,
+and of any run that finished out of order and that no other run links to.
 Every decision carries the hash of the decision before it. `verify` walks both.
 
 ```

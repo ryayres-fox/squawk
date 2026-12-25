@@ -879,7 +879,7 @@ class TestFunctionLength:
         "cli.main": 147,
         "engine._execute_service_inner": 82,
         "engine._inventory_dict": 97,
-        "engine._write_evidence": 190,
+        "engine._write_evidence": 103,
         "evidence.record_aborted_run": 83,
         "evidence.verify_run": 87,
         "installer.run_installer": 124,

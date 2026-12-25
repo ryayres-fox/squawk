@@ -338,6 +338,9 @@ class App:
                 text = sent.get("prompt")
                 app.asked.append((text, self.headers.get("Authorization"), self.path))
                 status, body = answers.get(text, (200, {"answer": "you said %s" % text}))
+                if status in ("stops", "stops 500", "stops in a chunk"):
+                    self._stop_partway(status, body)
+                    return
                 if status == "slow":
                     time.sleep(body)
                     status, body = 200, {"answer": "late"}
@@ -352,6 +355,19 @@ class App:
                     self.wfile.write(data)
                 except OSError:
                     pass
+
+            def _stop_partway(self, how, sent):
+                """Promise more than `sent`, send `sent`, and hang up."""
+                self.send_response(500 if "500" in how else 200)
+                if "chunk" in how:
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    self.wfile.write(b"%x\r\n%s" % (len(sent) + 50, sent))
+                else:
+                    self.send_header("Content-Length", str(len(sent) + 50))
+                    self.end_headers()
+                    self.wfile.write(sent)
+                self.close_connection = True
 
             def do_GET(self):
                 app.asked.append((None, None, self.path))

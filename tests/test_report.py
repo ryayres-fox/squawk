@@ -168,6 +168,7 @@ class TestSarif:
         run.mkdir()
         (run / "manifest.json").write_text(json.dumps(self._man()), encoding="utf-8")
         (run / "findings.json").write_text("[]", encoding="utf-8")
+        (run / "identities.json").write_text("{}", encoding="utf-8")
         assert squawk.main(["sarif", "20991231T000000Z",
                             "--evidence", str(tmp_path)]) == 1
         assert "No run" in capsys.readouterr().err
@@ -198,6 +199,7 @@ class TestTheShareableReport:
                 "examined": 3, "unit": "files"},
                 "detail": "read /home/alice/work/app on box01"}]}))
         (d / "findings.json").write_text(json.dumps(findings))
+        (d / "identities.json").write_text("{}")
         return d
 
     def _scanner(self, ident, sev="high", title="Route has no guard", path="app/main.py",
@@ -1187,6 +1189,7 @@ class TestTheIntegrityLineCoversTheReportedRuns:
                 {"tool": "recon", "status": "ok", "detail": "1 finding(s)",
                  "coverage": {"examined": 3, "unit": "probes"}}]}))
         (d / "findings.json").write_text("[]")
+        (d / "identities.json").write_text("{}")
 
     def _root(self, tmp_path, states=None, newer=True):
         root = tmp_path / "ev"

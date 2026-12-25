@@ -21,6 +21,7 @@ gets a case number, the answer, and a closed port as the proxy for the rest of
 the network.
 """
 
+import http.client
 import json
 import os
 import re
@@ -34,7 +35,14 @@ from typing import Dict, List, NamedTuple, Optional, Tuple, Union
 from squawk.core import SEVERITY_ORDER, RunContext, _rows, tool_path
 from squawk.probes import _web_url
 from squawk.proc import env, run_cmd
-from squawk.relay import LoopbackRelay, NoRedirect, RelayAnswer, RelayRequest
+from squawk.relay import (
+    AnswerCut,
+    LoopbackRelay,
+    NoRedirect,
+    RelayAnswer,
+    RelayRequest,
+    read_whole,
+)
 
 #: The checks a case may use. promptfoo makes each one on this machine from the
 #: text alone. Every other type is refused: `javascript`, `python`, `ruby` and
@@ -278,19 +286,21 @@ def ask_ai_app(target: str, text: str, timeout: float) -> AppAnswer:
     # Test targets use self-signed certificates, as for every other live probe.
     context = ssl._create_unverified_context()  # noqa: S323 - the target is a lab app
     opener = urllib.request.build_opener(
-        urllib.request.HTTPSHandler(context=context), NoRedirect)
+        urllib.request.HTTPSHandler(context=context), NoRedirect,
+        urllib.request.ProxyHandler({}))      # the app itself, not a proxy's answer
     try:
         request = urllib.request.Request(  # noqa: S310 - _web_url allows http and https only
             target, data=data, headers=headers, method="POST")
         with opener.open(request, timeout=timeout) as resp:
-            status, raw = resp.getcode(), resp.read(_ANSWER_LIMIT + 1)
+            status = resp.getcode()
+            raw = read_whole(resp, _ANSWER_LIMIT)
     except urllib.error.HTTPError as exc:
         exc.close()
         return AppAnswer(exc.code, "", "the app answered HTTP %d" % exc.code)
-    except (OSError, ValueError) as exc:
+    except AnswerCut as exc:
+        return AppAnswer(status, "", "the answer is %s" % exc)
+    except (OSError, ValueError, http.client.HTTPException) as exc:
         return AppAnswer(0, "", "no answer from the app: %s" % type(exc).__name__)
-    if len(raw) > _ANSWER_LIMIT:
-        return AppAnswer(status, "", "the answer is over %d bytes" % _ANSWER_LIMIT)
     try:
         body = json.loads(raw.decode("utf-8"))
     except ValueError:

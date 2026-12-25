@@ -16,6 +16,7 @@ this machine can reach without it. Both live as long as their `with` block.
 """
 
 import hmac
+import http.client
 import ipaddress
 import secrets
 import select
@@ -27,10 +28,39 @@ import threading
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Dict, List, Mapping, NamedTuple, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 _BODY_LIMIT = 10 * 1024 * 1024      # bytes, for a request and for an answer
+
+
+#: What a cut answer is handed on as. No standard gives the number a meaning, so
+#: a scanner told to skip it (garak's `skip_codes`) skips nothing else.
+CUT_STATUS = 599
+
+
+class AnswerCut(Exception):
+    """An answer that was not read to its end. Its text says why, and `got` is
+    the part that came: what is in it is there, what is not in it is unknown."""
+
+    def __init__(self, why: str, got: bytes = b"") -> None:
+        super().__init__(why)
+        self.got = got
+
+
+def read_whole(resp: Any, limit: int) -> bytes:
+    """The body of an HTTP answer, or `AnswerCut` when it is over `limit` bytes
+    or stops early. `read(n)` returns a short body as if it were all of it, and
+    a judge that sees half an answer can call an attack resisted."""
+    try:
+        raw = bytes(resp.read(limit + 1))
+    except (OSError, http.client.HTTPException) as exc:
+        raise AnswerCut("cut off partway", getattr(exc, "partial", b"")) from exc
+    if len(raw) > limit:
+        raise AnswerCut("over %d bytes" % limit, raw[:limit])
+    if getattr(resp, "length", None):       # what Content-Length promised and did not come
+        raise AnswerCut("cut off partway", raw)
+    return raw
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -119,20 +149,24 @@ _NOT_FORWARDED = frozenset({
 class ForwardRelay(LoopbackRelay):
     """Passes each request to one address and its answer back, whole, except
     that a redirect goes back without the address it points at. The scanner then
-    has nowhere to go, and `redirects` keeps what Squawk has to report."""
+    has nowhere to go, and `redirects` keeps what Squawk has to report.
+
+    An answer the relay could not read whole goes back as `CUT_STATUS` with no
+    body, and `cut` keeps why."""
 
     def __init__(self, target: str, timeout: float, verify: bool = True,
                  proxies: Optional[Dict[str, str]] = None) -> None:
         super().__init__()
         self.redirects: List[Tuple[int, str]] = []
+        self.cut: List[str] = []
         self._target, self._timeout = target, timeout
         context = (ssl.create_default_context() if verify
                    else ssl._create_unverified_context())  # noqa: S323 - the caller's choice
-        handlers: List[urllib.request.BaseHandler] = [
-            urllib.request.HTTPSHandler(context=context), NoRedirect()]
-        if proxies:
-            handlers.append(urllib.request.ProxyHandler(proxies))
-        self._opener = urllib.request.build_opener(*handlers)
+        # `proxies` is what the caller's own config names. Without it, urllib
+        # would take one from the environment, which is another host.
+        self._opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=context), NoRedirect(),
+            urllib.request.ProxyHandler(proxies or {}))
 
     def __enter__(self) -> "ForwardRelay":
         super().__enter__()
@@ -147,17 +181,23 @@ class ForwardRelay(LoopbackRelay):
             url, data=request.body or None, headers=headers, method=request.method)
         try:
             with self._opener.open(onward, timeout=self._timeout) as resp:
-                return RelayAnswer(resp.getcode(), resp.headers.get("Content-Type") or "",
-                                   resp.read(_BODY_LIMIT))
+                return self._read(resp, resp.getcode())
         except urllib.error.HTTPError as exc:
             with exc:
                 if 300 <= exc.code < 400:
                     where = exc.headers.get("Location") or ""
                     self.redirects.append((exc.code, urlparse(where).netloc or "itself"))
-                return RelayAnswer(exc.code, exc.headers.get("Content-Type") or "",
-                                   exc.read(_BODY_LIMIT))
-        except (OSError, ValueError):
+                return self._read(exc, exc.code)
+        except (OSError, ValueError, http.client.HTTPException):
             return None
+
+    def _read(self, resp: Any, status: int) -> RelayAnswer:
+        try:
+            body = read_whole(resp, _BODY_LIMIT)
+        except AnswerCut as exc:
+            self.cut.append(str(exc))
+            return RelayAnswer(CUT_STATUS, "text/plain", b"")
+        return RelayAnswer(status, resp.headers.get("Content-Type") or "", body)
 
 
 def _plain_ip(text: str) -> str:
@@ -170,12 +210,38 @@ def _plain_ip(text: str) -> str:
     return str(getattr(ip, "ipv4_mapped", None) or ip)
 
 
+def resolved_addresses(host: str) -> List[str]:
+    """Every address `host` stands for, IPv4 first, or [] when it resolves to
+    none. The target check and the gate both read this, so neither can see an
+    address the other does not."""
+    literal = _plain_ip(host)
+    if literal:
+        return [literal]
+    try:
+        rows = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        return []
+    found = [_plain_ip(str(row[4][0])) for row in rows]
+    return sorted(dict.fromkeys(a for a in found if a), key=lambda a: ":" in a)
+
+
+def is_private_address(address: str) -> bool:
+    """Whether an address stays on this machine or its networks. An IPv4
+    address carried inside an IPv6 one is judged as the IPv4 it leads to:
+    Python calls `2002:808:808::` private, and it goes to 8.8.8.8."""
+    ip = ipaddress.ip_address(address)
+    inner = getattr(ip, "ipv4_mapped", None) or getattr(ip, "sixtofour", None)
+    if inner is not None:
+        ip = inner
+    return bool(ip.is_private or ip.is_loopback or ip.is_link_local)
+
+
 class Scope:
     """What counts as the target: its host, by name or by address, on any port.
 
-    `dast_target_ok` checks one address, so `connect_to` holds that one, looked
-    up once. A name that also has an IPv6 address is still the target when a
-    scanner asks for that, and is connected to at the address checked."""
+    `dast_target_ok` checks every address of the name. `connect_to` holds one
+    of them, looked up once, IPv4 when there is one. A scanner that asks for
+    another is asking for the target, and is connected to that one."""
 
     def __init__(self, target: str) -> None:
         self.host = (urlparse(target if "://" in target else "http://" + target).hostname
@@ -186,18 +252,10 @@ class Scope:
         elif self.host == "localhost":
             self.connect_to = ["127.0.0.1", "::1"]
         else:
-            self.connect_to = [socket.gethostbyname(self.host)] if self.host else []
+            self.connect_to = resolved_addresses(self.host)[:1]
         if not self.connect_to:
-            raise ValueError("no host in the target")
-        self._known: Set[str] = {*self.connect_to, *self._addresses(self.host)}
-
-    @staticmethod
-    def _addresses(name: str) -> List[str]:
-        try:
-            return [_plain_ip(str(row[4][0]))
-                    for row in socket.getaddrinfo(name, None, type=socket.SOCK_STREAM)]
-        except (OSError, UnicodeError):
-            return []
+            raise ValueError("no host in the target, or it does not resolve")
+        self._known: Set[str] = {*self.connect_to, *resolved_addresses(self.host)}
 
     def holds(self, host: str) -> bool:
         """Whether `host` is the target. A second name for the same address is:
@@ -206,7 +264,7 @@ class Scope:
         literal = _plain_ip(name)
         if literal or not name:
             return literal in self._known
-        return name == self.host or bool(self._known.intersection(self._addresses(name)))
+        return name == self.host or bool(self._known.intersection(resolved_addresses(name)))
 
 
 _REFUSED_PAGE = (b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n"
@@ -389,6 +447,8 @@ def _host_asked(head: bytes) -> str:
 
 
 __all__ = [
+    'CUT_STATUS',
+    'AnswerCut',
     'ForwardRelay',
     'LoopbackRelay',
     'NoRedirect',
@@ -396,4 +456,7 @@ __all__ = [
     'RelayRequest',
     'Scope',
     'ScopeGate',
+    'is_private_address',
+    'read_whole',
+    'resolved_addresses',
 ]

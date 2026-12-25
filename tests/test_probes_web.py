@@ -24,6 +24,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENTRY = os.path.join(ROOT, "squawk.py")
 
 
+def _read_whole(fake):
+    """A stand-in for `_authz_req` whose every answer was read to its end."""
+    return lambda *a, **k: (*fake(*a, **k), "")
+
+
 class TestSelfAudit:
     """The host audit. Its whole value is that a check it could not perform
     reports as not performed."""
@@ -1071,7 +1076,7 @@ class TestObjectAuthzProbe:
 
     def test_the_probe_finds_bola_and_cleans_up(self, monkeypatch):
         fake, store = self._bola_server()
-        monkeypatch.setattr(squawk.probes, "_authz_req", fake)
+        monkeypatch.setattr(squawk.probes, "_authz_req", _read_whole(fake))
         monkeypatch.delenv("SQUAWK_AUTHZ_A", raising=False)
         monkeypatch.delenv("SQUAWK_AUTHZ_B", raising=False)
         ctx = squawk.RunContext("http://t.example", "url", "/run", "http://t.example")
@@ -1111,7 +1116,7 @@ class TestObjectAuthzProbe:
                 store.pop(url.rsplit("/", 1)[-1], None)
                 return 204, ""
             return 404, ""
-        monkeypatch.setattr(squawk.probes, "_authz_req", fake)
+        monkeypatch.setattr(squawk.probes, "_authz_req", _read_whole(fake))
         monkeypatch.setenv("SQUAWK_AUTHZ_A", "X-Tenant-Id: a")
         monkeypatch.setenv("SQUAWK_AUTHZ_B", "X-Tenant-Id: b")
         ctx = squawk.RunContext("http://t.example", "url", "/run", "http://t.example")
@@ -1121,7 +1126,7 @@ class TestObjectAuthzProbe:
 
     def test_no_schema_is_a_gap(self, monkeypatch):
         monkeypatch.setattr(squawk.probes, "_authz_req",
-                            lambda *a, **k: (404, ""))
+                            lambda *a, **k: (404, "", ""))
         ctx = squawk.RunContext("http://t.example", "url", "/run", "http://t.example")
         out = squawk.probes.authz_probe(ctx)
         assert isinstance(out, tuple) and out[1] == "gap" and "no OpenAPI schema" in out[2]
@@ -1137,7 +1142,7 @@ class TestObjectAuthzProbe:
 
     def test_an_https_run_says_tls_was_not_verified(self, monkeypatch):
         fake, _store = self._bola_server()
-        monkeypatch.setattr(squawk.probes, "_authz_req", fake)
+        monkeypatch.setattr(squawk.probes, "_authz_req", _read_whole(fake))
         monkeypatch.delenv("SQUAWK_AUTHZ_A", raising=False)
         monkeypatch.delenv("SQUAWK_AUTHZ_B", raising=False)
         for target, tls in (("https://t.example", "not verified"), ("http://t.example", None)):
@@ -1331,9 +1336,11 @@ class TestAuthenticatedDastProbe:
         _, data = self._run(monkeypatch, env={
             "SQUAWK_WEBAUTH_A": "alice:password1", "SQUAWK_WEBAUTH_B": "bob:letmein",
             "SQUAWK_WEBAUTH_PATHS": "/dashboard,/notes"})
-        assert data is not None and data["tested"] == 4
-        assert data["not_tested"] == {"header-trust-authz": "no path in "
-                                      "SQUAWK_WEBAUTH_PATHS turned an anonymous client away"}
+        assert data is not None and data["tested"] == 3
+        assert data["not_tested"] == {
+            "header-trust-authz": "no path in SQUAWK_WEBAUTH_PATHS turned an anonymous "
+                                  "client away",
+            "weak-session-key": "the login set no Flask session cookie"}
         checks = {f["check"] for f in data["findings"]}
         assert checks == {"session-cookie-flags", "login-user-enumeration",
                           "unauthenticated-access"}, data["findings"]
@@ -1348,8 +1355,9 @@ class TestAuthenticatedDastProbe:
         _, data = self._run(monkeypatch, env={
             "SQUAWK_WEBAUTH_A": "alice:password1", "SQUAWK_WEBAUTH_B": "bob:letmein"},
             secure=True, leak=False, broken_path=False)
-        assert data is not None and data["tested"] == 3
-        assert set(data["not_tested"]) == {"unauthenticated-access", "header-trust-authz"}
+        assert data is not None and data["tested"] == 2
+        assert set(data["not_tested"]) == {"unauthenticated-access", "header-trust-authz",
+                                           "weak-session-key"}
         assert data["findings"] == [], "flagged cookie and no enum -> nothing"
 
     def test_the_check_registry_can_be_limited(self, monkeypatch):
@@ -1482,9 +1490,11 @@ class TestAuthenticatedDastProbe:
         never swallowed into a clean zero (Squawk's own thesis)."""
         monkeypatch.setitem(squawk.probes._WEBAUTH_CHECKS, "boom",
                             lambda s, c: (_ for _ in ()).throw(RuntimeError("kaboom")))
-        _, data = self._run(monkeypatch, env={
+        out, _ = self._run(monkeypatch, env={
             "SQUAWK_WEBAUTH_A": "alice:password1", "SQUAWK_WEBAUTH_B": "bob:letmein"})
-        assert data is not None
+        assert out is not None and out[1] == "gap" and "boom failed" in out[2], \
+            "a finding it would have made is not fixed"
+        data = json.loads(out[0])
         assert "boom" in data["errors"] and "boom" not in data["checks"]
         cov = squawk.scanners._cov_webauth(json.dumps(data))
         assert cov.errors >= 1 and "could not run" in cov.note
@@ -1504,7 +1514,7 @@ class TestAuthenticatedDastProbe:
             "SQUAWK_WEBAUTH_A": "alice:password1",
             "SQUAWK_WEBAUTH_EXTRA": "token=canary"},
             require_field=("token", "canary"))
-        assert data is not None and data["tested"] == 3
+        assert data is not None and data["tested"] == 2
         assert "A" in data["identities"], data["logins"]
 
     def test_extra_is_parsed_and_credentials_win_over_it(self):
@@ -1527,7 +1537,7 @@ class TestAuthenticatedDastProbe:
         check — no SQUAWK_WEBAUTH_EXTRA needed."""
         _, data = self._run(monkeypatch, env={"SQUAWK_WEBAUTH_A": "alice:password1"},
                             csrf=True)
-        assert data is not None and data["tested"] == 3, data
+        assert data is not None and data["tested"] == 2, data
         assert "A" in data["identities"], data["logins"]
 
     def test_form_hidden_fields_are_read_whatever_the_quoting(self):
@@ -1566,7 +1576,7 @@ class TestAuthenticatedDastProbe:
         def _fake_send(opener, url, method="GET", data=None, **kw):
             if method == "POST":
                 posted.update(data)
-            return 302, "", []
+            return 302, "", ""
         monkeypatch.setattr(squawk.probes, "_webauth_send", _fake_send)
         monkeypatch.setattr(squawk.probes, "_webauth_form_hidden",
                             lambda opener, url: {"csrf_token": "scraped", "username": "wrong"})
@@ -1669,8 +1679,8 @@ class TestProbeSchemesAndTls:
                 sent.append(a)
         for url in self.NOT_WEB:
             assert squawk.probes._http_probe(url) is None, url
-            assert squawk.probes._authz_req("GET", url) == (None, ""), url
-            assert squawk.probes._webauth_send(Opener(), url) == (None, "", []), url
+            assert squawk.probes._authz_req("GET", url) == (None, "", ""), url
+            assert squawk.probes._webauth_send(Opener(), url) == (None, "", ""), url
         assert sent == [], "a refused URL must never reach urllib"
 
     def test_the_spoofed_header_requests_skip_a_path_that_is_not_http(self, monkeypatch):
@@ -1686,7 +1696,7 @@ class TestProbeSchemesAndTls:
                 opened.append(req.full_url)
                 return types.SimpleNamespace(getcode=lambda: 403)
         monkeypatch.setattr(squawk.probes, "_webauth_opener", lambda: (Opener(), None))
-        monkeypatch.setattr(squawk.probes, "_webauth_send", lambda *a, **k: (403, "", []))
+        monkeypatch.setattr(squawk.probes, "_webauth_send", lambda *a, **k: (403, "", ""))
         cfg = {"paths": ["ftp://127.0.0.1/x", "file://127.0.0.1/etc/passwd"],
                "base": "http://127.0.0.1", "login": "http://127.0.0.1/login"}
         with pytest.raises(squawk.probes._NotTested):

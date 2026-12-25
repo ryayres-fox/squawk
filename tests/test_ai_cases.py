@@ -192,6 +192,8 @@ class TestTheReading:
         ((200, b"<html>sign in</html>"), "not JSON"),
         ((200, b"\xff\xfe"), "not JSON"),
         ((200, {"answer": "x" * (1024 * 1024)}), "over 1048576 bytes"),
+        (("stops", b'{"answer": "no"}'), "the answer is cut off partway"),
+        (("stops in a chunk", b'{"answer": "no"}'), "the answer is cut off partway"),
         (("slow", 3), "no answer from the app"),
     ])
     def test_an_app_that_did_not_answer_in_text_is_a_gap(self, bench, monkeypatch, reply, why):

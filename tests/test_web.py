@@ -1,5 +1,6 @@
 """The local web UI: pages, routes and what each one shows."""
 
+import contextlib
 import datetime
 import json
 import os
@@ -1854,6 +1855,75 @@ class TestAPostThatFailsSaysSo:
         with _serve(root, str(tmp_path)) as base:
             code, body = self._raw(base, "/engagement/remove", "4", b"x=\xff\xfe")
         assert code == 400 and "UTF-8" in body, body[:300]
+
+
+class TestARequestThatStops:
+    """A client that promised a body and went quiet held a thread for good, and
+    one that hung up partway had the half it sent acted on (found 2026-12-24)."""
+    FORM = b"engagement=acme&item=x&status=pass&note=only+after+the+retest"
+
+    @contextlib.contextmanager
+    def _client(self, tmp_path, monkeypatch, seconds):
+        import socket
+        root = str(tmp_path / "ev")
+        os.makedirs(root)
+        handler = squawk.web.server.SquawkHandler
+        monkeypatch.setattr(handler, "timeout", seconds)
+        with _serve(root, str(tmp_path)) as base:
+            host, port = base.split("//")[1].split(":")
+            with socket.create_connection((host, int(port)), timeout=5) as c:
+                yield c, ("POST /check HTTP/1.1\r\nHost: %s:%s\r\nContent-Length: %d\r\n\r\n"
+                          % (host, port, len(self.FORM))).encode()
+
+    def test_there_is_a_limit(self, tmp_path):
+        assert 0 < squawk.web.make_handler(str(tmp_path), None).timeout <= 60
+
+    @pytest.mark.parametrize("sent", ["nothing", "the headers", "half the body"])
+    def test_a_client_that_goes_quiet_is_dropped(self, tmp_path, monkeypatch, sent):
+        with self._client(tmp_path, monkeypatch, 0.2) as (c, head):
+            c.sendall({"nothing": b"", "the headers": head,
+                       "half the body": head + self.FORM[:40]}[sent])
+            assert c.recv(100) == b"", "the connection was not closed"
+        assert squawk.load_checks(str(tmp_path / "ev"), "acme") == []
+
+    def test_a_form_that_stops_partway_is_not_recorded(self, tmp_path, monkeypatch, caplog):
+        import logging
+        import socket
+        logger = logging.getLogger("squawk")
+        monkeypatch.setattr(logger, "propagate", True)      # caplog reads the root
+        with self._client(tmp_path, monkeypatch, 5) as (c, head):
+            c.sendall(head + self.FORM[:40])
+            c.shutdown(socket.SHUT_WR)
+            assert b" 400 " in c.recv(100)
+        assert squawk.load_checks(str(tmp_path / "ev"), "acme") == []
+        assert "/check promised %d bytes and sent 40" % len(self.FORM) in caplog.text
+
+    def test_a_whole_form_is(self, tmp_path, monkeypatch):
+        """The guard: the same request, not cut."""
+        with self._client(tmp_path, monkeypatch, 5) as (c, head):
+            c.sendall(head + self.FORM)
+            assert b" 303 " in c.recv(100)
+        (check,) = squawk.load_checks(str(tmp_path / "ev"), "acme")
+        assert check["note"] == "only after the retest"
+
+    def test_a_reply_may_take_longer_than_the_limit(self, tmp_path, monkeypatch):
+        """The limit is for the request. A report sent down a slow tunnel is
+        not a stalled client, and cutting it would hand over half a report."""
+        import time
+        big = b"x" * (30 * 1024 * 1024)
+        handler = squawk.web.server.SquawkHandler
+        monkeypatch.setattr(handler, "_route", lambda self: self._send(big))
+        with self._client(tmp_path, monkeypatch, 0.2) as (c, _head):
+            c.sendall(b"GET /findings HTTP/1.1\r\nHost: %s\r\n\r\n"
+                      % ("%s:%d" % c.getpeername()).encode())
+            time.sleep(0.6)             # longer than the limit, reading nothing
+            got = 0
+            while True:
+                part = c.recv(1 << 20)
+                if not part:
+                    break
+                got += len(part)
+        assert got > len(big), "%d of %d bytes arrived" % (got, len(big))
 
 
 class TestARefusedHideSaysWhy:
