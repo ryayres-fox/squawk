@@ -221,10 +221,13 @@ class TestTheGate:
             assert ask(gate, "127.0.0.1", app.port, command)[0] == 7
 
     def test_a_target_that_is_down_looks_down(self):
-        with socket.socket() as taken:          # bound and not listening: refused
-            taken.bind(("127.0.0.1", 0))
-            with R.ScopeGate("http://127.0.0.1") as gate:
-                assert ask(gate, "127.0.0.1", taken.getsockname()[1])[0] == 5
+        with socket.socket() as gone:
+            gone.bind(("127.0.0.1", 0))
+            port = gone.getsockname()[1]
+        # Closed, not held: macOS never answers for a port that is held and not
+        # listening, so there the gate would still be waiting.
+        with R.ScopeGate("http://127.0.0.1") as gate:
+            assert ask(gate, "127.0.0.1", port)[0] == 5
 
     def test_it_listens_on_loopback_and_stops_with_its_block(self, listen):
         app = listen(hold=True)

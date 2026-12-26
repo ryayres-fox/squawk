@@ -27,6 +27,11 @@ jobs:
     permissions:
       contents: read
       security-events: write    # to show the findings under the Security tab
+    env:
+      # On a pull request the action follows data only into the changed lines,
+      # and says so only in its log: 6 findings came back where there are 25. A
+      # change in one file can open a path in another, so scan all of it.
+      CODEQL_ACTION_DIFF_INFORMED_QUERIES: "false"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with: { persist-credentials: false }

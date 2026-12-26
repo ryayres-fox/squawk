@@ -216,6 +216,39 @@ class TestLifecycle:
         squawk.remove_pid_file(root, expected_pid=os.getpid())
         assert squawk.read_pid_file(root) is None
 
+    @pytest.mark.parametrize("daemon", [False, True])
+    def test_a_start_waits_for_no_name_lookup(self, tmp_path, daemon):
+        """Python's server asks DNS for its own name as it opens. On a macOS
+        runner that took 30 seconds, and `--daemon` said it had not come up."""
+        import subprocess
+        root, port = str(tmp_path / "ev"), str(self._free_port())
+        argv = ["--evidence", root, "--port", port] + ["--daemon"] * daemon
+        slow = ("import socket, sys, time\n"
+                "socket.getfqdn = socket.gethostbyaddr = lambda *a: time.sleep(60)\n"
+                "from squawk.cli import main\nsys.exit(main(%r))\n" % argv)
+        proc = subprocess.Popen([sys.executable, "-c", slow], cwd=os.path.dirname(ENTRY),
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            until = time.monotonic() + 15
+            while squawk.read_pid_file(root) is None and time.monotonic() < until:
+                time.sleep(0.05)
+            assert squawk.read_pid_file(root), "still not up after 15 s"
+        finally:
+            if daemon:
+                subprocess.run([sys.executable, ENTRY, "--stop", "--evidence", root],
+                               capture_output=True, timeout=60)
+            else:
+                proc.terminate()
+            proc.wait(timeout=20)
+
+    def test_a_relay_waits_for_none_either(self, monkeypatch):
+        """Every ai-cases run opens one."""
+        def asked(*_a):
+            raise AssertionError("it asked DNS for a name")
+        monkeypatch.setattr(socket, "getfqdn", asked)
+        with squawk.relay.LoopbackRelay() as relay:
+            assert relay.host.startswith("127.0.0.1:")
+
     def test_stop_status_and_healthz_against_a_real_server(self, tmp_path):
         import subprocess
         import sys

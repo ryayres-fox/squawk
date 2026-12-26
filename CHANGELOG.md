@@ -60,6 +60,9 @@ joined across layers.
 - **A request cannot write its own line in the log.** A header folded over two lines
   put its second half in the log as a separate line, with any date and text the
   sender chose. Control characters are now written as escapes, such as `\n`.
+- **Starting no longer waits for a name lookup.** Python's web server asks DNS for its
+  own name when it opens. Where that is slow, `--daemon` said Squawk had not come up
+  when it was still starting. On a macOS test machine it took 30 seconds.
 - **Pruning no longer moves a finding's deadline.** `prune --apply` removed every
   run past the drop age. A finding's deadline is counted from the first run that
   reported it, so an overdue finding could get a new deadline. In one test it moved

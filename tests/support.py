@@ -11,6 +11,8 @@ import sys
 import threading
 import time
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from typing import ClassVar
 
@@ -48,6 +50,14 @@ def has_code(text, code):
     either. The page scripts are laid out for a reader, and a test that pins
     a statement should not pin its layout."""
     return "".join(code.split()) in "".join(text.split())
+
+
+def needs_path(folder, extra):
+    """Skip a test whose tree is deeper than this system can name. macOS stops
+    at 1,024 characters; what Squawk does past the limit has its own test."""
+    limit = os.pathconf(str(folder), "PC_PATH_MAX")
+    if len(str(folder)) + extra >= limit:
+        pytest.skip("paths here end at %d characters" % limit)
 
 
 class _serve:

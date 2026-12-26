@@ -83,12 +83,24 @@ class RelayAnswer(NamedTuple):
     body: bytes
 
 
+class LoopbackServer(ThreadingHTTPServer):
+    """Python's web server, without the DNS lookup it makes to learn its name.
+    Nothing here uses the name, and on a machine whose lookups are slow each
+    start waited for one: 30 seconds on a macOS runner, while `--daemon` said
+    after 6 that Squawk had not come up."""
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = str(self.server_address[0])
+        self.server_port = int(self.server_address[1])
+
+
 class LoopbackRelay:
     """The server. A subclass says what a request on the relay's path gets."""
 
     def __init__(self) -> None:
         self._path = "/" + secrets.token_urlsafe(24)
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
+        self._server = LoopbackServer(("127.0.0.1", 0), self._handler())
         self._server.daemon_threads = True
         self.host = "127.0.0.1:%d" % self._server.server_address[1]
         self.url = "http://" + self.host + self._path
@@ -451,6 +463,7 @@ __all__ = [
     'AnswerCut',
     'ForwardRelay',
     'LoopbackRelay',
+    'LoopbackServer',
     'NoRedirect',
     'RelayAnswer',
     'RelayRequest',

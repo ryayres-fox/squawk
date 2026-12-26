@@ -13,6 +13,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import squawk
 
+from support import needs_path
+
 ROOT_READS_ALL = pytest.mark.skipif(os.geteuid() == 0, reason="root reads through mode 000")
 
 #: A report each scanner could print that says it found nothing but did look.
@@ -318,12 +320,31 @@ class TestWalkTree:
             dirs[:] = []
         assert seen == [str(tree)]
 
+    def test_a_folder_too_deep_to_open_is_named(self, tmp_path, monkeypatch):
+        """Past the longest path the system takes, no scanner can read either."""
+        top = tmp_path / "t"
+        top.mkdir()
+        monkeypatch.chdir(top)
+        name = "d" * 200
+        depth = os.pathconf(str(top), "PC_PATH_MAX") // len(name) + 2
+        for _ in range(depth):
+            os.mkdir(name)
+            os.chdir(name)
+        try:
+            unread = squawk.core.unread_paths(str(top))
+            assert len(unread.dirs) == 1 and set(unread.dirs[0].split("/")) == {name}
+        finally:
+            for _ in range(depth):
+                os.chdir("..")
+                os.rmdir(name)
+
     def test_a_very_deep_tree_does_not_stop_a_scan(self, tmp_path, monkeypatch):
         """`os.walk` raised RecursionError here on Python 3.9 and 3.11."""
         top = tmp_path / "t"
         top.mkdir()
         monkeypatch.chdir(top)
         depth = sys.getrecursionlimit() + 200
+        needs_path(top, depth * len("/d") + len("/Dockerfile"))
         for _ in range(depth):
             os.mkdir("d")
             os.chdir("d")
