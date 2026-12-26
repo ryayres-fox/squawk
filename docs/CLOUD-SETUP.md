@@ -44,7 +44,8 @@ right shape; `securityhub:GetFindings` is the permission actually used.
 Squawk's read-only promise is worth nothing if the identity it runs as can
 write (PRODUCT credential rule 2). Prefer a short-lived credential — SSO, or
 `aws sso login` — over a long-lived key (rule 4). Step 1 tells you which you
-have; it does not take your word for it.
+have; it does not take your word for it. `ViewOnlyAccess` may list CloudTrail's trails
+and may not ask whether they are recording, so CloudTrail then reads as unknown.
 
 **With SSO, export the profile.** `aws sso login --profile NAME` authenticates
 that *named* profile. Squawk asks the CLI without naming one, so the CLI falls
@@ -199,7 +200,7 @@ a claim.
 | `ok N finding(s) across M findings` | It read the account. `M` is the denominator. |
 | `?? 0 findings, but examined 0 findings — Security Hub returned nothing: it may be off in this region, have no standards enabled, or this identity may not be allowed to see it — all three look identical here — not a clean result` | **A gap, not a clean account.** The line names all three explanations because the read cannot tell them apart, and the third is the one an operator is most likely to miss: a hub that is on with no standards enabled evaluates nothing and returns nothing. Squawk will not report this as clean (invariant I15). |
 | `!! An error occurred (AccessDenied…)` | The identity lacks `securityhub:GetFindings`. Not a coverage statement — nothing was read. |
-| `ok N finding(s) across M findings — a FLOOR, not a total …` | **The account holds more than the read asked for.** The read stops at `cloud_max_findings` (1000) so it answers in seconds rather than paging for an hour; the count is a floor and says so. Raise it with `[services.cloudaws] cloud_max_findings = 5000` if you want more, knowing what it costs in time. |
+| `?? N finding(s) across M findings — a FLOOR, not a total …` | **A gap: the account holds more than the read asked for.** The read stops at `cloud_max_findings` (1000) so it answers in seconds rather than paging for an hour. What lies past that was not looked at, so a finding missing from this run is not called fixed. Raise it with `[services.cloudaws] cloud_max_findings = 5000` if you want more, knowing what it costs in time. |
 | `!! timed out after 600s · that is stage_timeout …` | **A large account.** An account holding many findings can take longer than ten minutes. `get-findings` paginates a hundred findings per call, and the CLI keeps going until it has them all. Raise the budget with `[services.cloudaws] stage_timeout = 3600` in `squawk.toml`; the message names the section and a value. |
 | `SQUAWK 7600` | A source did not report. On a one-stage service that means the stage above failed; the alarm exists so a failed read never reads as a clean estate. |
 

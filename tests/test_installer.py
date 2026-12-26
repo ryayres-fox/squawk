@@ -815,8 +815,8 @@ def _cut(src: str, *names: str) -> str:
                           for n in names)
 
 
-INSTALL_FUNCS = ("pin_release", "pin_version", "ver_arg", "at_pin", "sha256_of",
-                 "install_release", "install_pinned")
+INSTALL_FUNCS = ("pin_release", "pin_version", "ver_arg", "at_pin", "runs_at_pin",
+                 "sha256_of", "install_release", "install_pinned")
 
 
 def _bash(script: str) -> "subprocess.CompletedProcess[str]":
@@ -918,6 +918,41 @@ class TestTheReleaseInstaller:
                                  % (archive.name, _sha(archive)), served=str(archive)))
         assert missing.returncode != 0 and "is not in the archive" in missing.stdout
         assert not (tmp_path / "bin2" / "nuclei").exists()
+
+    def test_an_older_copy_ahead_of_the_new_one_is_not_ok(self, tmp_path):
+        """--update put the pinned release in one folder, printed ok, and every
+        scan went on running the older copy that comes first on PATH."""
+        new = self._payload(tmp_path, "Haskell Dockerfile Linter 9.9.9")
+        dest, ahead = tmp_path / "bin", tmp_path / "ahead"
+        ahead.mkdir()
+        (ahead / "hadolint").write_text("#!/bin/sh\necho 'Haskell Dockerfile Linter 1.0.0'\n")
+        (ahead / "hadolint").chmod(0o755)
+        call = ("pin_version() { echo 9.9.9; }\n"
+                "pin_release() { echo hadolint/hadolint 9.9.9 %s %s -; }\n"
+                "install_pinned hadolint; echo \"rc $?\"" % (_sha(new), new.name))
+        said = _bash(_harness(dest, call, mode="update", served=str(new),
+                              extra_path="%s:" % ahead)).stdout
+        assert (dest / "hadolint").exists() and "ok hadolint" not in said, said
+        assert "!! hadolint — 9.9.9 is installed, and a scan still runs %s/hadolint" % ahead in said
+        assert '"at_pin":false' in said.replace("\\", "") and "rc 1" in said
+        # And with nothing in the way, over an older copy in the same folder.
+        (ahead / "hadolint").unlink()
+        (dest / "hadolint").write_text("#!/bin/sh\necho 1.0.0\n")
+        said = _bash(_harness(dest, call, mode="update", served=str(new),
+                              extra_path="%s:" % dest)).stdout
+        assert "ok hadolint" in said and "!!" not in said and "rc 0" in said, said
+
+    def test_a_pipx_install_is_held_to_the_copy_a_scan_runs(self, tmp_path):
+        """pipx says it worked; the copy on PATH is another one."""
+        ahead = tmp_path / "ahead"
+        ahead.mkdir()
+        (ahead / "bandit").write_text("#!/bin/sh\necho bandit 1.0.0\n")
+        (ahead / "bandit").chmod(0o755)
+        call = "pipx() { return 0; }\n%s\npipx_pinned bandit; echo \"rc $?\"" % (
+            _cut(_installer_src(), "pipx_pinned"))
+        said = _bash(_harness(tmp_path / "bin", call, mode="update",
+                              extra_path="%s:" % ahead)).stdout
+        assert "a scan still runs %s/bandit" % ahead in said and "rc 1" in said, said
 
     def test_the_installer_fetches_nuclei_templates(self):
         src = _installer_src()

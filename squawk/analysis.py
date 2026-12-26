@@ -36,7 +36,13 @@ from squawk.core import (
     vuln_db_ages,
     walk_chain,
 )
-from squawk.decisions import current_decisions, summarize, verify_ledger, verify_watchlist
+from squawk.decisions import (
+    current_decisions,
+    summarize,
+    verify_ledger,
+    verify_watchlist,
+    who,
+)
 from squawk.evidence import (
     history_entries,
     list_runs,
@@ -1926,6 +1932,12 @@ def iam_caveats(summary: dict) -> List[str]:
     return out
 
 
+def _url_owner(fn: dict) -> str:
+    """What a function URL belongs to: the function, or `function:alias`."""
+    alias = as_text(fn.get("qualifier"))
+    return as_text(fn.get("name")) + (":" + alias if alias else "")
+
+
 def edge_findings(data: dict) -> List[dict]:
     """Front doors that need no other reading to judge.
 
@@ -1940,7 +1952,7 @@ def edge_findings(data: dict) -> List[dict]:
             continue
         for fn in _rows(per.get("urls")):
             auth = as_text(fn.get("auth")).upper()
-            name = as_text(fn.get("name"))
+            name = _url_owner(fn)
             if auth == "NONE":
                 cors = fn.get("cors") or []
                 wide = [c for c in cors if as_text(c) == "*"]
@@ -3385,7 +3397,7 @@ def _d_functions(with_url: bool = False, open_url: bool = False):
                     auth = as_text(fn.get("auth")).upper()
                     if open_url and auth != "NONE":
                         continue
-                    out.append(_row(fn.get("name"), region,
+                    out.append(_row(_url_owner(fn), region,
                                     "URL auth %s" % (auth or "unknown")))
             else:
                 named = {as_text(u.get("name")) for u in urls}
@@ -4469,7 +4481,7 @@ def _ledger_trouble(row: dict) -> str:
     if examined > 0 and _mapping(row.get("ran")).get("unparsed"):
         return "%s reported, but not on every file" % tool
     if examined > 0:
-        return "%s reported, with a read refused" % tool
+        return "%s reported, and did not see everything" % tool
     return "%s read nothing" % tool
 
 
@@ -4728,7 +4740,39 @@ def verify_checklist(evidence_root: str, since_head: str = "") -> dict:
     return out
 
 
-def verify_root(root: str, progress: Optional[Callable[[dict], None]] = None) -> dict:
+def _verify_ledgers(root: str, last: dict, accept_lost: str
+                    ) -> Tuple[Dict[str, dict], List[dict]]:
+    """Each chained record checked against the last verify, and every loss a
+    person has accepted, the earlier ones first.
+
+    A record that is broken keeps the head the last good walk recorded. Its own
+    last line vouches for nothing, and taking it as the new head is how a ledger
+    with its newest line cut off was reported once and then passed, with a
+    withdrawn acceptance back in force (fixed 2026-12-26). So a loss is
+    reported until the line is back or `accept_lost` gives the reason it will
+    not be, which is kept and shown by every verify after."""
+    checks = {"ledger": verify_ledger, "retention": verify_retention,
+              "checklist": verify_checklist, "watchlist": verify_watchlist,
+              "accepted": verify_acceptances}
+    losses = [x for x in last.get("losses") or [] if isinstance(x, dict)]
+    out = {}
+    for key, words in _CHAINS:
+        head = str((last.get(key) or {}).get("head", ""))
+        got = checks[key](root, head)
+        if accept_lost and got["lost"]:
+            losses.append({"record": words, "detail": got["detail"], "head": head,
+                           "reason": accept_lost, "by": who(),
+                           "at": time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())})
+            got = checks[key](root)
+        if got["state"] == "broken":
+            got["head"] = head
+        got.pop("events", None)
+        out[key] = got
+    return out, losses
+
+
+def verify_root(root: str, progress: Optional[Callable[[dict], None]] = None,
+                accept_lost: str = "") -> dict:
     """Everything in one evidence root: the retention record's own chain, then
     every run against its digest, the chain and the previous verify, then the
     decisions ledger. Pure — it prints nothing and writes nothing, so the CLI
@@ -4737,15 +4781,11 @@ def verify_root(root: str, progress: Optional[Callable[[dict], None]] = None) ->
     The previous verify is read first because it is what closes the holes a
     hash chain has on its own: nothing vouches for the newest line of a ledger
     or the newest run's digest, and nothing remembers a run that was simply
-    deleted along with every mention of it. A recorded verify does both."""
+    deleted along with every mention of it. A recorded verify does both.
+    `accept_lost` is why a ledger's missing newest line is not coming back."""
     last = load_verify(root) or {}
-    retention = verify_retention(root, str((last.get("retention") or {}).get("head", "")))
+    ledgers, losses = _verify_ledgers(root, last, accept_lost)
     runs = verify_runs(root, previous=last, progress=progress)
-    ledger = verify_ledger(root, str((last.get("ledger") or {}).get("head", "")))
-    checklist = verify_checklist(root, str((last.get("checklist") or {}).get("head", "")))
-    watchlist = verify_watchlist(root, str((last.get("watchlist") or {}).get("head", "")))
-    accepted = verify_acceptances(root, str((last.get("accepted") or {}).get("head", "")))
-    accepted.pop("events", None)
     report = {"root": root,
               "at": time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
               "previous_at": last.get("at", ""),
@@ -4754,8 +4794,7 @@ def verify_root(root: str, progress: Optional[Callable[[dict], None]] = None) ->
               "pruned_runs": runs["pruned_runs"], "digests": runs["digests"],
               "inserted": runs["inserted"],
               "failed": runs["failed"], "unverifiable": runs["unverifiable"],
-              "ledger": ledger, "checklist": checklist, "watchlist": watchlist,
-              "accepted": accepted, "retention": retention}
+              "losses": losses, **ledgers}
     report["status"], report["exit"], report["summary"] = _verify_verdict(report)
     return report
 
@@ -4782,6 +4821,9 @@ def _verify_verdict(report: dict) -> Tuple[str, int, str]:
     if drops or trims:
         relied = " Retention removed %d run(s) and trimmed %d, each listed above" \
                  " — a record, not a proof." % (len(drops), len(trims))
+    if report.get("losses"):
+        relied += " %d loss(es) of ledger lines accepted by a person, each listed " \
+                  "above." % len(report["losses"])
     if report["failed"] or broken:
         parts = []
         for state in ("altered", "missing", "extra", "chain broken"):

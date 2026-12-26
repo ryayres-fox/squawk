@@ -1399,18 +1399,20 @@ ZAP_ACTIVE_SPIDER_MINS = str(PROFILE_KEYS["zap_active_spider_minutes"].builtin)
 ZAP_STARTUP_WAIT = str(PROFILE_KEYS["zap_startup_wait"].builtin)         # -T: not a cap
 
 # Which profile settings each stage reads besides its timeout, so the run's
-# Profile block and `config show` list exactly the knobs that reach argv.
+# Profile block and `config show` list exactly the knobs that reach argv, or
+# that bound a probe Squawk runs in-process.
 STAGE_KNOBS: Dict[str, Tuple[str, ...]] = {
     "securityhub-findings": ("cloud_max_findings",),
     "cloud-inventory": ("cloud_inventory_budget", "cloud_call_timeout"),
     "cloud-enablement": ("cloud_inventory_budget", "cloud_call_timeout"),
-    "cloud-iam": ("cloud_max_principals", "cloud_call_timeout"),
-    "cloud-edge": ("cloud_max_functions", "cloud_call_timeout"),
-    "cloud-storage": ("cloud_max_buckets", "cloud_call_timeout"),
-    "cloud-containers": ("cloud_max_items", "cloud_call_timeout"),
-    "cloud-dataservices": ("cloud_max_items", "cloud_call_timeout"),
-    "cloud-org": ("cloud_call_timeout",),
+    "cloud-iam": ("cloud_max_principals", "cloud_inventory_budget", "cloud_call_timeout"),
+    "cloud-edge": ("cloud_max_functions", "cloud_inventory_budget", "cloud_call_timeout"),
+    "cloud-storage": ("cloud_max_buckets", "cloud_inventory_budget", "cloud_call_timeout"),
+    "cloud-containers": ("cloud_max_items", "cloud_inventory_budget", "cloud_call_timeout"),
+    "cloud-dataservices": ("cloud_max_items", "cloud_inventory_budget", "cloud_call_timeout"),
+    "cloud-org": ("cloud_max_profiles", "cloud_inventory_budget", "cloud_call_timeout"),
     "cloud-frontdoor": ("cloud_inventory_budget", "cloud_call_timeout"),
+    "cloud-analyzer": ("cloud_max_items", "cloud_inventory_budget", "cloud_call_timeout"),
     "zap-baseline": ("zap_spider_minutes", "zap_memory_mb"),
     "zap-active": ("zap_active_spider_minutes", "zap_startup_wait", "zap_memory_mb"),
     "schemathesis": ("schemathesis_examples",),

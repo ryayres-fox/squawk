@@ -563,7 +563,8 @@ def verify_retention(root: str, since_head: str = "") -> dict:
                      min_version=RETENTION_VERSION, what="retention record")
     out.pop("events", None)
     if not out["present"]:
-        out["detail"] = "nothing pruned"
+        out["detail"] = "nothing pruned" if not since_head else \
+            "the retention record verified earlier is gone"
     return out
 
 
@@ -945,9 +946,10 @@ def load_verify(root: str) -> Optional[dict]:
 
 
 def save_verify(root: str, report: dict) -> str:
+    """Record a verify, whole or not at all: it is the only memory of the newest
+    line of each ledger, and a write cut off by a full disk lost it."""
     path = os.path.join(root, VERIFY_FILE)
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(report, fh, indent=2, sort_keys=True)
+    write_json(path, report, sort_keys=True)
     return path
 
 

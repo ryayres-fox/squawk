@@ -975,6 +975,35 @@ class TestAFailedReadIsNotAnAnswer:
         region = data["regional"]["us-east-1"]
         assert region["urls"] == [] and region["unreadable"] == []
 
+    def test_an_alias_has_a_url_of_its_own(self, monkeypatch):
+        """AWS lists the function's URL and one for each alias. Only the first
+        was read, so an open one behind it was not reported."""
+        fn = "arn:aws:lambda:us-east-1:000000000000:function:fn"
+        data, _s, _d = _run_probe(monkeypatch, squawk.probes.aws_edge, self._edge(
+            ({"FunctionUrlConfigs": [
+                {"FunctionArn": fn, "AuthType": "AWS_IAM", "FunctionUrl": "https://a.example/"},
+                {"FunctionArn": fn + ":PROD", "AuthType": "NONE",
+                 "FunctionUrl": "https://b.example/"},
+                {"FunctionArn": fn + ":OLD", "AuthType": "NONE",
+                 "FunctionUrl": "https://c.example/"}]}, "")))
+        found = squawk.analysis.edge_findings(data)
+        assert [(f["key"], f["resource"]) for f in found] == [
+            ("lambda-url-without-auth", "fn:PROD"), ("lambda-url-without-auth", "fn:OLD")]
+        shown = squawk.analysis.edge_summary(data)
+        assert shown["counts"]["urls"] == 3 and shown["counts"]["functions"] == 1
+        rows = squawk.analysis._d_functions(open_url=True)(data)
+        assert [r["name"] for r in rows] == ["fn:PROD", "fn:OLD"]
+
+    def test_a_function_s_own_url_keeps_its_name(self, monkeypatch):
+        """The name is in the finding's identity. A decision about it, and its
+        deadline, stay with it."""
+        data, _s, _d = _run_probe(monkeypatch, squawk.probes.aws_edge, self._edge(
+            ({"FunctionUrlConfigs": [{
+                "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:fn",
+                "AuthType": "NONE"}]}, "")))
+        (found,) = squawk.analysis.edge_findings(data)
+        assert found["resource"] == "fn"
+
     @staticmethod
     def _storage(status_answer):
         def responder(argv, _t):
@@ -2558,3 +2587,153 @@ class TestAPolicyVariableNamesThisAccount:
     def test_twelve_digits_are_still_read_as_an_account(self):
         doc = self._doc("aws:PrincipalAccount", "222222222222")
         assert squawk.probes._public_policy_reasons(doc, "p", self.ME, self.ORG)
+
+
+class TestAConditionThatPassesWithoutItsKey:
+    """`...IfExists` and `ForAllValues:` are true for a request that does not
+    carry the key. AWS leaves the organization keys out for an account in no
+    organization, and the source keys out of every direct call, so a `*` behind
+    one of them is open to anyone. It read as limited to this organization."""
+
+    ME = "111111111111"
+    OPEN = ("aws:PrincipalOrgID", "o-mine"), ("aws:SourceAccount", ME), \
+        ("aws:SourceArn", "arn:aws:s3:::my-bucket")
+    LOOSE = "StringEqualsIfExists", "ForAllValues:StringEquals", "forallvalues:StringLikeIfExists"
+
+    def read(self, condition):
+        """(the reach of a role that trusts `*` with it, a queue's reasons)."""
+        doc = {"Statement": [{"Effect": "Allow", "Principal": {"AWS": "*"},
+                              "Action": "sts:AssumeRole", "Condition": condition}]}
+        (row,) = squawk.probes.who_can_assume(doc, self.ME)
+        return row["reach"], squawk.probes._public_policy_reasons(doc, "queue policy", self.ME)
+
+    @pytest.mark.parametrize("key, value", OPEN)
+    @pytest.mark.parametrize("operator", LOOSE)
+    def test_it_lets_anyone_in(self, operator, key, value):
+        reach, (why,) = self.read({operator: {key: value}})
+        assert reach == "anyone"
+        assert why.startswith("queue policy allows ANY principal") and key.lower() in why
+        doc = {"Statement": {"Effect": "Allow", "Principal": "*",
+                             "Condition": {operator: {key: value}}}}
+        (row,) = squawk.probes.who_can_assume(doc, self.ME)
+        assert row["why"] == ("ANY AWS principal — the condition on %s also passes for a "
+                              "request that does not carry it" % key.lower())
+        assert not squawk.probes.is_narrowed_public(why), "high, not medium"
+
+    @pytest.mark.parametrize("key, value", OPEN)
+    @pytest.mark.parametrize("no", ["false", False])
+    def test_requiring_the_key_closes_it(self, key, value, no):
+        condition = {"ForAllValues:StringEquals": {key: value}, "Null": {key: no}}
+        assert self.read(condition)[1] == []
+
+    def test_requiring_it_to_be_missing_does_not(self):
+        condition = {"ForAllValues:StringEquals": {"aws:PrincipalOrgID": "o-mine"},
+                     "Null": {"aws:PrincipalOrgID": "true"}}
+        assert self.read(condition)[0] == "anyone"
+
+    def test_a_second_condition_that_names_who_still_counts(self):
+        condition = {"StringEqualsIfExists": {"aws:PrincipalOrgID": "o-mine"},
+                     "StringEquals": {"aws:PrincipalAccount": self.ME}}
+        assert self.read(condition) == ("internal", [])
+
+    def test_a_key_that_is_on_every_request_is_no_way_round(self):
+        """AWS sends aws:PrincipalAccount always, and aws:PrincipalArn on every
+        signed request. Only a signed request can assume a role; a queue can be
+        open to an unsigned one."""
+        assert self.read({"StringEqualsIfExists": {"aws:PrincipalAccount": self.ME}}) == \
+            ("internal", [])
+        reach, reasons = self.read({"ArnLikeIfExists": {
+            "aws:PrincipalArn": "arn:aws:iam::%s:role/app" % self.ME}})
+        assert reach == "internal" and "aws:principalarn" in reasons[0]
+
+
+class TestASourceArnThatNamesNobody:
+    """`arn:aws:s3:::*` is every bucket there is, and read as one named resource."""
+
+    ME = "111111111111"
+
+    @pytest.mark.parametrize("arn, named", [
+        ("arn:aws:s3:::my-bucket", True),
+        ("arn:aws:s3:*:*:my-bucket", True),
+        ("arn:aws:sns:us-east-1:111111111111:*", True),
+        ("arn:aws:events:*:${aws:PrincipalAccount}:rule/*", True),
+        ("arn:aws:route53:::healthcheck/abc", True),
+        ("arn:aws:s3:::*", False),
+        ("arn:aws:s3:::my-*", False),
+        ("arn:aws:route53:::*", False),
+        ("arn:aws:sns:*:*:*", False),
+        ("arn:aws:sns:*:*:my-topic", False),
+        ("arn:aws:*", False),
+        ("*", False),
+    ])
+    def test_which_do(self, arn, named):
+        doc = {"Statement": [{"Effect": "Allow", "Principal": "*", "Action": "sqs:SendMessage",
+                              "Condition": {"ArnLike": {"aws:SourceArn": arn}}}]}
+        reasons = squawk.probes._public_policy_reasons(doc, "queue policy", self.ME)
+        assert reasons == ([] if named else [
+            "queue policy allows any principal, narrowed only by aws:sourcearn, "
+            "which does not name who"])
+
+    def test_nor_does_a_pattern_of_organizations(self):
+        doc = {"Statement": [{"Effect": "Allow", "Principal": "*", "Action": "sqs:SendMessage",
+                              "Condition": {"StringLike": {"aws:PrincipalOrgID": "o-*"}}}]}
+        (why,) = squawk.probes._public_policy_reasons(doc, "queue policy", self.ME)
+        assert "any organization" in why
+
+
+class TestATrailThatIsStoppedIsNotOn:
+    """`describe-trails` lists a trail that somebody stopped, and nothing in the
+    list says so. It read as "on" in an account that recorded nothing."""
+
+    DENIED = (None, "An error occurred (AccessDeniedException)")
+
+    def read(self, monkeypatch, trails, answers):
+        asked = []
+
+        def responder(argv, _t):
+            if argv[1] == "describe-trails":
+                return {"trailList": trails}, ""
+            asked.append(argv)
+            return answers[argv[argv.index("--name") + 1]]
+        monkeypatch.setattr(squawk.probes, "_aws_json", responder)
+        return squawk.probes._cloudtrail(5), asked
+
+    def trail(self, name, multi=True, checked=True):
+        return {"Name": name, "TrailARN": "arn:" + name, "HomeRegion": "eu-west-1",
+                "IsMultiRegionTrail": multi, "LogFileValidationEnabled": checked}
+
+    ON, STOPPED = ({"IsLogging": True}, ""), ({"IsLogging": False}, "")
+
+    @pytest.mark.parametrize("answers, state, words", [
+        ([ON], "on", "1 multi-region trail(s) recording, 1 with log file validation"),
+        ([STOPPED], "off", "1 trail(s), all stopped"),
+        ([STOPPED, STOPPED], "off", "2 trail(s), all stopped"),
+        ([STOPPED, ON], "on", "1 multi-region trail(s) recording, 1 with log file validation, "
+                              "1 not"),
+        ([DENIED], "unknown", "AccessDeniedException"),
+        ([({}, "")], "unknown", "the answer did not say"),
+        ([STOPPED, DENIED], "unknown", "could not be read"),
+        ([DENIED, ON], "on", "1 not"),
+    ])
+    def test_the_state_is_what_each_trail_answers(self, monkeypatch, answers, state, words):
+        trails = [self.trail("t%d" % i) for i in range(len(answers))]
+        got, asked = self.read(monkeypatch, trails,
+                               {"arn:t%d" % i: a for i, a in enumerate(answers)})
+        assert got["state"] == state and words in got["detail"], got
+        assert asked[0] == ["cloudtrail", "get-trail-status", "--name", "arn:t0",
+                            "--region", "eu-west-1"]
+
+    def test_a_trail_of_one_region_is_partial_while_it_records(self, monkeypatch):
+        one, many = self.trail("one", multi=False), self.trail("many")
+        got, _ = self.read(monkeypatch, [one], {"arn:one": self.ON})
+        assert got == {"state": "partial", "detail": "1 trail(s) recording, none multi-region"}
+        got, _ = self.read(monkeypatch, [one, many],
+                           {"arn:one": self.ON, "arn:many": self.STOPPED})
+        assert got["state"] == "partial" and "1 multi-region stopped" in got["detail"]
+        got, _ = self.read(monkeypatch, [one, many],
+                           {"arn:one": self.ON, "arn:many": self.DENIED})
+        assert got["state"] == "unknown"
+
+    def test_no_trail_is_still_off_and_asks_nothing(self, monkeypatch):
+        got, asked = self.read(monkeypatch, [], {})
+        assert got["state"] == "off" and asked == []

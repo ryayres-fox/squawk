@@ -438,6 +438,9 @@ class TestStrictExit:
         (["doctor", "--attack"], "--attack goes with `squawk feeds`"),
         (["doctor", "--refetch"], "--refetch goes with `squawk feeds`"),
         (["doctor", "--reason", "x"], "--reason goes with `squawk watch add|remove CVE`"),
+        (["verify", "--reason", "x"], "or `squawk verify --accept-lost`"),
+        (["prune", "--accept-lost", "--reason", "x"], "--accept-lost goes with `squawk verify`"),
+        (["verify", "--accept-lost"], "--accept-lost needs --reason TEXT"),
     ])
     def test_a_flag_on_another_command_is_refused(self, argv, said, capsys):
         """Taken and dropped, it would read as a check that ran, a feed that

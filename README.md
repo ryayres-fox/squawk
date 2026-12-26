@@ -143,7 +143,8 @@ Every scanner the installer fetches is pinned in one table at the top of
 each platform's asset, the five pipx scanners by version, and the ZAP image by
 digest. A download whose sha256 is not the pinned one is refused and nothing is
 installed. `--install` fetches what is missing at its pin and names a tool that
-is present at another version; `--update` moves such a tool to its pin. Nothing
+is present at another version; `--update` moves such a tool to its pin, and fails
+if an older copy comes first on PATH, because that is the one a scan runs. Nothing
 fetches "latest", and no vendor script runs as root. Two limits: the pipx pins
 fix the scanner, not its dependencies; and the vulnerability databases and
 nuclei's templates are data that every update refreshes. Moving a pin is a

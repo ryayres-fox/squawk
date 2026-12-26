@@ -599,6 +599,40 @@ class TestProfiles:
         assert rc == 0
         assert "recon         runs in-process" in capsys.readouterr().out
 
+    def test_a_setting_that_bounds_a_cloud_read_is_shown(self, tmp_path, capsys):
+        """A profile gave the cloud reads two seconds, every one of them stopped
+        early, and the run said "no value differs from the built-in"."""
+        ev = tmp_path / "ev"
+        ev.mkdir()
+        (tmp_path / "squawk.toml").write_text(
+            "[scanners.awscli]\ncloud_inventory_budget = 2\n", encoding="utf-8")
+        args = ["config", "show", "cloudinventory", "--evidence", str(ev),
+                "--profile", str(tmp_path / "squawk.toml")]
+        assert squawk.main(args) == 0
+        out = capsys.readouterr().out
+        assert "no value differs" not in out
+        rows = [ln.split() for ln in out.splitlines() if " cloud_inventory_budget " in ln]
+        assert len(rows) >= 9 and all(
+            r[2:] == ["2", "600", "[scanners.awscli]"] for r in rows), rows
+        assert "cloud-iam     runs in-process" not in out, "a budget does apply"
+
+    def test_each_cloud_stage_lists_every_setting_its_code_reads(self):
+        """STAGE_KNOBS is written by hand, and six stages had read a budget that
+        it did not have. The code is what it is checked against."""
+        import ast
+        import inspect
+        checked = 0
+        for key, spec in squawk.stages.STAGES.items():
+            if spec.internal is None or not key.startswith("cloud-"):
+                continue
+            read = {node.args[1].value for node in ast.walk(ast.parse(
+                        inspect.getsource(spec.internal)))
+                    if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_budget"}
+            assert set(squawk.stages.STAGE_KNOBS[key]) == read, key
+            checked += bool(read)
+        assert checked >= 10
+        assert inspect.getsource(squawk.probes).count("_budget(ctx, ") > checked
+
     # -- the run page, and the server ---------------------------------------- #
 
     def test_the_run_page_shows_the_budget_and_the_profile(self):

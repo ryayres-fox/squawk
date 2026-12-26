@@ -777,7 +777,8 @@ def cmd_config(args: argparse.Namespace) -> int:
                                                      " ".join(extra), tool))
     for row in rows:
         if row.get("internal"):
-            print("  %-13s runs in-process — no budget applies" % row["stage"])
+            if not row.get("knobs"):
+                print("  %-13s runs in-process — no budget applies" % row["stage"])
         elif not row.get("timeout_builtin"):
             print("  %-13s waits on an earlier stage's artifact — its budget is "
                   "set when that exists" % row["stage"])
@@ -1410,7 +1411,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
     # Each run prints as it is checked rather than all at the end, so a large
     # root shows movement instead of silence — silence being the thing this
     # command exists to refuse.
-    report = verify_root(root, progress=None if args.json else show)
+    report = verify_root(root, progress=None if args.json else show,
+                         accept_lost=args.reason if args.accept_lost else "")
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
@@ -1440,16 +1442,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 what = ("removed" if r["kind"] == "drop"
                         else "trimmed %s from" % ", ".join(r.get("parts") or []))
                 print("  %s  %s %s by %s" % (r["at"], what, r["run_id"], r["by"] or "?"))
-        led = report["ledger"]
-        print("\nDecisions ledger: %s — %s" % (led["state"], led["detail"]))
-        chk = report.get("checklist") or {}
-        if chk:
-            print("Checklist ledger: %s — %s" % (chk["state"], chk["detail"]))
-        wl = report.get("watchlist") or {}
-        if wl:
-            print("Watchlist: %s — %s" % (wl["state"], wl["detail"]))
-        acc = report["accepted"]
-        print("Accepted files: %s — %s" % (acc["state"], acc["detail"]))
+        _print_ledgers(report)
         print("\n%s" % report["summary"])
         print("\nWhat this proves: no file in a verified run changed since the run "
               "wrote it,\nand each run proves the one before it existed. What it does "
@@ -1461,6 +1454,23 @@ def cmd_verify(args: argparse.Namespace) -> int:
     except OSError as exc:
         print("could not record the result: %s" % exc)
     return report["exit"]
+
+
+def _print_ledgers(report: dict) -> None:
+    """The verify's line for each ledger, the losses accepted so far, and what
+    to do about one that is not."""
+    print("")
+    for key, name in (("ledger", "Decisions ledger"), ("checklist", "Checklist ledger"),
+                      ("watchlist", "Watchlist"), ("accepted", "Accepted files")):
+        print("%s: %s — %s" % (name, report[key]["state"], report[key]["detail"]))
+    for row in report["losses"]:
+        print("Loss accepted: %s  %s by %s (%s): %s" % tuple(
+            row.get(k) or "?" for k in ("at", "record", "by", "reason", "detail")))
+    if any(report[key]["lost"] for key in ("ledger", "retention", "checklist",
+                                           "watchlist", "accepted")):
+        print("A line that was there is gone. Put the file back from a backup. If that "
+              "cannot be done,\n`squawk verify --accept-lost --reason TEXT` records why "
+              "and starts from what is left.")
 
 
 def _short(target: str) -> str:
@@ -1594,6 +1604,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--verify", action="store_true",
                    help="check every run in the evidence root against its digest "
                         "and the chain, and the decisions ledger, then exit")
+    p.add_argument("--accept-lost", action="store_true",
+                   help="with verify: accept that a ledger's newest line, seen by an "
+                        "earlier verify, is gone for good. Needs --reason; both are "
+                        "kept and shown by every verify after")
     p.add_argument("--json", action="store_true",
                    help="with verify: print the whole report as one JSON document")
     p.add_argument("--note", action="store_true",
@@ -1614,7 +1628,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "[--reason TEXT]` takes one off. Append-only and chained; "
                         "`squawk verify` checks it")
     p.add_argument("--reason", default="", metavar="TEXT",
-                   help="with watch add or remove: why, recorded with the entry")
+                   help="with watch add or remove, or verify --accept-lost: why, "
+                        "recorded with the entry")
     p.add_argument("--greps", nargs="*", default=None, metavar="DIR",
                    help="manual-review grep sweep, a backup to the scanners, over a "
                         "directory: `greps DIR [AREA]`. High recall — a hit is a "
@@ -1737,9 +1752,14 @@ def _misplaced_flag(args: argparse.Namespace) -> str:
                         ("--refetch", args.refetch)):
         if given and not args.feeds:
             return "%s goes with `squawk feeds`; nothing else fetches" % flag
-    if args.reason and args.watch is None:
-        return ("--reason goes with `squawk watch add|remove CVE`; "
-                "nothing else records it")
+    if args.accept_lost and not args.verify:
+        return "--accept-lost goes with `squawk verify`; nothing else reads the ledgers"
+    if args.accept_lost and not args.reason.strip():
+        return ("--accept-lost needs --reason TEXT: it is kept with your name and shown by "
+                "every verify after this one")
+    if args.reason and args.watch is None and not args.accept_lost:
+        return ("--reason goes with `squawk watch add|remove CVE` or `squawk verify "
+                "--accept-lost`; nothing else records it")
     if args.strict and args.run is None:
         return "--strict goes with `squawk run SERVICE`; nothing else reads it"
     return ""

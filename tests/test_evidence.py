@@ -199,6 +199,49 @@ class TestRetention:
         row = next(r for r in plan["trim"] if r["run_id"] == ids["ancient"])
         assert any("baseline" in w for w in row["why"])
 
+    def _failed(self, root, rid, target):
+        """A run of the same target whose scanner did not answer."""
+        self._mk(root, rid, target, [])
+        path = os.path.join(root, rid, "manifest.json")
+        man = json.load(open(path))
+        man["ledger"][0].update(status="gap", detail="timed out")
+        with open(path, "w") as fh:
+            json.dump(man, fh)
+        return rid
+
+    def test_the_last_run_that_got_an_answer_outlives_a_newer_one_that_did_not(
+            self, tmp_path):
+        """What is open on the target is what that run found. Prune removed it, so
+        the findings were gone, and came back later as new, with a new deadline."""
+        root = str(tmp_path / "ev")
+        now = time.time()
+        first, middle, good = [self._mk(root, self._rid(now, days), "/a", ["B:1"])
+                               for days in (600, 500, 400)]
+        self._failed(root, self._rid(now, 380), "/a")
+        newest = self._failed(root, self._rid(now, 5), "/a")
+        plan = squawk.plan_prune(root, trim_days=90, drop_days=365, now=now)
+        kept = {r["run_id"]: r["why"] for r in plan["keep"] + plan["trim"]}
+        assert kept[good] == [squawk.retention.LAST_ANSWER]
+        assert kept[first] == [squawk.retention.FIRST_REPORT], "its deadline counts from here"
+        assert middle in {r["run_id"] for r in plan["drop"]}
+        squawk.apply_prune(plan)
+        entry = squawk.remediation_timeline(root, squawk.list_runs(root)[0])[("bandit", "B:1")]
+        assert squawk.list_runs(root)[0]["run_id"] == newest
+        assert entry["status"] == "open" and entry["first_seen"][:8] == first[:8], entry
+
+    def test_it_is_kept_for_each_scanner_and_only_while_it_is_the_last(self, tmp_path):
+        root = str(tmp_path / "ev")
+        now = time.time()
+        old = self._mk(root, self._rid(now, 500), "/a", ["B:1"])
+        self._mk(root, self._rid(now, 400), "/a", ["B:1"])
+        self._mk(root, self._rid(now, 5), "/a", [])
+        other = self._mk(root, self._rid(now, 450), "/b", ["B:1"])
+        self._failed(root, self._rid(now, 5) + "-2", "/b")
+        plan = squawk.plan_prune(root, trim_days=90, drop_days=365, now=now)
+        dropped = {r["run_id"] for r in plan["drop"]}
+        assert old in dropped, "a newer run answered, and found it fixed"
+        assert other not in dropped, "another target's answer does not stand in for this one"
+
     def test_a_run_id_that_is_not_a_date_is_never_pruned(self, tmp_path):
         root, now, _ids = self._estate(tmp_path)
         odd = self._mk(root, "not-a-timestamp", "/c", ["B:5"])

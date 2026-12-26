@@ -462,19 +462,20 @@ def walk_chain(path: str, since_head: str = "", min_version: int = 2,
     `head` (the hash of the last line, which the caller records so the next
     walk can tell whether the newest line changed), and every parsed event.
     A chain vouches for every line except its own last one; `since_head` is
-    what closes that, by carrying the previous walk's head forward. A line
-    older than `min_version` has no `prev_sha256` and is `unverifiable`,
-    never `ok`: "I could not tell" is not a pass."""
+    what closes that, by carrying the previous walk's head forward. `lost` is
+    set when that line is not there any more: the one break a person can accept
+    (`squawk verify --accept-lost`). A line older than `min_version` has no
+    `prev_sha256` and is `unverifiable`, never `ok`: "I could not tell" is not
+    a pass."""
     out: Dict[str, object] = {"path": path, "present": os.path.exists(path),
                               "lines": 0, "state": "ok", "detail": "",
                               "broken_at": 0, "unverifiable": 0, "head": "",
-                              "events": []}
+                              "lost": False, "events": []}
     events: List[dict] = []
     if not out["present"]:
         out["detail"] = "nothing recorded"
         if since_head:
-            out["state"] = "broken"
-            out["detail"] = "the file verified earlier is gone"
+            out.update(state="broken", lost=True, detail="the file verified earlier is gone")
         return out
     prev = ""
     seen = set()
@@ -516,7 +517,7 @@ def walk_chain(path: str, since_head: str = "", min_version: int = 2,
         return out
     out.update(lines=lines, unverifiable=unverifiable, head=prev, events=events)
     if since_head and since_head not in seen:
-        out.update(state="broken", broken_at=lines,
+        out.update(state="broken", broken_at=lines, lost=True,
                    detail=("the last line verified on the previous run (%s) is no "
                            "longer there: the newest %s was changed or removed"
                            % (since_head[:16], what)))
@@ -1041,7 +1042,7 @@ SUPPORTING = {
 
 DB_STALE_DAYS = 7          # vulnerability data is published daily
 STALE_SCAN_DAYS = 7        # the overview's own words: a week with no scan is a gap
-__version__ = "0.17.0"
+__version__ = "0.18.0"
 PID_FILENAME = "squawk.pid"      # under the evidence root; who is serving, where
 SERVE_LOG = "squawk-serve.log"   # stdout/stderr of a background (--daemon) server
 ABORT_SWEEP_AGE = 3 * 3600       # an unfinished run older than this is recorded aborted
@@ -1851,6 +1852,11 @@ class Coverage(NamedTuple):
     # findings may be missing from this run and were not fixed, so any of these
     # makes the stage a gap (engine._with_unread).
     unparsed: Tuple[str, ...] = ()
+    # The count is a floor: the scanner stopped before the end of what it set
+    # out to read, because of a limit, a time budget, or a target that went
+    # away. `note` says which. An old finding in the part it did not reach is
+    # missing from this run and was not fixed, so a floor is a gap.
+    floor: bool = False
 
 
 NO_COVERAGE = Coverage(None, "", 0, 0, "tool publishes no coverage")
@@ -1912,6 +1918,8 @@ class RunContext:
         # What in the target this user may not read, looked up once per run by
         # the first stage that scans a tree.
         self.unread: "Optional[Unread]" = None
+        # Whether a web target has answered in this run (engine, after each stage).
+        self.target_answered = False
 
 
 # --------------------------------------------------------------------------- #
@@ -2568,11 +2576,13 @@ class Profile:
         extra: Dict[str, List[str]] = {}
         notes: List[str] = []
         for row in rows:
-            if row.get("internal"):
-                continue
             stage, tool = str(row["stage"]), str(row["tool"])
+            if row.get("internal"):
+                # No timeout and no arguments of its own. What it reads, it
+                # reads as the AWS CLI's: `[scanners.awscli]`.
+                tool = "awscli"
             timeout = None
-            tb = row.get("timeout_builtin")
+            tb = None if row.get("internal") else row.get("timeout_builtin")
             if tb:
                 st = self.setting(service, target, tool, "stage_timeout", tb)
                 timeout = st.value if isinstance(st.value, int) else int(tb)
@@ -2591,7 +2601,7 @@ class Profile:
                                  "timeout would end the crawl first — raise "
                                  "stage_timeout or lower %s"
                                  % (stage, key, st.value, timeout, key))
-            args = self.extra_args(tool)
+            args = [] if row.get("internal") else self.extra_args(tool)
             if args and tool not in extra:
                 extra[tool] = args
         changed = [s for s in settings if s["section"] != "built-in"]
