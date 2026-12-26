@@ -120,7 +120,8 @@ class TestChecklist:
         verified_by = {"decisions.record_decision": "ledger",
                        "decisions.record_watch": "watchlist",
                        "checklist.record_check": "checklist",
-                       "evidence.record_prune": "retention"}
+                       "evidence.record_prune": "retention",
+                       "acceptances.record_acceptances": "accepted"}
         assert writers == set(verified_by), \
             "a chained file with no verifier: %s" % sorted(writers - set(verified_by))
         report = squawk.verify_root(str(tmp_path))

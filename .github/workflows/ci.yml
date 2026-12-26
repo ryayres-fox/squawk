@@ -13,6 +13,8 @@ on:
   # run, which is worse than not having them, because the checkmark is absent
   # rather than red.
   pull_request:
+  # The release runs these jobs on the tag before it builds anything.
+  workflow_call:
 
 permissions:
   contents: read
@@ -100,3 +102,64 @@ jobs:
           python -m compileall -q .
           python -c "import squawk; print('import ok', squawk.__version__)"
           python -m pytest -q
+
+  macos:
+    # The README names macOS as a system Squawk runs on, and process groups,
+    # file locks and /proc differ there. The skipped tests are printed, so what
+    # this job does not cover is in its log.
+    name: tests on macOS
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with: { python-version: "3.11" }
+      - run: pip install "pytest==${PYTEST_VERSION}" "hypothesis==${HYPOTHESIS_VERSION}" "pyyaml==${PYYAML_VERSION}"
+      # The scope tests need a second address that is not the target's. Linux
+      # answers on all of 127.0.0.0/8; macOS only on 127.0.0.1 until told.
+      - name: Add a second loopback address
+        run: sudo ifconfig lo0 alias 127.0.0.2 up
+      - run: python -m pytest -q -rs
+      - run: bash dev/smoke-test.sh
+
+  secrets:
+    # Push protection stops the tokens GitHub knows. gitleaks has more rules and
+    # reads every commit, so a secret added and then removed is found too.
+    name: secret scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      # The version and hash are the ones Squawk installs, so one line pins both.
+      - name: Install gitleaks
+        run: |
+          set -eu
+          row="$(grep -E '^release gitleaks +[^ ]+ +[^ ]+ +linux-x86_64 ' install-tools.sh)"
+          read -r _ _ repo version _ sha asset _ <<< "$row"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/gitleaks.tgz" \
+            "https://github.com/$repo/releases/download/v$version/$asset"
+          echo "$sha  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
+      # A scan that finds nothing looks the same as one that cannot find
+      # anything, so it first has to find a planted key in a removed file.
+      - name: It finds a planted secret
+        run: |
+          set -eu
+          plant="$(mktemp -d)"
+          cd "$plant"
+          git init -q .
+          git config user.name test
+          git config user.email test@example.invalid
+          printf 'aws_secret = "%s%s"\n' AKIA "$(printf '%s' Z7Q2M4XK6WBN3PLT)" > planted.py
+          git add planted.py
+          git commit -qm "a key"
+          git rm -q planted.py
+          git commit -qm "gone"
+          if "$RUNNER_TEMP/gitleaks" git . --no-banner --redact; then
+            echo "::error::gitleaks did not find the planted key"
+            exit 1
+          fi
+      - name: Scan every commit
+        run: '"$RUNNER_TEMP/gitleaks" git . --no-banner --redact --verbose'

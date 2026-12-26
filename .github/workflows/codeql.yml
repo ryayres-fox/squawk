@@ -1,0 +1,44 @@
+name: codeql
+
+# A security scan of Squawk's own code: the package, its tests, the page
+# scripts and these workflows. It has its own file because it needs a
+# permission the gate does not, and the release calls the gate.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # New queries find old faults, so it also runs when nothing has changed.
+  schedule:
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  codeql:
+    name: code security scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write    # to show the findings under the Security tab
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: { persist-credentials: false }
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
+        with:
+          languages: python, javascript, actions
+          queries: security-extended
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
+        with: { output: "${{ runner.temp }}/codeql" }
+      # The scan exits 0 whatever it finds. This is the step that fails: on a
+      # finding nobody has accepted, and on a language that read no files.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with: { python-version: "3.11" }
+      - name: Nothing found that is not accepted
+        run: python dev/codeql_gate.py "$RUNNER_TEMP/codeql"

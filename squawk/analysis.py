@@ -17,6 +17,7 @@ from typing import (
 )
 
 from squawk import probes as squawk_probes
+from squawk.acceptances import verify_acceptances
 from squawk.core import (
     DB_AGES_MAX_AGE,
     DB_STALE_DAYS,
@@ -4502,6 +4503,21 @@ def _db_age_gaps() -> List[str]:
     return gaps
 
 
+def gap_accepted(row: dict) -> bool:
+    """Whether all this stage left unread is files a person accepted as that
+    (acceptances.py). It is still a gap; it does not raise the alarm."""
+    return row.get("status") == "gap" and bool(_mapping(row.get("ran")).get("gap_accepted"))
+
+
+def accepted_lines(man: dict) -> List[str]:
+    """One line for each file this run did not read in full and somebody has
+    accepted, said wherever a run is called clean."""
+    return ["%s did not read %s in full: accepted by %s until %s"
+            % (row.get("tool"), name, held.get("by"), held.get("expires"))
+            for row in man.get("ledger") or []
+            for name, held in sorted(_mapping(_mapping(row.get("ran")).get("accepted")).items())]
+
+
 def squawk_check(root: str, man: dict) -> List[dict]:
     """Evaluate the squawk rules over one run. Returns the codes raised, worst
     first. An empty list means nothing squawked — which is only meaningful
@@ -4583,7 +4599,7 @@ def squawk_check(root: str, man: dict) -> List[dict]:
     # a stage that errored, or examined nothing, produced no real result; its
     # zero is not a clean scan. Both feed the lost-communications signal.
     for row in ledger:
-        if row.get("status") in ("error", "gap", "skipped"):
+        if row.get("status") in ("error", "gap", "skipped") and not gap_accepted(row):
             silent.append("%s (%s)" % (_ledger_trouble(row),
                                        row.get("detail", "")))
 
@@ -4662,7 +4678,7 @@ def _run_incomplete(man: dict) -> bool:
     for row in man.get("ledger", []):
         # "skipped" is what runs written before 2026-09-07 recorded for a
         # scanner that was not installed. It never looked; it reads as a gap.
-        if row.get("status") in ("gap", "error", "skipped"):
+        if row.get("status") in ("gap", "error", "skipped") and not gap_accepted(row):
             return True
         cov = row.get("coverage")
         if cov and cov.get("examined") == 0:
@@ -4728,6 +4744,8 @@ def verify_root(root: str, progress: Optional[Callable[[dict], None]] = None) ->
     ledger = verify_ledger(root, str((last.get("ledger") or {}).get("head", "")))
     checklist = verify_checklist(root, str((last.get("checklist") or {}).get("head", "")))
     watchlist = verify_watchlist(root, str((last.get("watchlist") or {}).get("head", "")))
+    accepted = verify_acceptances(root, str((last.get("accepted") or {}).get("head", "")))
+    accepted.pop("events", None)
     report = {"root": root,
               "at": time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
               "previous_at": last.get("at", ""),
@@ -4737,9 +4755,16 @@ def verify_root(root: str, progress: Optional[Callable[[dict], None]] = None) ->
               "inserted": runs["inserted"],
               "failed": runs["failed"], "unverifiable": runs["unverifiable"],
               "ledger": ledger, "checklist": checklist, "watchlist": watchlist,
-              "retention": retention}
+              "accepted": accepted, "retention": retention}
     report["status"], report["exit"], report["summary"] = _verify_verdict(report)
     return report
+
+
+#: The chained records beside the runs, by their key in the report, and what
+#: each is called in the verdict.
+_CHAINS = (("ledger", "the decisions ledger"), ("retention", "the retention record"),
+           ("checklist", "the checklist ledger"), ("watchlist", "the watchlist"),
+           ("accepted", "the record of accepted files"))
 
 
 def _verify_verdict(report: dict) -> Tuple[str, int, str]:
@@ -4747,9 +4772,9 @@ def _verify_verdict(report: dict) -> Tuple[str, int, str]:
     that could not be checked is `unverifiable`, which is neither a pass nor a
     failure and never reads as either."""
     ledger = report.get("ledger", {})
-    retention = report.get("retention", {})
-    checklist = report.get("checklist", {})
-    watchlist = report.get("watchlist", {})
+    chains = [(words, report.get(key) or {}) for key, words in _CHAINS]
+    broken = [c for c in chains if c[1].get("state") == "broken"]
+    unsure = [c for c in chains if c[1].get("state") == "unverifiable"]
     pruned = report.get("pruned_runs") or []
     drops = [r for r in pruned if r.get("kind") == "drop"]
     trims = [r for r in pruned if r.get("kind") == "trim"]
@@ -4757,33 +4782,17 @@ def _verify_verdict(report: dict) -> Tuple[str, int, str]:
     if drops or trims:
         relied = " Retention removed %d run(s) and trimmed %d, each listed above" \
                  " — a record, not a proof." % (len(drops), len(trims))
-    if report["failed"] or ledger.get("state") == "broken" \
-            or retention.get("state") == "broken" \
-            or checklist.get("state") == "broken" \
-            or watchlist.get("state") == "broken":
+    if report["failed"] or broken:
         parts = []
         for state in ("altered", "missing", "extra", "chain broken"):
             n = report["counts"].get(state, 0)
             if n:
                 parts.append("%d %s" % (n, state))
-        if ledger.get("state") == "broken":
-            parts.append("the decisions ledger broken (%s)"
-                         % ledger.get("detail", "no detail"))
-        if retention.get("state") == "broken":
-            parts.append("the retention record broken (%s)"
-                         % retention.get("detail", "no detail"))
-        if checklist.get("state") == "broken":
-            parts.append("the checklist ledger broken (%s)"
-                         % checklist.get("detail", "no detail"))
-        if watchlist.get("state") == "broken":
-            parts.append("the watchlist broken (%s)"
-                         % watchlist.get("detail", "no detail"))
+        parts += ["%s broken (%s)" % (words, c.get("detail", "no detail"))
+                  for words, c in broken]
         return ("failed", VERIFY_EXIT_FAILED,
                 "%d run(s) checked; %s.%s" % (report["total"], ", ".join(parts), relied))
-    if report["unverifiable"] or ledger.get("state") == "unverifiable" \
-            or retention.get("state") == "unverifiable" \
-            or checklist.get("state") == "unverifiable" \
-            or watchlist.get("state") == "unverifiable":
+    if report["unverifiable"] or unsure:
         bits = []
         rows = report.get("runs") or []
         legacy = sum(1 for r in rows if r["state"] == "unverifiable"
@@ -4798,17 +4807,8 @@ def _verify_verdict(report: dict) -> Tuple[str, int, str]:
             bits.append("%d run(s) never finished and could not be checked" % unfinished)
         if other:
             bits.append("%d run(s) could not be checked" % other)
-        if ledger.get("state") == "unverifiable":
-            bits.append(ledger.get("detail", "the ledger could not be checked"))
-        if retention.get("state") == "unverifiable":
-            bits.append("the retention record: %s"
-                        % retention.get("detail", "could not be checked"))
-        if checklist.get("state") == "unverifiable":
-            bits.append("the checklist ledger: %s"
-                        % checklist.get("detail", "could not be checked"))
-        if watchlist.get("state") == "unverifiable":
-            bits.append("the watchlist: %s"
-                        % watchlist.get("detail", "could not be checked"))
+        bits += ["%s: %s" % (words, c.get("detail", "could not be checked"))
+                 for words, c in unsure]
         return ("unverifiable", VERIFY_EXIT_UNVERIFIABLE,
                 "%d of %d run(s) verified; %s.%s"
                 % (report["counts"].get("ok", 0), report["total"], "; ".join(bits),
@@ -4871,6 +4871,7 @@ __all__ = [
     'Correlation',
     'CorrelationInput',
     'DatabaseReach',
+    'accepted_lines',
     'analyzer_agreement',
     'analyzer_caveats',
     'analyzer_findings',
@@ -4903,6 +4904,7 @@ __all__ = [
     'frontdoor_caveats',
     'frontdoor_findings',
     'frontdoor_summary',
+    'gap_accepted',
     'headline_facts',
     'iam_caveats',
     'iam_findings',

@@ -3,7 +3,7 @@
 import time
 from typing import Dict, List, Optional, Tuple
 
-from squawk.analysis import _run_incomplete, _run_score, verify_state
+from squawk.analysis import _run_incomplete, _run_score, accepted_lines, verify_state
 from squawk.core import SEVERITY_ORDER, STALE_SCAN_DAYS, mask_account
 from squawk.engagements import (
     engagement_for,
@@ -16,6 +16,14 @@ from squawk.evidence import estate_runs, iso_week, list_runs, load_findings, tar
 from squawk.feeds import cve_of, load_feeds
 from squawk.markup import SEV_COLORS, E, empty_state, sev_breakdown, sev_donut, sev_pill
 from squawk.web.layout import _fmt_run_time, _short_target, rel_time, rescan_form
+
+
+def _clean_pill(man: dict) -> str:
+    """The mark of a run that looked and found nothing. Files a scanner did not
+    read, which somebody accepted, are counted on it."""
+    left = len(accepted_lines(man))
+    return sev_pill("low", 0).replace(
+        "low 0", "clean, %d file(s) accepted" % left if left else "clean")
 
 
 def sparkline(runs: List[dict]) -> str:
@@ -175,7 +183,7 @@ def view_overview(root: str, engagement: Optional[str] = None) -> str:
             chips = (gap_pill + " <span class='muted' style='font-size:.75rem'>%s</span>"
                      % E(note))
         else:
-            chips = sev_pill("low", 0).replace("low 0", "clean")
+            chips = _clean_pill(m)
         ago, stale = rel_time(m["run_id"])
         return (
             "<tr><td><b>%s</b><div class='mono muted' style='font-size:.72rem'>%s</div>"

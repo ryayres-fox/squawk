@@ -164,21 +164,33 @@ def _target_opener(*handlers: urllib.request.BaseHandler) -> urllib.request.Open
 LOCATION_LIMIT = 200
 
 
+def _first_of(resp: Any) -> str:
+    """The first 4 KB of an answer, or what came of it before it broke off."""
+    try:
+        raw = resp.read(4096)
+    except http.client.IncompleteRead as exc:
+        raw = exc.partial
+    except (OSError, http.client.HTTPException):
+        raw = b""
+    return raw.decode("latin-1", "replace")
+
+
 def _http_probe(url: str, timeout: float = 4.0) -> Optional[dict]:
     """One GET for recon: status, Server, title and a fingerprint of the page,
-    or None when nothing answered. A redirect is followed on the same host
-    only; one to another host comes back as its 3xx with `location` set."""
+    or None when nothing answered in HTTP. A redirect is followed on the same
+    host only; one to another host comes back as its 3xx with `location` set.
+    A page that broke off is kept with what arrived of it."""
     if not _web_url(url):
         return None
     req = urllib.request.Request(url, headers={"User-Agent": "Squawk-recon"})
     try:
         resp = _target_opener().open(req, timeout=timeout)
         status, headers = resp.getcode(), resp.headers
-        body = resp.read(4096).decode("latin-1", "replace")
+        body = _first_of(resp)
     except urllib.error.HTTPError as exc:
         status, headers, body = exc.code, exc.headers, ""
-    except (urllib.error.URLError, OSError, ValueError):
-        return None
+    except (OSError, ValueError, http.client.HTTPException):
+        return None              # HTTPException: a mail server's greeting, say
     title = ""
     lo = body.lower()
     if "<title>" in lo:
@@ -242,6 +254,45 @@ def _nmap_web_ports(ctx: "RunContext") -> "Optional[List[Tuple[str, int]]]":
     return out
 
 
+def _recon_port(base: str) -> Dict[str, Any]:
+    """Every recon path asked of one open port: the pages found, the page it
+    serves for any path (or None), and how many requests were sent and answered."""
+    # Calibrate before the curated paths. Without this Juice Shop, which
+    # serves its index for any path, reported DVWA, phpMyAdmin and TWiki
+    # at paths it does not serve (measured 2026-09-07: fifteen endpoints,
+    # one real). ffuf and dirbuster call the same step auto-calibration.
+    nonce = _http_probe(base + CALIBRATION_PATH % secrets.token_hex(6))
+    tried, answered = 1, 1 if nonce is not None else 0
+    wild, catch_all = "", None
+    if nonce is not None and nonce["status"] not in (0, 404):
+        wild = nonce["fingerprint"]
+        catch_all = {"url": base + "/", "status": nonce["status"], **_moved(nonce)}
+    seen: Set[str] = set()
+    endpoints: List[dict] = []
+    for path in RECON_PATHS:
+        info = _http_probe(base + path)
+        tried += 1
+        answered += 1 if info is not None else 0
+        if not info or info["status"] in (0, 404):
+            continue
+        if wild and path != "/" and info["fingerprint"] == wild:
+            continue                 # the catch-all page, not an app here
+        app = ""
+        for token, label in _KNOWN_APPS.items():
+            if token in path.lower() or token in info["title"].lower():
+                app = label
+                break
+        key = urlparse(base + path).path
+        if key in seen:
+            continue
+        seen.add(key)
+        endpoints.append({"url": base + path, "status": info["status"],
+                          "server": info["server"], "title": info["title"],
+                          "app": app, **_moved(info)})
+    return {"endpoints": endpoints, "catch_all": catch_all,
+            "requests": tried, "answered": answered}
+
+
 def recon_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
     """Discover reachable web endpoints on the target host. Returns JSON:
     {"host": ..., "endpoints": [{"url","status","server","title","app"}]}."""
@@ -263,8 +314,9 @@ def recon_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
     open_web = [(scheme, port) for scheme, port in candidates
                 if _port_open(host, port)]
 
-    seen, endpoints = set(), []
+    endpoints: List[dict] = []
     catch_all: Dict[str, dict] = {}
+    silent: List[int] = []
     # What this run actually probed. Without it the stage published no
     # denominator at all -- `COVERAGE` had no entry for recon, so a sweep of
     # ten ports and sixteen paths and a run that reached one port printed the
@@ -273,43 +325,18 @@ def recon_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
     # ten, and the constant would overstate every such run (I15/I16).
     tried = answered = 0
     for scheme, port in open_web:
-        base = "%s://%s:%d" % (scheme, host, port)
-        # Calibrate before the curated paths. Without this Juice Shop, which
-        # serves its index for any path, reported DVWA, phpMyAdmin and TWiki
-        # at paths it does not serve (measured 2026-09-07: fifteen endpoints,
-        # one real). ffuf and dirbuster call the same step auto-calibration.
-        nonce = _http_probe(base + CALIBRATION_PATH % secrets.token_hex(6))
-        tried += 1
-        answered += 1 if nonce is not None else 0
-        wild = ""
-        if nonce is not None and nonce["status"] not in (0, 404):
-            wild = nonce["fingerprint"]
-            catch_all[str(port)] = {"url": base + "/", "status": nonce["status"],
-                                    **_moved(nonce)}
-        for path in RECON_PATHS:
-            info = _http_probe(base + path)
-            tried += 1
-            answered += 1 if info is not None else 0
-            if not info or info["status"] in (0, 404):
-                continue
-            if wild and path != "/" and info["fingerprint"] == wild:
-                continue                 # the catch-all page, not an app here
-            app = ""
-            for token, label in _KNOWN_APPS.items():
-                if token in path.lower() or token in info["title"].lower():
-                    app = label
-                    break
-            key = (port, urlparse(base + path).path)
-            if key in seen:
-                continue
-            seen.add(key)
-            endpoints.append({"url": base + path, "status": info["status"],
-                              "server": info["server"], "title": info["title"],
-                              "app": app, **_moved(info)})
+        got = _recon_port("%s://%s:%d" % (scheme, host, port))
+        tried += got["requests"]
+        answered += got["answered"]
+        endpoints += got["endpoints"]
+        if got["catch_all"]:
+            catch_all[str(port)] = got["catch_all"]
+        if not got["answered"]:
+            silent.append(port)
     payload = json.dumps({"host": host, "open_ports": [p for _s, p in open_web],
                           "ports_probed": len(candidates),
                           "requests": tried, "requests_answered": answered,
-                          "catch_all": catch_all, "endpoints": endpoints,
+                          "not_http": silent, "catch_all": catch_all, "endpoints": endpoints,
                           **_tls_field(*("%s://%s" % (s, host) for s, _p in open_web))},
                          indent=2)
     if not open_web:
@@ -319,6 +346,10 @@ def recon_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
         # found nothing.
         return (payload, "error",
                 "no reachable port on %s — nothing was scanned" % host)
+    if not answered:
+        return (payload, "error",
+                "no open port on %s answered as a web server (%s) — nothing was scanned"
+                % (host, ", ".join(map(str, silent))))
     return payload
 
 
@@ -5823,10 +5854,10 @@ def _check_session_cookie_flags(sessions, cfg):
             missing = []
             if not c.secure:
                 missing.append("Secure")
-            if not c.has_nonstandard_attr("HttpOnly"):
-                missing.append("HttpOnly")
-            if not (c.has_nonstandard_attr("SameSite") or c.has_nonstandard_attr("samesite")):
-                missing.append("SameSite")
+            # The names are matched in any case, as a browser does. The jar's
+            # own has_nonstandard_attr() matches only the case it is given.
+            named = {str(k).lower() for k in getattr(c, "_rest", {})}
+            missing += [n for n in ("HttpOnly", "SameSite") if n.lower() not in named]
             if missing:
                 out.append({"check": "session-cookie-flags",
                             "detail": "cookie %s set at login is missing %s"
@@ -5999,6 +6030,16 @@ _WEBAUTH_CHECKS = {
 }
 
 
+def _webauth_unknown_checks(cfg: dict) -> str:
+    """Why a run limited to a check that does not exist is refused, or "". The
+    name used to be dropped, so a typing mistake ran fewer checks unsaid."""
+    unknown = [c for c in cfg["only"] if c not in _WEBAUTH_CHECKS]
+    if not unknown:
+        return ""
+    return ("SQUAWK_WEBAUTH_CHECKS names no such check: %s. The checks are %s. No login "
+            "was sent" % (", ".join(unknown), ", ".join(_WEBAUTH_CHECKS)))
+
+
 def webauth_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
     """Authenticated DAST: log in to a RUNNING web app with configured
     credentials, then run the authenticated checks. The login flow and the
@@ -6018,7 +6059,8 @@ def webauth_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
     # login URL; refuse a login URL on a different host so the rail still covers
     # where it actually connects (a SQUAWK_WEBAUTH_LOGIN pointing off-target would
     # otherwise reach a host nothing cleared).
-    why = _scheme_refusal(cfg["login"]) or (cfg["base"] and _scheme_refusal(cfg["base"]))
+    why = (_scheme_refusal(cfg["login"]) or (cfg["base"] and _scheme_refusal(cfg["base"]))
+           or _webauth_unknown_checks(cfg))
     if why:
         return (json.dumps({"login": cfg["login"]}), "error", why)
     if cfg["base"] and _webauth_host(cfg["login"]) != _webauth_host(cfg["base"]):

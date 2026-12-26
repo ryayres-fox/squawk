@@ -2,7 +2,7 @@
 
 from typing import Dict, Optional, Tuple
 
-from squawk.analysis import _run_incomplete, squawk_check
+from squawk.analysis import _run_incomplete, accepted_lines, gap_accepted, squawk_check
 from squawk.core import SEVERITY_ORDER, is_test_code, mask_account
 from squawk.decisions import current_decisions, summarize
 from squawk.evidence import finding_history, history_entries, list_runs, load_findings
@@ -10,6 +10,12 @@ from squawk.markup import E, empty_state, icon, sev_pill
 from squawk.scanners import _real_evidence, rule_of
 from squawk.web.layout import _fmt_run_time, _short_target, rescan_form
 from squawk.web.parts import _detail_block, coverage_panel, engagement_scope, squawk_banner
+
+
+def _accepted_note(man: dict) -> str:
+    """The files this run did not read and somebody accepted, beside the words
+    that call the run clean. It is clean but for these."""
+    return "".join("<br><b>Not read:</b> %s." % E(line) for line in accepted_lines(man))
 
 
 def resolved_block(timeline: Dict[Tuple[str, str], dict], persisted: bool) -> str:
@@ -199,7 +205,7 @@ def view_findings(root: str, run_id: Optional[str],
                 # nothing had.
                 ledger = man.get("ledger") or []
                 bad = [r for r in ledger
-                       if r.get("status") in ("gap", "error", "skipped")
+                       if (r.get("status") in ("gap", "error", "skipped") and not gap_accepted(r))
                        or ((r.get("coverage") or {}).get("examined") == 0)]
                 fixed_part = (" %d were resolved before it, and the fixes are real; "
                               "the clean result is not." % n_resolved) if n_resolved \
@@ -209,7 +215,7 @@ def view_findings(root: str, run_id: Optional[str],
                         "nothing.%s Here is what ran and what did not%s."
                         % (len(bad), len(ledger), fixed_part,
                            ", and what was fixed" if n_resolved else ""))
-            return (head + controls + "<p class='sub'>%s</p>" % lede
+            return (head + controls + "<p class='sub'>%s</p>" % (lede + _accepted_note(man))
                     + fixed + coverage_panel(man))
         other_set = in_tests if not looking_at_tests else in_product
         if other_set:

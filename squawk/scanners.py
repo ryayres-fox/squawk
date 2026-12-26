@@ -1278,6 +1278,10 @@ def _cov_recon(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     if isinstance(ports, int) and ports:
         note = "%d of %d port(s) answered" % (
             len(listed) if isinstance(listed, list) else 0, ports)
+    silent = data.get("not_http")
+    if isinstance(silent, list) and silent:
+        note += "%sno web server on %s" % (
+            " · " if note else "", ", ".join(str(p) for p in silent))
     # Probes that were sent and not answered are said in the note, not put
     # in the `skipped` slot -- which prints as "(N skipped)" and, for the
     # Security Hub extractor, means passed controls not carried. Nothing was
@@ -1592,8 +1596,12 @@ def evidence_for(text: Optional[str], rule: Optional[str],
     return (text or "").strip()[:400]
 
 
-#: A quoted literal inside a scanner's own message.
-_QUOTED = re.compile(r"""(['"])(?:\\.|(?!\1).)*\1""")
+#: A quoted literal inside a scanner's own message, from its first quote to the
+#: LAST one like it. bandit puts the value between quotes as it stands, with
+#: nothing escaped, so a value holding a quote or a line break has no other end
+#: to find. The pattern this replaces stopped at the first quote, did not cross
+#: a line, and took 41 seconds over 28 backslashes with no closing quote.
+_QUOTED = re.compile(r"""(['"]).*\1""", re.DOTALL)
 
 
 def message_for(text: Optional[str], rule: Optional[str]) -> str:

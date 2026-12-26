@@ -120,7 +120,7 @@ def stage_trufflehog(ctx: RunContext) -> Tuple[List[str], int]:
 
 def stage_semgrep(ctx: RunContext) -> Tuple[List[str], int]:
     # `auto` refuses to run unless semgrep may report on the scan (SCANNER_ENV_SET).
-    # `p/default` loads the same rules: on this repository, 2026-12-24, both ran
+    # `p/default` loads the same rules: on one repository, 2026-12-24, both ran
     # 642 rules over 332 files and gave the same 41 findings.
     cmd = ["semgrep", "--config", "p/default"]
     profile = getattr(ctx, "profile", None)

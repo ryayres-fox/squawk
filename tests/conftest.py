@@ -121,3 +121,47 @@ def app():
 def elsewhere(app):
     """A host nobody approved. Its log must stay empty."""
     return app("127.0.0.2", lambda *_a: (200, {}, b'{"id": 7}'))
+
+
+@pytest.fixture
+def scan(tmp_path, monkeypatch):
+    """Run stages through the real engine and runner, with scanners on PATH that
+    print what they are given: `says[tool] = (stdout, stderr)`, `{t}` in either
+    standing for the target."""
+    import squawk
+    bins = tmp_path / "bin"
+    bins.mkdir()
+    monkeypatch.setenv("PATH", "%s:%s" % (bins, os.environ["PATH"]))
+    # A run id is a second long; each run here gets its own.
+    ticks = iter(range(1, 60))
+    monkeypatch.setattr(squawk.engine, "run_id",
+                        lambda scope: "20260101T0000%02dZ" % next(ticks))
+
+    def run(target, says, scope="repo"):
+        stages = []
+        for stage, (out, err) in says.items():
+            tool = squawk.STAGES[stage].tool
+            stages.append(stage)
+            fake = bins / tool
+            texts = [(t if isinstance(t, bytes) else t.encode()).replace(
+                b"{t}", os.fsencode(str(target))) for t in (out, err)]
+            fake.write_text("#!%s\nimport sys\nsys.stdout.buffer.write(%r)\n"
+                            "sys.stderr.buffer.write(%r)\n" % (sys.executable, *texts))
+            fake.chmod(0o755)
+        done = squawk.execute_service(
+            squawk.Service("t", "T", "code", scope, tuple(stages), "instant", ""),
+            str(target), str(tmp_path / "ev"), str(target))
+        done["by"] = {r.tool: r for r in done["results"]}
+        return done
+    run.root = str(tmp_path / "ev")
+    return run
+
+
+@pytest.fixture
+def tree(tmp_path):
+    top = tmp_path / "tree"
+    (top / ".github" / "workflows").mkdir(parents=True)
+    for name in ("a.yml", "b c.yml"):
+        (top / ".github" / "workflows" / name).write_text("on: push\n")
+    (top / "x.py").write_text("x = 1\n")
+    return top

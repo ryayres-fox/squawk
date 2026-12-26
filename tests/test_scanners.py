@@ -6,6 +6,7 @@ import importlib.util
 import inspect
 import json
 import os
+import subprocess
 import sys
 
 import pytest
@@ -654,6 +655,27 @@ class TestTheReviewFindings:
         whole = json.dumps([f.title, f.detail])
         assert "hunter2" not in whole, whole
         assert "hardcoded password" in f.title, "the finding still says what it is"
+
+    @pytest.mark.parametrize("value", [
+        "plain", "ends-in-a-slash\\", "line one\nline two", "it's mine",
+        "x' \"half", "'", "a\\'b", 'say "it"'])
+    def test_no_part_of_a_quoted_secret_is_left_in_the_title(self, value):
+        """bandit prints the value as it stands, with nothing escaped. The
+        words after an inner quote, and the whole of a value over two lines,
+        used to stay in the title."""
+        assert squawk.scanners.message_for(
+            "Possible hardcoded password: '%s'" % value, "B105") == \
+            "Possible hardcoded password: '\u2026'"
+
+    def test_a_scanned_file_cannot_hang_the_scan_with_backslashes(self):
+        """One half-quoted value of 28 backslash pairs took 41 seconds, and two
+        more pairs took four times that. Timed in a child so that a slow pattern
+        fails the test and does not hang the suite."""
+        code = ("from squawk.scanners import message_for\n"
+                "message_for('password: \"' + chr(92) * 2 * 5000 + 'a', 'B105')\n"
+                "message_for('password: \"' + (chr(92) + 'a') * 5000, 'B105')\n")
+        subprocess.run([sys.executable, "-c", code], check=True, timeout=20,
+                       cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
     def test_an_ordinary_message_keeps_its_quoted_text(self):
         """The false-positive half: a quote in a message that is not about a

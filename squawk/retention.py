@@ -27,17 +27,20 @@ The policy has two tiers, because the parts of a run are not equally valuable:
         it. Most of the bytes, little of the meaning.
   drop  removes the run directory entirely. The run stops existing, and the
         target's history gets shorter, which is a real loss and is why it is
-        the second tier and never the default.
+        the second tier and never the default. The first run to report a
+        finding that a kept run still holds is trimmed instead: the finding's
+        deadline is counted from it.
 
 `history.json` is safe to trim from every run but the newest of its target: each
 run writes the timeline as of itself, so the newest copy supersedes all the
 others, and that is the one a page reads.
 """
 
+import calendar
 import os
 import shutil
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from squawk.baselines import baseline_identity_set
 from squawk.core import LOG
@@ -47,6 +50,7 @@ from squawk.evidence import (
     TRIM_PARTS,
     digest_sha256,
     list_runs,
+    load_findings,
     load_identities,
     record_prune,
     target_key,
@@ -89,8 +93,7 @@ def run_age_days(man: dict, now: Optional[float] = None) -> Optional[float]:
         t = time.strptime(str(man.get("run_id", ""))[:15], "%Y%m%dT%H%M%S")
     except (ValueError, TypeError):
         return None
-    return ((now if now is not None else time.time()) - time.mktime(t)
-            + time.timezone) / 86400.0
+    return ((now if now is not None else time.time()) - calendar.timegm(t)) / 86400.0
 
 
 def protections(root: str) -> Dict[str, List[Tuple[str, str]]]:
@@ -142,6 +145,40 @@ def protections(root: str) -> Dict[str, List[Tuple[str, str]]]:
     return out
 
 
+#: Why a run past the drop age is kept: a deadline is counted from it.
+FIRST_REPORT = "the first run to report a finding that a later run still holds"
+
+
+def _reported(man: dict) -> Set[Tuple[str, ...]]:
+    """What this run reported, keyed the two ways a first-seen date is looked up:
+    by target for a deadline, by target, service and scanner for the timeline."""
+    target = str(man.get("target") or "")
+    out: Set[Tuple[str, ...]] = {(target, str(f.get("identity") or ""))
+                                 for f in load_findings(man["_dir"])}
+    ok = man.get("_ok_tools", set())
+    for tool, idents in load_identities(man["_dir"]).items():
+        if tool in ok:
+            out |= {(target_key(man), tool, str(i)) for i in idents}
+    return out
+
+
+def _first_reports(newest_first: List[dict], dropping: Set[str]) -> Set[str]:
+    """The runs in `dropping` that must stay, because each was the first to
+    report a finding that a run being kept still holds. A finding's deadline is
+    counted from its first run, so without that run an overdue finding would
+    get a new deadline."""
+    reported = {m["run_id"]: _reported(m) for m in newest_first}
+    first: Dict[Tuple[str, ...], str] = {}
+    for man in newest_first:               # the oldest run is the last to write
+        first.update(dict.fromkeys(reported[man["run_id"]], man["run_id"]))
+    stay: Set[str] = set()
+    for man in newest_first:
+        rid = man["run_id"]
+        if rid not in dropping or rid in stay:
+            stay |= {first[key] for key in reported[rid]}
+    return stay & dropping
+
+
 def plan_prune(root: str, trim_days: int = DEFAULT_TRIM_DAYS,
                drop_days: int = DEFAULT_DROP_DAYS,
                now: Optional[float] = None) -> dict:
@@ -149,12 +186,18 @@ def plan_prune(root: str, trim_days: int = DEFAULT_TRIM_DAYS,
     default everywhere because deleting evidence is the one irreversible thing
     this tool does."""
     runs = list_runs(root)
+    runs.sort(key=lambda m: m["run_id"], reverse=True)
     guarded = protections(root)
+    ages = {m["run_id"]: run_age_days(m, now) for m in runs}
+    dropping = {rid for rid, age in ages.items()
+                if age is not None and age >= drop_days and not guarded.get(rid)}
+    for rid in _first_reports(runs, dropping) if dropping else ():
+        guarded[rid] = [(FIRST_REPORT, "drop")]
     trim, drop, keep = [], [], []
-    for man in sorted(runs, key=lambda m: m["run_id"], reverse=True):
+    for man in runs:
         rid = man["run_id"]
         run_dir = man["_dir"]
-        age = run_age_days(man, now)
+        age = ages[rid]
         total, reclaim = run_size(run_dir)
         reasons = guarded.get(rid, [])
         row = {"run_id": rid, "dir": run_dir, "target": man.get("target", ""),
@@ -280,6 +323,7 @@ def human_bytes(n: int) -> str:
 __all__ = [
     'DEFAULT_DROP_DAYS',
     'DEFAULT_TRIM_DAYS',
+    'FIRST_REPORT',
     'apply_prune',
     'human_bytes',
     'plan_prune',
