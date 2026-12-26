@@ -78,6 +78,21 @@ bash dev/smoke-test.sh
   HTTP route. A view that raises is a failure, because a page that failed must
   never look like a page with nothing on it.
 
+Three more checks run on a pull request, and need nothing from you unless one
+fails:
+
+- **The tests on macOS**, on Python 3.11. To run the suite on a Mac yourself, add a
+  second loopback address first: `sudo ifconfig lo0 alias 127.0.0.2 up`. It is gone
+  after a restart.
+- **A secret scan** (gitleaks) of every commit, not only the last one. A secret you
+  added and then removed still fails it. Treat it as leaked: replace it at its
+  source first.
+- **A code security scan** (CodeQL) of the package, the tests and the workflows. It
+  fails on any finding that is not in `dev/codeql-accepted.json`. Fix the finding.
+  If it is harmless, add an entry with the rule, the file, how many, and why.
+
+A release runs the checks in `ci.yml` again on the tagged commit before it builds.
+
 ## Habits the code keeps
 
 These are conventions, not style preferences. Each exists because its absence

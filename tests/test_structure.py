@@ -22,13 +22,13 @@ class TestPackageShape:
     the version is stated once."""
 
     ORDER = ("proc", "core", "markup", "relay", "probes", "ai_cases", "scanners", "stages",
-             "evidence",
-             "decisions", "analysis", "engine", "feeds", "installer", "baselines", "engagements",
-             "checklist", "retention", "report", "runtime", "sarif", "web.layout", "web.parts",
-             "web.overview", "web.scan", "web.job", "web.findings", "web.assets", "web.history",
-             "web.compare", "web.priority", "web.intel", "web.intel_feed", "web.estate",
-             "web.cloud_parts", "web.cloud_panels", "web.cloud", "web.checklist", "web.triage",
-             "web.reports", "web.baselines", "web.server", "web", "service", "cli", "api")
+             "evidence", "decisions", "acceptances", "analysis", "engine", "feeds", "installer",
+             "baselines", "engagements", "checklist", "retention", "report", "runtime", "sarif",
+             "web.layout", "web.parts", "web.overview", "web.scan", "web.job", "web.findings",
+             "web.assets", "web.history", "web.compare", "web.priority", "web.intel",
+             "web.intel_feed", "web.estate", "web.cloud_parts", "web.cloud_panels", "web.cloud",
+             "web.checklist", "web.triage", "web.reports", "web.baselines", "web.server", "web",
+             "service", "cli", "api")
 
     # The one place the layering bends, documented at `scanners.norm_cloudinv`:
     # the cloud rules live in `analysis`, which imports `scanners`, so each cloud

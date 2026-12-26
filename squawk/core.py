@@ -75,6 +75,22 @@ class _RunTag(logging.Filter):
 LOG.addFilter(_RunTag())
 
 
+#: The characters that would end a log line, or move a terminal's cursor.
+_LINE_BREAKING = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+class _OneLine(logging.Formatter):
+    """One record, one line. A request's headers and a scanner's own words
+    both reach the log, and a header may be folded over two lines: the second
+    was written as a line of its own, dated and worded by whoever sent it.
+    Every control character is written as its escape instead."""
+
+    def format(self, record):
+        return _LINE_BREAKING.sub(
+            lambda m: m.group(0).encode("unicode_escape").decode("ascii"),
+            super().format(record))
+
+
 def setup_logging(evidence_root, verbose=False):
     """Attach a rotating file log under the evidence root. Returns its path, or
     None if the log could not be opened — and says so on stderr rather than
@@ -110,7 +126,7 @@ def setup_logging(evidence_root, verbose=False):
                          "Actions will not be recorded and cannot be audited.\n"
                          % (path, exc))
         return None
-    fmt = logging.Formatter(LOG_FORMAT, datefmt="%Y-%m-%dT%H:%M:%SZ")
+    fmt = _OneLine(LOG_FORMAT, datefmt="%Y-%m-%dT%H:%M:%SZ")
     fmt.converter = time.gmtime          # UTC, to match run ids
     handler.setFormatter(fmt)
     LOG.addHandler(handler)
@@ -1665,7 +1681,10 @@ def unread_paths(target: str) -> Unread:
 _READS: Dict[str, Optional[Pattern[str]]] = {
     "gitleaks": None, "trufflehog": None, "semgrep": None, "trivy": None,
     "syft": None, "grype": None, "osv-scanner": None,
-    "checkov": _TRIVY_READS,
+    # Measured with checkov 3.4.15 (2026-12-25): it reads CloudFormation in
+    # `.template`, and a value in `.tfvars` decides what it finds in the `.tf`.
+    "checkov": re.compile(r"(\.(tf|tfvars|ya?ml|json|hcl|tpl|bicep|template)"
+                          r"|(^|[./-])(docker|container)file.*)$", re.I),
     "bandit": re.compile(r"\.pyw?$", re.I),
     "hadolint": re.compile(r"(^|[./-])(docker|container)file.*$", re.I),
     "zizmor": re.compile(r"(^|/)(\.github/workflows/[^/]+|action)\.ya?ml$", re.I),

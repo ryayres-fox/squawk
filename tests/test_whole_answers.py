@@ -3,8 +3,10 @@ said, and never read as clean or as fixed. The scanners' own messages here were
 taken from the real ones, 2026-12-25; `TestTheRealScanners` runs those again
 where they are installed."""
 
+import errno
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -19,49 +21,6 @@ import squawk
 from squawk import ai_cases, engine, evidence, probes, proc, relay, scanners, web
 
 ROOT_READS_ALL = pytest.mark.skipif(os.geteuid() == 0, reason="root reads through mode 000")
-
-
-@pytest.fixture
-def scan(tmp_path, monkeypatch):
-    """Run stages through the real engine and runner, with scanners on PATH that
-    print what they are given: `says[tool] = (stdout, stderr)`, `{t}` in either
-    standing for the target."""
-    bins = tmp_path / "bin"
-    bins.mkdir()
-    monkeypatch.setenv("PATH", "%s:%s" % (bins, os.environ["PATH"]))
-    # A run id is a second long; each run here gets its own.
-    ticks = iter(range(1, 60))
-    monkeypatch.setattr(engine, "run_id",
-                        lambda scope: "20260101T0000%02dZ" % next(ticks))
-
-    def run(target, says, scope="repo"):
-        stages = []
-        for stage, (out, err) in says.items():
-            tool = squawk.STAGES[stage].tool
-            stages.append(stage)
-            fake = bins / tool
-            texts = [(t if isinstance(t, bytes) else t.encode()).replace(
-                b"{t}", os.fsencode(str(target))) for t in (out, err)]
-            fake.write_text("#!%s\nimport sys\nsys.stdout.buffer.write(%r)\n"
-                            "sys.stderr.buffer.write(%r)\n" % (sys.executable, *texts))
-            fake.chmod(0o755)
-        done = squawk.execute_service(
-            squawk.Service("t", "T", "code", scope, tuple(stages), "instant", ""),
-            str(target), str(tmp_path / "ev"), str(target))
-        done["by"] = {r.tool: r for r in done["results"]}
-        return done
-    run.root = str(tmp_path / "ev")
-    return run
-
-
-@pytest.fixture
-def tree(tmp_path):
-    top = tmp_path / "tree"
-    (top / ".github" / "workflows").mkdir(parents=True)
-    for name in ("a.yml", "b c.yml"):
-        (top / ".github" / "workflows" / name).write_text("on: push\n")
-    (top / "x.py").write_text("x = 1\n")
-    return top
 
 
 def two(root):
@@ -438,19 +397,24 @@ class TestAWorkerLeftBehind:
         raise AssertionError("the worker never started")
 
     def gone(self, pid):
+        """Whether the process ended. `ps` and not /proc, which macOS does not
+        have: a missing /proc file read as "gone" there, whatever was running."""
+        assert self.state(os.getpid()), "ps does not see this process"
         until = time.monotonic() + 3
         while time.monotonic() < until:
-            try:
-                with open("/proc/%d/stat" % pid, encoding="utf-8") as fh:
-                    if fh.read().rpartition(")")[2].split()[0] == "Z":
-                        return True
-            except OSError:
+            if self.state(pid) in ("", "Z"):
                 return True
             time.sleep(0.02)
         os.kill(pid, signal.SIGKILL)
         return False
 
-    @pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="reads /proc")
+    @staticmethod
+    def state(pid):
+        """The first letter of the process's state, "" when there is none."""
+        return subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
+                              capture_output=True, text=True, timeout=10).stdout.strip()[:1]
+
+    @pytest.mark.skipif(shutil.which("ps") is None, reason="needs ps")
     @pytest.mark.parametrize("script", [
         'sleep 60 & echo $! > "$1"; exit 0',                          # holds the output open
         '(trap "" TERM; sleep 60) & echo $! > "$1"; sleep 60'],       # ignores SIGTERM
@@ -462,6 +426,7 @@ class TestAWorkerLeftBehind:
         assert code == proc.TIMED_OUT and "timed out after 1s" in err
         assert self.gone(self.pid_of(note))
 
+    @pytest.mark.skipif(shutil.which("ps") is None, reason="needs ps")
     def test_the_server_stops_one_whose_scanner_has_gone(self, tmp_path, monkeypatch):
         monkeypatch.setattr(proc, "_WORKER_GRACE_SECONDS", 0.2)
         note = tmp_path / "pid"
@@ -476,9 +441,19 @@ class TestAWorkerLeftBehind:
 class TestANameThatIsNotUtf8:
     """One file named in latin-1 ended the run and lost every finding in it."""
 
+    @staticmethod
+    def write(where, text):
+        """macOS keeps UTF-8 names only, so there is no such file to scan."""
+        try:
+            with open(where, "w") as fh:
+                fh.write(text)
+        except OSError as exc:
+            if exc.errno != errno.EILSEQ:
+                raise
+            pytest.skip("this file system refuses a name that is not UTF-8")
+
     def test_does_not_end_the_run(self, scan, tree):
-        with open(os.path.join(os.fsencode(str(tree)), b"caf\xe9.py"), "w") as fh:
-            fh.write("x = 1\n")
+        self.write(os.path.join(os.fsencode(str(tree)), b"caf\xe9.py"), "x = 1\n")
         half = json.dumps({"results": [dict(BANDIT_HIT, filename="{t}/caf\udce9.py")],
                            "errors": [], "metrics": {"a": {}, "_totals": {}}})
         raw = json.dumps(dict(SEMGREP, errors=[], results=[
@@ -518,8 +493,7 @@ class TestANameThatIsNotUtf8:
 
     def test_the_inventory_can_hold_it(self, scan, tree):
         where = os.path.join(os.fsencode(str(tree)), b".github", b"workflows", b"caf\xe9.yml")
-        with open(where, "w") as fh:
-            fh.write("on: push\n")
+        self.write(where, "on: push\n")
         run_dir = scan(tree, {"bandit": (BANDIT, "")})["run_dir"]
         with open(os.path.join(run_dir, "assets.json"), encoding="utf-8") as fh:
             names = [a["name"] for a in json.load(fh)["assets"]]

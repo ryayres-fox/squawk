@@ -12,8 +12,18 @@ import tempfile
 import time
 from typing import Callable, Dict, List, Optional, Tuple
 
+from squawk.acceptances import (
+    acceptance_blocks,
+    acceptance_ended,
+    acceptance_problems,
+    acceptances_path,
+    current_acceptances,
+    record_acceptances,
+    unread_files,
+)
 from squawk.analysis import (
     _run_incomplete,
+    accepted_lines,
     comparable_runs,
     compare_readings,
     diff_lines,
@@ -454,6 +464,8 @@ def _print_reading(root: str, run_id: str) -> bool:
                  if pos else
                  "this is the first run of this target, so there is "
                  "nothing to compare it against."))
+    for line in accepted_lines(man):
+        print(line)
     return not (_run_incomplete(man) or any(r["code"] == "7600" for r in raised))
 
 
@@ -1077,6 +1089,86 @@ def cmd_disposition(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_accept_file(args: argparse.Namespace) -> int:
+    """Accept that a scanner does not read a file in full, from --from FILE, as
+    chained lines. Every block is checked before anything is written. With no
+    --from, what is accepted now, and the blocks for the files that are not:
+    all of it one file to fill in, so the listing is comments."""
+    root = args.evidence or env("EVIDENCE") or DEFAULT_EVIDENCE
+    target = os.path.abspath(args.target) if args.target \
+        else resolve_repo(args.repo or env("REPO")) or ""
+    runs = [m for m in list_runs(root) if m.get("target") == target]
+    if not runs:
+        sys.stderr.write("No run of %s in %s. Scan it first: an acceptance is about a "
+                         "file a run listed.\n" % (target or "a target", root))
+        return 2
+    unread = unread_files(runs, target)
+    problems: List[str] = []
+    held = current_acceptances(root, target, problems)
+    if problems:
+        sys.stderr.write("The record of accepted files does not verify, so none applies "
+                         "and none can be added: %s\n" % problems[0])
+        return 1
+    if args.from_file:
+        return _accept_from_file(args.from_file, root, target, unread, held)
+    in_force = set()
+    for (scanner, name), ev in sorted(held.items()):
+        ended = acceptance_ended(ev, os.path.join(target, name), today_utc())
+        if not ended:
+            in_force.add((scanner, name))
+        print("# %s  %s · by %s · %s\n#   %s" % (
+            scanner, name, ev["by"], "no longer holds: " + ended if ended
+            else "until " + ev["expires"], " ".join(ev["reason"].split())))
+    left = [row for row in unread if row not in in_force]
+    if not left:
+        print("# No file is waiting: every one the newest runs did not read in full is "
+              "accepted." if unread else "# The newest runs list no file as not read in full.")
+        return 0
+    print("# %d file(s) not read in full and not accepted. Save this text to a file, fill "
+          "it in, then:\n#   squawk accept-file --target %s --from FILE\n#"
+          % (len(left), shlex.quote(target)))
+    sys.stdout.write(acceptance_blocks(left))
+    return 0
+
+
+def _accept_from_file(path: str, root: str, target: str, unread: List[Tuple[str, str]],
+                      held: Dict[Tuple[str, str], dict]) -> int:
+    """Check every block in the file at `path`, then record them all or none."""
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as fh:
+            parsed = [parse_note(b) for b in split_note_blocks(fh.read())]
+        max_days = load_profile(root).remediation()["accept_max_days"][0]
+    except (OSError, ValueError) as exc:
+        sys.stderr.write("Cannot read %s: %s\n" % (path, getattr(exc, "strerror", None) or exc))
+        return 2
+    parsed = [f for f in parsed if any((v or "").strip() for v in f.values())]
+    bad = [] if parsed else ["no block in it: one starts with a file: line"]
+    seen: Dict[Tuple[str, str], int] = {}
+    for n, fields in enumerate(parsed, 1):
+        key = (fields.get("scanner", ""), fields.get("file", ""))
+        bad += ["block %d: %s" % (n, why) for why in
+                acceptance_problems(fields, unread, held, today_utc(), max_days)]
+        if key in seen:
+            bad.append("block %d is about the same file and scanner as block %d" % (n, seen[key]))
+        seen.setdefault(key, n)
+    events: List[dict] = []
+    if not bad:
+        try:
+            events = record_acceptances(root, target, parsed)
+        except (OSError, ValueError) as exc:
+            bad.append(str(exc))
+    if bad:
+        sys.stderr.write("Not recorded: %d problem(s) in %s:\n%s\nNothing was written.\n"
+                         % (len(bad), path, "\n".join("  " + line for line in bad)))
+        return 2
+    for ev in events:
+        print("  %-9s %s  %s%s" % (ev["state"], ev["scanner"], ev["file"],
+                                   " until " + ev["expires"] if ev["expires"] else ""))
+    print("Recorded in %s. It counts from the next run on; runs already made keep "
+          "their result." % acceptances_path(root))
+    return 0
+
+
 def _share_report(args: argparse.Namespace, root: str, session: str) -> int:
     """`report SESSION --share --out DIR`: the copy somebody else can be handed.
 
@@ -1356,6 +1448,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
         wl = report.get("watchlist") or {}
         if wl:
             print("Watchlist: %s — %s" % (wl["state"], wl["detail"]))
+        acc = report["accepted"]
+        print("Accepted files: %s — %s" % (acc["state"], acc["detail"]))
         print("\n%s" % report["summary"])
         print("\nWhat this proves: no file in a verified run changed since the run "
               "wrote it,\nand each run proves the one before it existed. What it does "
@@ -1416,6 +1510,26 @@ def _add_run_flags(p: argparse.ArgumentParser) -> None:
                    help="with run: exit %d when a source did not fully report "
                         "(SQUAWK 7600). Findings do not change the exit code"
                         % RUN_EXIT_INCOMPLETE)
+
+
+def _add_record_args(p: argparse.ArgumentParser) -> None:
+    """The commands that record what a person decided, from a filled-in file."""
+    p.add_argument("--from", dest="from_file", metavar="FILE",
+                   help="with note: record every note in FILE without opening an "
+                        "editor (fenced blocks starting with title:, or blocks "
+                        "separated by ---); all or none. With disposition: every "
+                        "decision in FILE, blocks separated by ---; all or none. With "
+                        "accept-file: every block in FILE; all or none")
+    p.add_argument("--disposition", nargs="?", const="", metavar="SESSION",
+                   help="record decisions about a session's findings (in progress, "
+                        "fixed, risk accepted, false positive) from --from FILE, as "
+                        "a sealed run; with no --from, list the decisions and print "
+                        "the template")
+    p.add_argument("--accept-file", action="store_true",
+                   help="accept that a scanner does not read a file of --target (or "
+                        "--repo) in full, so `run --strict` stops failing on it, from "
+                        "--from FILE; with no --from, list what is accepted and print "
+                        "the blocks to fill in")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1485,16 +1599,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--note", action="store_true",
                    help="record a finding you found yourself: opens $EDITOR "
                         "with a template, writes it as a sealed run")
-    p.add_argument("--from", dest="from_file", metavar="FILE",
-                   help="with note: record every note in FILE without opening an "
-                        "editor (fenced blocks starting with title:, or blocks "
-                        "separated by ---); all or none. With disposition: every "
-                        "decision in FILE, blocks separated by ---; all or none")
-    p.add_argument("--disposition", nargs="?", const="", metavar="SESSION",
-                   help="record decisions about a session's findings (in progress, "
-                        "fixed, risk accepted, false positive) from --from FILE, as "
-                        "a sealed run; with no --from, list the decisions and print "
-                        "the template")
+    _add_record_args(p)
     p.add_argument("--session", "--engagement", dest="session", default="", metavar="NAME",
                    help="the engagement this run or note belongs to (also groups "
                         "it in the web UI), so a report can be compiled from it later")
@@ -1602,6 +1707,7 @@ SUBCOMMANDS = {
     "note": ["--note"],
     "report": ["--report"],
     "disposition": ["--disposition"],
+    "accept-file": ["--accept-file"],
     "engagements": ["--engagements"],
     "greps": ["--greps"],
     "watch": ["--watch"],
@@ -1747,6 +1853,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cmd_report(args)
     if args.disposition is not None:
         return cmd_disposition(args)
+    if args.accept_file:
+        return cmd_accept_file(args)
     if args.engagements is not None:
         return cmd_engagements(args)
     if args.watch is not None:
@@ -1783,6 +1891,7 @@ __all__ = [
     'RUN_EXIT_INCOMPLETE',
     'SUBCOMMANDS',
     'build_parser',
+    'cmd_accept_file',
     'cmd_config',
     'cmd_disposition',
     'cmd_engagements',

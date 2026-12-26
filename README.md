@@ -23,6 +23,7 @@ python3 squawk.py --run selfaudit          # audit this machine, not a target
 python3 squawk.py --list-services          # the nineteen services
 python3 squawk.py --run compliance --repo /path/to/checkout
 python3 squawk.py --run contraband --repo /path/to/checkout --strict   # in a script: exit 3 if it could not fully look
+python3 squawk.py accept-file --target /path/to/checkout > accept.txt   # files no scanner can parse: fill it in, then --from accept.txt
 python3 squawk.py sarif > squawk.sarif        # the last run, as SARIF 2.1.0
 
 # an engagement: tag the runs, record what you find by hand, compile it
@@ -58,8 +59,9 @@ unwritable evidence root. Every other absence prints as a gap with a reason and
 still exits 0, because it narrows what you can run rather than stopping you.
 
 `--run` exits 0 once the run is written, even when a scanner failed. With
-`--strict` it exits 3 when a scanner did not fully report. Findings do not
-change either code. The table is in
+`--strict` it exits 3 when a scanner did not fully report. A file no scanner
+will ever parse can be accepted with `accept-file`. Findings do not change
+either code. The table is in
 [`SETUP.md`](docs/SETUP.md#running-it-from-a-script).
 
 To stand it up on Kali against a containerized target end to end, meaning Docker,
@@ -406,7 +408,7 @@ on a command line, where shell history keeps it.
 | `SQUAWK_USER` | no | no | The name recorded on a decision (default: the login user). |
 | `SQUAWK_WEBAUTH_A` | no | yes | Identity A for the authenticated web probe, as `user:pass`. Required for that probe. |
 | `SQUAWK_WEBAUTH_B` | no | yes | Identity B, as `user:pass`, kept for cross-user checks. |
-| `SQUAWK_WEBAUTH_CHECKS` | no | no | Comma-separated webauth checks to run (default: all). |
+| `SQUAWK_WEBAUTH_CHECKS` | no | no | Comma-separated webauth checks to run (default: all). A name that is not a check stops the run. |
 | `SQUAWK_WEBAUTH_EXTRA` | no | no | Extra login-form fields as `k=v,k=v`, such as a CSRF token. |
 | `SQUAWK_WEBAUTH_FIELDS` | no | no | The user and password field names (default `username,password`). |
 | `SQUAWK_WEBAUTH_LOGIN` | no | no | A full login URL. It must be on the same host as `--target`. |
@@ -504,6 +506,7 @@ each imports only from the ones above it:
 | `stages` | how each scanner is invoked; the stage and service registries; the safety rails |
 | `evidence` | reading runs back from the evidence root; the remediation timeline (open, resolved, regressed); the per-run digest chain and what verifies it |
 | `decisions` | triage decisions: an append-only ledger of who decided what, when and why, each line hashing the one before it |
+| `acceptances` | files a scanner never reads in full, accepted by a person until a date or until the file changes: a chained record |
 | `analysis` | the differential, correlation, the squawk codes, the run score, the estate row model, the verify verdict |
 | `engine` | running a service and writing its evidence |
 | `feeds` | CISA KEV and EPSS, cached with provenance; per-CVE detail from OSV and NVD; the priority ranking |

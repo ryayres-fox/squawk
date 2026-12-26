@@ -1,4 +1,4 @@
-# The workflow pins both of its actions to a 40-character commit SHA, which is
+# The workflows pin every action to a 40-character commit SHA, which is
 # the right thing and also means they rot silently: a pinned SHA never picks up
 # the fix to the action it points at. This is what unrots them — a pull request
 # per update, with the release notes, which is a decision rather than a drift.

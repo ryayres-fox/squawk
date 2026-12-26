@@ -141,6 +141,57 @@ class TestEvidencePermissions:
                 del squawk.LOG._squawk_path
 
 
+class TestOneRecordIsOneLogLine:
+    """The log is what a person reads to learn what this tool refused. A header
+    folded over two lines wrote its second half as a line of its own, so
+    whoever sent the request could add a record that never happened."""
+
+    @pytest.fixture
+    def log_path(self, tmp_path, monkeypatch):
+        log = squawk.LOG
+        monkeypatch.setattr(log, "propagate", log.propagate)       # put back after
+        monkeypatch.setattr(log, "handlers", [])
+        path = squawk.setup_logging(str(tmp_path / "ev"))
+        yield path
+        for h in log.handlers:
+            h.close()
+
+    @staticmethod
+    def _lines(path):
+        with open(path, "rb") as fh:
+            return fh.read().decode("utf-8").splitlines()
+
+    def test_a_folded_header_does_not_write_a_line_of_its_own(self, log_path, tmp_path):
+        import socket
+        with _serve(str(tmp_path / "ev"), None) as base:
+            for request in (
+                    b"GET / HTTP/1.1\r\nHost: evil\r\n 2026-01-01T00:00:00Z INFO forged\r\n\r\n",
+                    b"POST /run HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://evil\r\n"
+                    b" 2026-01-01T00:00:00Z INFO forged\r\nContent-Length: 0\r\n\r\n"):
+                with socket.create_connection(("127.0.0.1", int(base.rsplit(":", 1)[1])), 10) as c:
+                    c.sendall(request)
+                    while c.recv(4096):
+                        pass
+        lines = self._lines(log_path)
+        refused = [ln for ln in lines if "REFUSED" in ln]
+        assert len(refused) == 2, lines
+        assert all("forged" in ln and "\\r\\n" in ln for ln in refused), refused
+        assert not [ln for ln in lines if ln.lstrip().startswith("2026-01-01")], lines
+
+    @pytest.mark.parametrize("char, written", [
+        ("\n", "\\n"), ("\r", "\\r"), ("\x1b", "\\x1b"), ("\x00", "\\x00"),
+        ("\x85", "\\x85"), ("\x7f", "\\x7f"), ("\u2028", "\\u2028"), ("\u2029", "\\u2029")])
+    def test_a_control_character_is_written_as_its_escape(self, log_path, char, written):
+        squawk.LOG.warning("asked for a%sb", char)
+        (line,) = self._lines(log_path)
+        assert line.endswith("asked for a%sb" % written)
+
+    def test_ordinary_text_is_written_as_it_is(self, log_path):
+        squawk.LOG.warning("read caf\u00e9 and C:\\new")
+        (line,) = self._lines(log_path)
+        assert line.endswith("read caf\u00e9 and C:\\new")
+
+
 class TestCorrelationApplicability:
     """A correlation whose required scanner KIND is not in the service's scope
     at all is not applicable and must be silent — not reported as 'cannot

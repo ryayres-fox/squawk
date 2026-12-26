@@ -1,0 +1,74 @@
+[
+  {
+    "rule": "py/log-injection",
+    "file": "squawk/web/server.py",
+    "count": 8,
+    "why": "The log's formatter writes every control character as its escape, so a request cannot add a line. tests/test_core.py, TestOneRecordIsOneLogLine, sends folded headers at a live server."
+  },
+  {
+    "rule": "py/log-injection",
+    "file": "squawk/analysis.py",
+    "count": 1,
+    "why": "The same formatter. The text is an exception raised by Squawk's own reading of a cloud answer."
+  },
+  {
+    "rule": "py/path-injection",
+    "file": "squawk/feeds.py",
+    "count": 1,
+    "why": "_intel_path replaces everything but letters, digits, dot, dash and underscore, and adds .json, so the name cannot leave its folder."
+  },
+  {
+    "rule": "py/path-injection",
+    "file": "squawk/web/scan.py",
+    "count": 5,
+    "why": "The folder picker. list_dir resolves the path and refuses one outside the scan roots before it reads anything, and the page stops at that refusal."
+  },
+  {
+    "rule": "py/http-response-splitting",
+    "file": "squawk/web/server.py",
+    "count": 1,
+    "why": "The one header built from a request is the report's file name. The session must be one the evidence holds, and share_file_name keeps only letters, digits, dot, dash and underscore."
+  },
+  {
+    "rule": "py/incomplete-url-substring-sanitization",
+    "file": "squawk/probes.py",
+    "count": 1,
+    "why": "It picks the words for a provider that _federation has already found in the policy. No request is allowed or refused by it."
+  },
+  {
+    "rule": "py/http-response-splitting",
+    "file": "tests/support.py",
+    "count": 1,
+    "why": "A stand-in server in a test. The redirect it sends is the test's own."
+  },
+  {
+    "rule": "py/http-response-splitting",
+    "file": "tests/test_probes_web.py",
+    "count": 1,
+    "why": "A stand-in login page in a test, which has to repeat the cookie it is sent."
+  },
+  {
+    "rule": "py/cookie-injection",
+    "file": "tests/test_probes_web.py",
+    "count": 1,
+    "why": "The same line: a login page that takes the visitor's session id is the fault the probe looks for."
+  },
+  {
+    "rule": "py/incomplete-url-substring-sanitization",
+    "file": "tests/test_probes_web.py",
+    "count": 2,
+    "why": "Two assertions that a finding's title holds an address."
+  },
+  {
+    "rule": "py/overly-permissive-file",
+    "file": "tests/test_assets.py",
+    "count": 2,
+    "why": "Puts back the mode of a file the test had locked, in the test's own folder."
+  },
+  {
+    "rule": "py/overly-permissive-file",
+    "file": "tests/test_probes_web.py",
+    "count": 1,
+    "why": "The open folder is what the audit under test has to notice."
+  }
+]

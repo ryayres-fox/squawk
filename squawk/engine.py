@@ -10,6 +10,7 @@ import shutil
 import time
 from typing import Callable, Dict, FrozenSet, List, Optional, Tuple
 
+from squawk.acceptances import _today, acceptance_ended, current_acceptances
 from squawk.analysis import (
     cloud_correlations,
     correlate,
@@ -547,7 +548,7 @@ def _run_one_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
         spec.tool, out, kept, status, detail, stdout, err,
         inherited=_upstream_coverage(ctx, spec.requires) if spec.requires else None,
         handed=ctx.handed, target=ctx.target)
-    _note_unparsed(spec, cmd, cov, ran, base)
+    _note_unparsed(spec, cmd, cov, ran, ctx)
     if status in ("error", "gap"):
         detail = _explain_failure(detail, spec.tool, timeout, ran)
     status, detail = _with_off_target(
@@ -765,12 +766,13 @@ def _is_empty(path: str) -> bool:
 
 
 def _note_unparsed(spec: StageSpec, cmd: List[str], cov: Optional[Coverage], ran: dict,
-                   base: str) -> None:
+                   ctx: RunContext) -> None:
     """Record, and log, the files this scanner opened and did not read in full. One
     line of broken syntax used to take every old finding in the file off the
     run, which then listed them as fixed. A scanner that counts such a file and
     does not name it (zizmor) names the ones it did read, so what is left of
     the files it was handed is them."""
+    base = ctx.base
     names = cov.unparsed if cov is not None else ()
     if spec.tool == "zizmor" and cov is not None and cov.errors:
         names = tuple(a for a in cmd[1:] if os.path.isabs(a) and a not in cov.paths)
@@ -781,6 +783,26 @@ def _note_unparsed(spec: StageSpec, cmd: List[str], cov: Optional[Coverage], ran
         ran["unparsed"] = lost
         LOG.warning("%s did not read %d file(s) in full: %s", spec.tool, len(lost),
                     _name_some(lost))
+        _note_accepted(spec, ran, ctx)
+
+
+def _note_accepted(spec: StageSpec, ran: dict, ctx: RunContext) -> None:
+    """Record which of the files not read in full a person has accepted as that,
+    and which acceptances have ended, so the sealed run shows what it relied on."""
+    problems: List[str] = []
+    held = current_acceptances(ctx.evidence_root, writable(ctx.target), problems)
+    for name in map(writable, ran["unparsed"]):
+        ev = held.get((spec.tool, name))
+        if ev is None:
+            continue
+        ended = acceptance_ended(ev, os.path.join(ctx.base, name), _today())
+        if ended:
+            ran.setdefault("acceptance_ended", {})[name] = ended
+        else:
+            ran.setdefault("accepted", {})[name] = {
+                k: ev[k] for k in ("by", "expires", "reason", "sha256", "at", "who")}
+    if problems:
+        ran["acceptances_refused"] = problems[0]
 
 
 def _note_what_changes_the_scan(spec: StageSpec, cmd: List[str], ran: dict,
@@ -1064,27 +1086,52 @@ def _with_tool_config(detail: str, ran: dict) -> str:
     return detail
 
 
+def _acceptance_notes(unparsed: List[str], alarming: List[str], ran: dict) -> List[str]:
+    """What the stage line says of files somebody accepted as not read in full:
+    who and until when, or why an acceptance did not count in this run."""
+    notes = []
+    accepted = ran.get("accepted") or {}
+    settled = [f for f in unparsed if f not in alarming]
+    if settled:
+        rows = [(f, accepted[writable(f)]) for f in settled]
+        notes.append("%d file(s) were not read in full, which is accepted: %s" % (
+            len(rows), _name_some(["%s (by %s until %s)" % (f, held["by"], held["expires"])
+                                   for f, held in rows])))
+    notes += ["the acceptance of %s no longer holds: %s" % row
+              for row in sorted((ran.get("acceptance_ended") or {}).items())]
+    if ran.get("acceptances_refused"):
+        notes.append("no acceptance applies, because the record of them does not verify: %s"
+                     % ran["acceptances_refused"])
+    return notes
+
+
 def _with_unread(status: str, detail: str, ran: dict, tool: str) -> Tuple[str, str]:
     """The stage's verdict and line, with what in the target it did not read. A
     count over part of a tree is a floor, so a finished scan becomes a gap: a
-    finding in a file that has since become unreadable was not fixed."""
+    finding in a file that has since become unreadable was not fixed. A file a
+    person accepted is a gap too, and `gap_accepted` says it is the whole of it."""
     notes = []
     unread = ran.get("unread") or []
     if unread:
         notes.append("%d path(s) in the target could not be read, so were not scanned: %s"
                      % (len(unread), _name_some(unread)))
-    unparsed = ran.get("unparsed") or []
-    if unparsed:
-        notes.append("%d file(s) were not read in full, so findings in them may be missing "
-                     "from this count: %s" % (len(unparsed), _name_some(unparsed)))
     left_out = ran.get("left_out")
     if left_out:
         notes.append("%d %s past the first %d were not scanned"
                      % (left_out["files"], left_out["unit"], HANDED_LIMIT))
+    unparsed = [f for f in ran.get("unparsed") or [] if f not in unread]
+    alarming = [f for f in unparsed if writable(f) not in (ran.get("accepted") or {})]
+    if unparsed and not notes and status == "ok":
+        if tool in FILE_BY_FILE:
+            ran["rest_read"] = True           # evidence.tools_and_unread
+        if not alarming:
+            ran["gap_accepted"] = True        # analysis.gap_accepted
+    if alarming:
+        notes.append("%d file(s) were not read in full, so findings in them may be missing "
+                     "from this count: %s" % (len(alarming), _name_some(alarming)))
+    notes += _acceptance_notes(unparsed, alarming, ran)
     if not notes:
         return status, detail
-    if unparsed and len(notes) == 1 and status == "ok" and tool in FILE_BY_FILE:
-        ran["rest_read"] = True               # evidence.tools_and_unread
     return ("gap" if status == "ok" else status), "  ·  ".join([detail, *notes])
 
 

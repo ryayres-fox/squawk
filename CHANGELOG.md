@@ -23,6 +23,64 @@ Where a decision looks arbitrary, one of four documents says why:
 [`CORRELATION-DESIGN.md`](docs/CORRELATION-DESIGN.md) for how findings are
 joined across layers.
 
+## Unreleased
+
+### Before you upgrade
+
+- If you ran `prune --apply` with an earlier version, check the due dates of
+  findings that were open for more than a year. A run it removed cannot come back,
+  so a date that moved stays moved.
+- `prune` can keep more old runs than before, each without its raw output.
+- A `SQUAWK_WEBAUTH_CHECKS` with a name that is not a check now stops `authdast`.
+- Runs and reports you already have are not changed. If bandit found a password written
+  over two lines, or one with a quote in it, its title there still shows some of it.
+
+### Added
+
+- **A file a scanner never reads can be accepted.** A Helm template or a broken
+  fixture made `run --strict` exit 3 on every run. `squawk accept-file --target DIR`
+  prints a block for each such file. Fill in who decided, an end date and the reason,
+  and record it with `--from FILE`. It covers one file and one scanner. The run still
+  names the file, and findings already recorded in it stay open. It ends on its date,
+  or when the file changes. `squawk verify` checks the record, and when the record does
+  not verify no acceptance counts.
+- **Each release lists what is in it.** `squawk.cdx.json` is a software bill of materials
+  (CycloneDX 1.6): every file in `squawk.pyz` with its SHA-256. It is attested like the
+  app. A release now also runs every check on the tagged commit before it builds.
+- **More checks on this repository.** Every pull request now gets a secret scan of the
+  whole history, a CodeQL scan of the code, and the tests on macOS.
+
+### Fixed
+
+- **A crafted file can no longer hang a scan.** The pattern that removes a password
+  from a bandit title could take minutes on a string with many backslashes: 28 of
+  them took 41 seconds, and each one more doubled it.
+- **No part of a password is left in a title.** A bandit title kept the whole of a
+  password written over two lines, and what followed a quote inside one.
+- **A request cannot write its own line in the log.** A header folded over two lines
+  put its second half in the log as a separate line, with any date and text the
+  sender chose. Control characters are now written as escapes, such as `\n`.
+- **Pruning no longer moves a finding's deadline.** `prune --apply` removed every
+  run past the drop age. A finding's deadline is counted from the first run that
+  reported it, so an overdue finding could get a new deadline. In one test it moved
+  from May 2026 to June 2027. That first run is now kept, without its raw output,
+  for as long as a later run still holds the finding.
+- **One port that is not a web server no longer ends a recon.** A mail or SSH
+  server on a port recon tried stopped the stage, and the web servers beside it were
+  lost. They are now reported, and the stage line names the ports with no web server.
+  If no open port is one, the stage is an error. A page that breaks off
+  partway is now reported too.
+- **A cookie flag counts in any case.** `authdast` reported a cookie sent with
+  `httponly` in lower case as missing `HttpOnly`. Browsers accept it.
+- **A misspelled name in `SQUAWK_WEBAUTH_CHECKS` is refused.** It was dropped, so
+  fewer checks ran than you asked for. The message lists the names that exist, and no
+  login is sent.
+- **A file checkov could not open is named once, for what it is.** A Bicep,
+  CloudFormation `.template` or Terraform `.tfvars` file was named only as not read in
+  full, and a `.tf` file was named twice in the same line.
+- **A run's age no longer depends on daylight time.** `prune` could act an hour
+  early or late.
+
 ## 0.17.0 — 2026-12-25
 
 ### Before you upgrade

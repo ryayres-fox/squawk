@@ -149,7 +149,7 @@ class TestRetention:
         os.makedirs(root, exist_ok=True)
         now = time.time()
         ids = {
-            "ancient": self._mk(root, self._rid(now, 400), "/a", ["B:1", "B:2"]),
+            "ancient": self._mk(root, self._rid(now, 400), "/a", ["B:2"]),
             "old": self._mk(root, self._rid(now, 200), "/a", ["B:1"]),
             "recent": self._mk(root, self._rid(now, 10), "/a", ["B:1"]),
             "other_old": self._mk(root, self._rid(now, 300), "/b", ["B:9"]),
@@ -180,7 +180,7 @@ class TestRetention:
         timeline, neither of which a decision depends on."""
         root, now, ids = self._estate(tmp_path)
         squawk.record_decision(root, ids["ancient"], "/a", "baggage", "bandit",
-                               "B", "reviewed", ["B:1"], by="t")
+                               "B", "reviewed", ["B:2"], by="t")
         plan = squawk.plan_prune(root, trim_days=90, drop_days=365, now=now)
         assert [r["run_id"] for r in plan["drop"]] == []
         row = next(r for r in plan["trim"] if r["run_id"] == ids["ancient"])
@@ -318,7 +318,11 @@ class TestTamperEvidence:
 
     def _estate(self, root):
         os.makedirs(root, exist_ok=True)
-        self._run(root, "20260101T000000Z-aaa", "/repo/a")
+        # A finding of its own, so retention can remove this run: the first run
+        # to report one that a later run still holds is kept.
+        self._run(root, "20260101T000000Z-aaa", "/repo/a", findings=[
+            {"scanner": "trivy", "identity": "trivy:CVE-2024-0999", "severity": "high",
+             "title": "One since fixed", "path": "go.mod", "detail": {}}])
         self._run(root, "20260102T000000Z-bbb", "/repo/b")
         self._run(root, "20260103T000000Z-ccc", "/repo/a")
         return root

@@ -57,6 +57,14 @@ so the command fails on them.
 **Verify:** `sha256sum` prints `squawk.pyz: OK`, and `gh attestation verify`
 exits 0 (`echo $?`).
 
+Releases after 0.17.0 also carry `squawk.cdx.json`, a software bill of materials
+(SBOM) in CycloneDX 1.6. It lists every file in `squawk.pyz` with its SHA-256, and
+the SHA-256 of `squawk.pyz` itself, so you can tell which file it describes. It
+lists no other package, because Squawk uses none: a release stops if the app
+imports anything that is neither its own nor part of Python. The scanners are
+not in it, because they are not in the app. The same `gh attestation verify`
+command checks it, with `squawk.cdx.json` as the file.
+
 ### If the repository you are cloning is private
 
 This box runs offensive tooling near deliberately-vulnerable targets — treat it
@@ -424,6 +432,11 @@ python3 squawk.py verify --json            # the same report as one document
 python3 squawk.py config show activeprobe http://127.0.0.1:3000   # the profile, applied, without running
 ```
 
+`prune` drops the raw output of runs older than 90 days and removes runs older than
+365. Some old runs are never removed: the newest run of a target, one a decision or a
+baseline depends on, and the first run to report a finding that a later run still
+holds. A finding's deadline is counted from that first run.
+
 ## A profile — budgets and options per target
 
 Every budget used to be a constant in the code: five spider minutes on the
@@ -606,7 +619,7 @@ echo $?
 
 | Exit | Means |
 |---|---|
-| 0 | the run was written. With `--strict`, every source also fully reported |
+| 0 | the run was written. With `--strict`, every source also fully reported, but for files you have accepted (below) |
 | 1 | the evidence root cannot be written to |
 | 2 | the service, target or a flag was refused, and nothing ran |
 | 3 | only with `--strict`: the run was written and could not look at everything |
@@ -639,6 +652,44 @@ Findings do not change the exit code. Read them from the run, or from
 **Verify:** in a folder that holds only one Python file, `run contraband
 --strict` exits 0 and `run compliance --strict` exits 3, with the four scanners
 that read nothing named under `SQUAWK 7600`.
+
+### A file no scanner will ever parse
+
+A Helm template or a broken test fixture makes `--strict` exit 3 on every run. If a
+person has decided that is fine, record it:
+
+```
+python3 squawk.py accept-file --target /path/to/checkout > accept.txt
+```
+
+That lists the files the newest runs did not read in full, one block each. Fill in the
+blocks you accept and delete the rest:
+
+```
+file: chart/templates/pod.yaml
+scanner: semgrep
+by: platform lead
+expires: 2027-06-01
+
+## reason
+A Helm template. The rendered chart is scanned in its own run.
+```
+
+```
+python3 squawk.py accept-file --target /path/to/checkout --from accept.txt
+```
+
+It counts from the next run on. The stage is still a gap and the run still names the
+file; what stops is `SQUAWK 7600` and exit 3. Findings already recorded in the file
+stay open. An acceptance ends on its date, or as soon as the file changes, and the
+stage line then says which. To end one yourself, record a block with `state: withdrawn`,
+`by` and a reason, and leave `expires` out. The longest one lasts is `accept_max_days`
+in `squawk.toml`, 365 days unless you change it.
+
+A file your user cannot read is not offered. Fix its permissions instead.
+
+**Verify:** `squawk verify` prints a line `Accepted files: ok`. When that record has
+been edited, no acceptance counts and the next run raises the alarm again.
 
 ## Your own scanner settings
 
