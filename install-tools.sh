@@ -304,6 +304,16 @@ at_pin() { # tool version: does the installed tool report this version?
   "$1" "$(ver_arg "$1")" 2>&1 | grep -Eq "(^|[^0-9.])v?$v([^0-9.]|\$)"
 }
 
+# Called after an install that worked. A scan runs the first copy on PATH, and an
+# older one ahead of the new one left the update saying ok while every scan ran
+# the old version. Leaving the older file alone is right: it may be somebody's.
+runs_at_pin() { # tool version: ok, or name the copy that is in the way
+  if at_pin "$1" "$2"; then okv "$1" "$(ver_arg "$1")"; return 0; fi
+  fact "{\"kind\":\"pin\",\"tool\":\"$1\",\"pinned\":\"$2\",\"at_pin\":false}"
+  bad "$1 — $2 is installed, and a scan still runs $(command -v "$1" || echo 'no copy at all: it is not on PATH'), which does not report $2. Remove that copy, or put the new one first on PATH"
+  return 1
+}
+
 case "$MODE" in
   install) echo "Squawk — installing the scanner toolbench" ;;
   update)  echo "Squawk — updating the toolbench, its databases and its images" ;;
@@ -525,7 +535,7 @@ pipx_pinned() { # tool
   add "pipx: $1==$want"
   if pipx install --force "$1==$want" >/dev/null 2>&1; then
     fact "{\"kind\":\"pipx\",\"tool\":\"$1\",\"version\":\"$want\",\"ok\":true}"
-    okv "$1"; return 0
+    runs_at_pin "$1" "$want"; return
   fi
   fact "{\"kind\":\"pipx\",\"tool\":\"$1\",\"version\":\"$want\",\"ok\":false}"
   bad "$1 — pipx install $1==$want failed (on Python 3.13+ try: pipx install --python python3.12 $1==$want)"
@@ -594,7 +604,7 @@ install_release() { # name  url  sha256  [member in the archive, or -]
   fi
   if [ "$PRIV" = none ]; then mkdir -p "$REL_DIR"; fi
   if $SUDO install -m 0755 "$src" "$REL_DIR/$1"; then
-    rm -rf "$tmp" ${xdir:+"$xdir"}; okv "$1" "$(ver_arg "$1")"; return 0
+    rm -rf "$tmp" ${xdir:+"$xdir"}; return 0
   fi
   bad "$1 — could not install into $REL_DIR"
   rm -rf "$tmp" ${xdir:+"$xdir"}; return 1
@@ -622,7 +632,7 @@ install_pinned() { # tool: install or move it to its pin, as MODE says
 $row
 PINROW
   install_release "$1" "https://github.com/$repo/releases/download/v$version/$asset" \
-    "$sha" "$member"
+    "$sha" "$member" && runs_at_pin "$1" "$want"
 }
 
 for tool in $RELEASE_TOOLS; do install_pinned "$tool"; done

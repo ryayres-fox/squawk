@@ -345,7 +345,8 @@ def _cov_asff(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
         notes.append("Security Hub returned nothing: it may be off in this "
                      "region, have no standards enabled, or this identity may "
                      "not be allowed to see it — all three look identical here")
-    return Coverage(len(rows), "findings", passed, 0, " · ".join(notes))
+    return Coverage(len(rows), "findings", passed, 0, " · ".join(notes),
+                    floor=bool(data.get("NextToken")))
 
 
 _ZAP_TOTAL_URLS = re.compile(r"^Total of (\d+) URLs", re.M)
@@ -364,17 +365,29 @@ def _cov_schemathesis(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     """How much of the API Schemathesis tested: the operations it exercised out
     of the schema, with the ones it could not reach counted as skipped and the
     ones that errored as errors. The schema's operation set is the denominator,
-    so a run that tested two of twenty operations never reads as a clean API."""
+    so a run that tested two of twenty operations never reads as a clean API.
+
+    An API that stops answering partway ends the run early, and the report then
+    says so in `stop_reason` and `errors` while its exit code and `complete`
+    look like any other run's. An operation it skipped or could not finish was
+    not tested, so any of those makes the count a floor."""
     d = _report(raw, dict)
     ops = d.get("operations") if isinstance(d.get("operations"), dict) else {}
     tested = ops.get("tested")
     skipped = ops.get("skipped")
     if not isinstance(tested, int):
         return NO_COVERAGE
-    return Coverage(tested, "API operations",
-                    skipped if isinstance(skipped, int) else 0,
-                    len(d.get("errors") or []),
-                    "no operation was tested" if tested == 0 else "")
+    skipped = skipped if isinstance(skipped, int) else 0
+    notes = ["no operation was tested"] if tested == 0 else []
+    stopped = as_text(d.get("stop_reason"))
+    if stopped not in ("", "completed"):
+        notes.append("it stopped before the end: %s" % stopped.replace("_", " "))
+    errors = d.get("errors") if isinstance(d.get("errors"), list) else []
+    titles = sorted({as_text(e.get("title")) for e in _rows(errors)} - {""})
+    if titles:
+        notes.append("its own errors: %s" % ", ".join(titles))
+    return Coverage(tested, "API operations", skipped, len(errors), " · ".join(notes),
+                    floor=bool(notes or errors or skipped))
 
 
 #: BOLA severities. A cross-identity read of an object is the finding; it is
@@ -455,6 +468,11 @@ def _cov_nmap(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
         len(rep["ports"]), rep["closed"], rep["filtered"]))
 
 
+#: nuclei's own line when it drops a host after too many failed requests: every
+#: template it had left for that host is never sent.
+_NUCLEI_GAVE_UP = re.compile(r"Skipped (\S+) from target list as found unresponsive")
+
+
 def _cov_nuclei(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     """What a nuclei run sent: templates loaded and requests made.
 
@@ -464,7 +482,8 @@ def _cov_nuclei(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     own config excluded the CVE templates, and one that loaded 4,996, both
     print "0 findings", and only this says which looked. No stats line (an
     older report, a run killed before its first tick) is unknown, never 0.
-    Templates whose every request failed looked at nothing, whatever loaded."""
+    Templates whose every request failed looked at nothing, whatever loaded, and
+    a host nuclei gave up on partway was only looked at up to that point."""
     last = None
     for line in (stderr or "").splitlines():
         line = line.strip()
@@ -484,10 +503,14 @@ def _cov_nuclei(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
         except ValueError:
             return 0
     failed = num("requests") <= num("errors")
+    gone = sorted(set(_NUCLEI_GAVE_UP.findall(stderr or "")))
     return Coverage(0 if failed else num("templates"), "templates", 0, 0,
+                    ("nuclei stopped before the end: %s no longer answered. "
+                     % ", ".join(gone) if gone else "") +
                     ("%d loaded, and no request worked: " % num("templates") if failed else "") +
                     "%d request(s) of %d planned, %d error(s), %d match(es)"
-                    % (num("requests"), num("total"), num("errors"), num("matched")))
+                    % (num("requests"), num("total"), num("errors"), num("matched")),
+                    floor=bool(gone))
 
 
 def _zap_offsite(data: dict, target: str) -> str:
@@ -548,7 +571,33 @@ def _cov_zap(raw: str, stdout: str = "", stderr: str = "",
     Given the target, the note also names any host outside it that ZAP has
     traffic for (`_zap_offsite`)."""
     data = _report(raw, dict)
-    off = _zap_offsite(data, target)
+    failed = _zap_failed(data)
+    cov = _zap_reached(data, stdout, _zap_offsite(data, target))
+    if failed < _ZAP_FAILED_LIMIT:
+        return cov
+    return cov._replace(floor=True, note=_also(
+        "%d%% of ZAP's requests failed, so part of the app was not reached" % failed,
+        cov.note))
+
+
+#: The share of failed requests, in percent, at which a ZAP run is a floor. Nine
+#: scans of healthy apps had 1 to 8; one whose app died partway had 53.
+_ZAP_FAILED_LIMIT = 25
+
+
+def _zap_failed(data: dict) -> int:
+    """The percentage of its requests ZAP says failed, or 0 when it gives none."""
+    for row in _rows(data.get("insights")):
+        if row.get("key") == "insight.network.failure":
+            try:
+                return int(as_text(row.get("statistic")))
+            except ValueError:
+                return 0
+    return 0
+
+
+def _zap_reached(data: dict, stdout: str, off: str) -> Coverage:
+    """The URLs a ZAP run reached, by the two sources `_cov_zap` names."""
     urls = set()
     alerts = 0
     for site in _rows(data.get("site")):
@@ -596,7 +645,6 @@ def _cov_cloudinv(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     data = _report(raw, dict)
     enabled = _rows_or_empty(data.get("regions_enabled"))
     read = _rows_or_empty(data.get("regions_read"))
-    unread = _rows_or_empty(data.get("regions_unread"))
     examined = errors = found = 0
     for _region, per_read in (data.get("reads") or {}).items():
         if not isinstance(per_read, dict):
@@ -613,12 +661,33 @@ def _cov_cloudinv(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     if enabled:
         notes.append("%d of %d enabled region(s) read" % (len(read), len(enabled)))
     notes.append("%d resource(s) found" % found)
-    if unread:
-        notes.append("a FLOOR, not a total — %s never reached within the "
-                     "budget; raise cloud_inventory_budget in a profile to "
-                     "read further" % ", ".join(sorted(unread)[:6]))
+    notes += _not_reached(data)
     return Coverage(examined, "reads that answered", 0, errors,
-                    " · ".join(notes))
+                    " · ".join(notes), floor=_cut_short(data))
+
+
+def _cut_short(data: dict) -> bool:
+    """Whether a cloud reading says it stopped before the end: a region never
+    reached or not finished inside the time budget, or a list longer than the
+    setting that bounds it."""
+    return bool(data.get("regions_unread") or data.get("regions_partial")
+                or data.get("truncated"))
+
+
+def _not_reached(data: dict) -> List[str]:
+    """What the time budget kept a cloud stage from reading, and the setting
+    that would let it finish; empty when it finished."""
+    unread = sorted(_rows_or_empty(data.get("regions_unread")))
+    partial = sorted(_rows_or_empty(data.get("regions_partial")))
+    notes = []
+    if partial:
+        notes.append("%s entered and not finished" % ", ".join(partial[:6]))
+    if unread:
+        notes.append("%s never reached within the budget" % ", ".join(unread[:6]))
+    if notes:
+        notes[0] = "a FLOOR, not a total — " + notes[0]
+        notes[-1] += "; raise cloud_inventory_budget in a profile to read further"
+    return notes
 
 
 def _rows_or_empty(value) -> List[str]:
@@ -670,14 +739,12 @@ def _cov_cloudenable(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
                 errors += 1
     enabled = data.get("regions_enabled") or []
     read = data.get("regions_read") or []
-    unread = data.get("regions_unread") or []
     notes = []
     if enabled:
         notes.append("%d of %d enabled region(s) read" % (len(read), len(enabled)))
-    if unread:
-        notes.append("a FLOOR, not a total — %s never reached within the budget"
-                     % ", ".join(sorted(str(u) for u in unread)[:6]))
-    return Coverage(examined, "service checks", 0, errors, " · ".join(notes))
+    notes += _not_reached(data)
+    return Coverage(examined, "service checks", 0, errors, " · ".join(notes),
+                    floor=_cut_short(data))
 
 
 def norm_cloudenable(raw: str, base: str) -> List[Finding]:
@@ -717,7 +784,7 @@ def _cov_cloudiam(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     if unreadable:
         notes.append("%d user(s) whose MFA or keys could not be read" % unreadable)
     return Coverage(examined, "principals and policies", 0, unreadable,
-                    " · ".join(notes))
+                    " · ".join(notes), floor=_cut_short(data))
 
 
 def norm_cloudiam(raw: str, base: str) -> List[Finding]:
@@ -799,19 +866,12 @@ def _region_notes(data: dict, found: str) -> List[str]:
     """The sentences every regional cloud stage shares."""
     enabled = data.get("regions_enabled") or []
     read = data.get("regions_read") or []
-    partial = data.get("regions_partial") or []
-    unread = data.get("regions_unread") or []
     notes = []
     if enabled:
         notes.append("%d of %d enabled region(s) read" % (len(read), len(enabled)))
-    if partial:
-        notes.append("%d entered and not finished" % len(partial))
     if found:
         notes.append(found)
-    if unread:
-        notes.append("%s never reached within the budget"
-                     % ", ".join(sorted(str(u) for u in unread)[:6]))
-    return notes
+    return notes + _not_reached(data)
 
 
 def function_count(per: dict) -> int:
@@ -852,7 +912,7 @@ def _cov_cloudedge(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
         notes.append("a FLOOR, not a total — more functions than the %s read; "
                      "raise cloud_max_functions in a profile" % data.get("limit"))
     return Coverage(_regions_answered(data), "regions read", 0,
-                    _regional_errors(data), " · ".join(notes))
+                    _regional_errors(data), " · ".join(notes), floor=_cut_short(data))
 
 
 def norm_cloudedge(raw: str, base: str) -> List[Finding]:
@@ -901,13 +961,15 @@ def _cov_cloudstore(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     if enabled:
         notes.append("%d of %d enabled region(s) read for databases"
                      % (len(read), len(enabled)))
+    notes += _not_reached(data)
     notes.append("%d bucket(s) and %d database(s) found"
                  % (len(buckets), len(dbs)))
     # One global bucket list that answered, plus every region whose database
     # reads answered. Zero here means nothing answered at all.
     answered = (0 if data.get("bucket_error") else 1) + _regions_answered(data)
     return Coverage(answered, "reads that answered", 0, errors,
-                    " · ".join(notes))
+                    " · ".join(notes),
+                    floor=_cut_short(data) or len(buckets) < total)
 
 
 def norm_cloudstore(raw: str, base: str) -> List[Finding]:
@@ -1000,18 +1062,15 @@ def _cov_cloudfront(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
         errors += 1
     enabled = data.get("regions_enabled") or []
     read = data.get("regions_read") or []
-    unread = data.get("regions_unread") or []
     notes = []
     if enabled:
         notes.append("%d of %d enabled region(s) read" % (len(read), len(enabled)))
-    if unread:
-        notes.append("%s never reached within the budget"
-                     % ", ".join(sorted(str(u) for u in unread)[:6]))
+    notes += _not_reached(data)
     notes.append("%d API(s) and %d distribution(s) found" % (apis, dists))
     answered = (0 if data.get("distribution_error") else 1) \
         + _regions_answered(data)
     return Coverage(answered, "reads that answered", 0, errors,
-                    " · ".join(notes))
+                    " · ".join(notes), floor=_cut_short(data))
 
 
 def norm_cloudfront(raw: str, base: str) -> List[Finding]:
@@ -1046,13 +1105,14 @@ def _cov_cloudcontain(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     notes = []
     if enabled:
         notes.append("%d of %d enabled region(s) read" % (len(read), len(enabled)))
+    notes += _not_reached(data)
     if data.get("truncated"):
         notes.append("a FLOOR, not a total — more clusters or services than "
                      "the %s examined in at least one region; raise "
                      "cloud_max_items in a profile" % data.get("limit"))
     notes.append("%d cluster(s) and service(s) found" % examined)
     return Coverage(_regions_answered(data), "regions read", 0, errors,
-                    " · ".join(notes))
+                    " · ".join(notes), floor=_cut_short(data))
 
 
 def _cov_clouddata(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
@@ -1070,6 +1130,7 @@ def _cov_clouddata(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     notes = []
     if enabled:
         notes.append("%d of %d enabled region(s) read" % (len(read), len(enabled)))
+    notes += _not_reached(data)
     if data.get("truncated"):
         notes.append("a FLOOR, not a total — more items than the %s examined "
                      "in at least one region; raise cloud_max_items in a "
@@ -1077,7 +1138,7 @@ def _cov_clouddata(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     notes.append("%d topic(s), queue(s), secret(s) and repository(ies) found"
                  % examined)
     return Coverage(_regions_answered(data), "regions read", 0, errors,
-                    " · ".join(notes))
+                    " · ".join(notes), floor=_cut_short(data))
 
 
 def _cov_cloudanalyzer(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
@@ -1099,6 +1160,7 @@ def _cov_cloudanalyzer(raw: str, stdout: str = "", stderr: str = "") -> Coverage
     notes = []
     if enabled:
         notes.append("%d of %d enabled region(s) read" % (len(read), len(enabled)))
+    notes += _not_reached(data)
     if not examined:
         notes.append("no active analyzer in any region read, so AWS has not "
                      "been asked this question at all — the hand-rolled "
@@ -1112,7 +1174,8 @@ def _cov_cloudanalyzer(raw: str, stdout: str = "", stderr: str = "") -> Coverage
     # a real answer -- AWS has not been asked, which the note says -- and not a
     # gap that makes every run incomplete forever.
     return Coverage(examined=_regions_answered(data), unit="regions read",
-                    skipped=0, errors=errors, note=" · ".join(notes))
+                    skipped=0, errors=errors, note=" · ".join(notes),
+                    floor=_cut_short(data))
 
 
 def norm_cloudanalyzer(raw: str, base: str) -> List[Finding]:

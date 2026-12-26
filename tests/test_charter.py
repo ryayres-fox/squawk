@@ -1459,6 +1459,7 @@ _CLI_RESPONSES = {
          "condition": {}, "analyzedAt": "2026-01-01T00:00:00Z"}]},
     ("cloudtrail", "describe-trails"): {"trailList": [{"Name": "t", "IsMultiRegionTrail": True,
         "LogFileValidationEnabled": True, "HomeRegion": _REGION}]},
+    ("cloudtrail", "get-trail-status"): {"IsLogging": True},
     ("organizations", "describe-organization"): {"Organization": {"Id": "o-x",
         "FeatureSet": "ALL", "MasterAccountId": _ACCT}},
     ("organizations", "list-accounts"): {"Accounts": [

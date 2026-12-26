@@ -57,7 +57,7 @@ so the command fails on them.
 **Verify:** `sha256sum` prints `squawk.pyz: OK`, and `gh attestation verify`
 exits 0 (`echo $?`).
 
-Releases after 0.17.0 also carry `squawk.cdx.json`, a software bill of materials
+Releases from 0.18.0 on also carry `squawk.cdx.json`, a software bill of materials
 (SBOM) in CycloneDX 1.6. It lists every file in `squawk.pyz` with its SHA-256, and
 the SHA-256 of `squawk.pyz` itself, so you can tell which file it describes. It
 lists no other package, because Squawk uses none: a release stops if the app
@@ -433,9 +433,10 @@ python3 squawk.py config show activeprobe http://127.0.0.1:3000   # the profile,
 ```
 
 `prune` drops the raw output of runs older than 90 days and removes runs older than
-365. Some old runs are never removed: the newest run of a target, one a decision or a
-baseline depends on, and the first run to report a finding that a later run still
-holds. A finding's deadline is counted from that first run.
+365. Some old runs are never removed: the newest run of a target, the last run in which
+each scanner answered for it, one a decision or a baseline depends on, and the first run
+to report a finding that a later run still holds. A finding's deadline is counted from
+that first run.
 
 ## A profile — budgets and options per target
 
@@ -642,6 +643,11 @@ count:
   file are held as they were. With bandit, semgrep and zizmor the rest of the run
   is compared as usual. With the others nothing of theirs is, since one broken
   Terraform file changes what they find in the next;
+- a web target that stopped answering before the end of a stage, or a scanner that
+  says it gave up on it;
+- a cloud read that ran out of time or met more items than its setting allows. The
+  stage line names the setting to raise;
+- a shallow clone, when gitleaks reads the history. Run `git fetch --unshallow` first;
 - more than 500 Dockerfiles, or 500 workflow files. The first 500 are scanned;
 - a vulnerability database that is missing or out of date. `squawk update`
   refreshes them.
@@ -793,6 +799,19 @@ A finished run is sealed read-only (0400), so changing evidence takes a
 deliberate `chmod` first. That is a tripwire; the digest is what detects the
 change. Retention writes a tombstone carrying a removed run's digest hash before
 it removes the directory, so pruning does not break the chain.
+
+**When a ledger's newest line is gone.** `verify` exits 1 and names the ledger, every
+time, until the line is back. Put the file back from a backup. If you have none,
+say so on the record:
+
+```
+python3 squawk.py verify --accept-lost --reason "the disk filled up on the 26th"
+```
+
+It starts again from the lines that are left. Your name, the date and the reason are
+kept, and every later `verify` prints them. Read what is left before you do it: a
+withdrawn acceptance is in force again if the withdrawal was the line that was lost.
+A line that was *changed* cannot be accepted this way.
 
 **What this does not prove:** who wrote it. There are no signatures and no keys
 here, so anyone who can write the whole evidence root can rebuild a consistent

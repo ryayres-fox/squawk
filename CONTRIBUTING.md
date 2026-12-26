@@ -89,7 +89,8 @@ fails:
   source first.
 - **A code security scan** (CodeQL) of the package, the tests and the workflows. It
   fails on any finding that is not in `dev/codeql-accepted.json`. Fix the finding.
-  If it is harmless, add an entry with the rule, the file, how many, and why.
+  If it is harmless, add an entry with the rule, the file, the line of code, and why.
+  It also fails on a file that CodeQL could not read.
 
 A release runs the checks in `ci.yml` again on the tagged commit before it builds.
 

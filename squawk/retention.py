@@ -123,6 +123,17 @@ def protections(root: str) -> Dict[str, List[Tuple[str, str]]]:
     for man in newest.values():
         add(man["run_id"], "newest run of its target", "both")
 
+    # Where a target's newest run did not get an answer from a scanner, what is
+    # open on it is what the last run that did get one found. Without that run
+    # the findings are gone, and come back as new with a new deadline.
+    answered: Set[Tuple[str, str]] = set()
+    for man in runs:
+        for tool in man.get("_ok_tools", set()):
+            if (target_key(man), tool) not in answered:
+                answered.add((target_key(man), tool))
+                if newest[target_key(man)] is not man:
+                    add(man["run_id"], LAST_ANSWER, "drop")
+
     for ev in load_decisions(root):
         rid = str(ev.get("run_id", ""))
         if rid:
@@ -145,7 +156,9 @@ def protections(root: str) -> Dict[str, List[Tuple[str, str]]]:
     return out
 
 
-#: Why a run past the drop age is kept: a deadline is counted from it.
+#: Why a run past the drop age is kept: what is open is read from it.
+LAST_ANSWER = "the last run in which a scanner answered for its target"
+#: And: a deadline is counted from it.
 FIRST_REPORT = "the first run to report a finding that a later run still holds"
 
 
@@ -324,6 +337,7 @@ __all__ = [
     'DEFAULT_DROP_DAYS',
     'DEFAULT_TRIM_DAYS',
     'FIRST_REPORT',
+    'LAST_ANSWER',
     'apply_prune',
     'human_bytes',
     'plan_prune',

@@ -549,11 +549,11 @@ class TestACloudReadIsBoundedAndSaysSo:
         finds = squawk.NORMALIZERS["awscli"](raw, "")
         status, detail, cov = squawk.engine._apply_coverage(
             "awscli", raw, finds, "ok", "%d finding(s)" % len(finds))
-        assert status == "ok"
+        assert status == "gap", "the rest of the account was not looked at"
         assert "a FLOOR, not a total" in detail, detail
         assert "cloud_max_findings" in detail
         # and on the page beside the number, not only in the CLI
-        man = {"ledger": [{"tool": "awscli", "mode": "securityhub", "status": "ok",
+        man = {"ledger": [{"tool": "awscli", "mode": "securityhub", "status": status,
                            "detail": detail, "evidence": "raw/x.json",
                            "coverage": {"examined": cov.examined, "unit": cov.unit,
                                         "skipped": cov.skipped, "errors": cov.errors,

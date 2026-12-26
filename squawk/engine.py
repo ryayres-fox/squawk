@@ -65,6 +65,7 @@ from squawk.evidence import (
     write_digest,
     write_json,
 )
+from squawk.probes import target_silent
 from squawk.proc import (
     STOP_REQUESTED,
     TIMED_OUT,
@@ -241,7 +242,8 @@ def stage_rows(service: Service, target: str, base: str, profile: Profile) -> Li
     for key in service.stages:
         spec = STAGES[key]
         if spec.internal is not None:
-            rows.append({"stage": key, "tool": spec.tool, "internal": True})
+            rows.append({"stage": key, "tool": spec.tool, "internal": True,
+                         "knobs": STAGE_KNOBS.get(key, ())})
             continue
         ctx.raw_path = os.path.join("<run>", "raw", "%s.json" % key)
         try:
@@ -354,7 +356,10 @@ def _apply_coverage(tool: str, out: str, findings: list, status: str,
     `handed` is the same idea one step earlier: the files the stage's builder
     found and put on the command line, for a scanner whose report lists only
     what it flagged (hadolint). The tool's own count still wins when it has
-    one. `target` is the run's, for a reader that names what lies outside it."""
+    one. `target` is the run's, for a reader that names what lies outside it.
+
+    A count the tool itself calls a floor is a gap too, however many findings
+    it holds: what lies past the cut was not looked at (`Coverage.floor`)."""
     cov = stage_coverage(tool, out, stdout, stderr, target)
     if cov.examined is None and handed is not None:
         cov = handed
@@ -391,6 +396,8 @@ def _apply_coverage(tool: str, out: str, findings: list, status: str,
     if notes and status in ("ok", "gap"):
         detail = "%s (%s)" % (detail, ", ".join(notes))
         LOG.info("COVERAGE %s %s", tool, ", ".join(notes))
+    if cov.floor and status == "ok":
+        status = "gap"
     return (status, detail, cov)
 
 
@@ -557,6 +564,44 @@ def _run_one_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
         LOG.warning("GAP %s %s", spec.tool, detail)
     return StageResult(spec.tool, spec.mode, status, detail, rel_raw, kept,
                        excluded, cov, ran, document_ok)
+
+
+#: How often, and how far apart in seconds, a target that has just been scanned
+#: is asked again before it is called gone: a scan can leave an app busy.
+_ASK_AGAIN = (3, 2.0)
+
+
+def _run_watched_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
+                       base: str, run_dir: str,
+                       progress: Optional[Callable[[dict], None]] = None) -> StageResult:
+    """One stage, and whether its web target was still there at the end of it.
+
+    A scanner whose target goes away partway often ends as if it had finished:
+    nuclei, ZAP and Schemathesis each did, with exit code 0 or 1 and a normal
+    report (2026-12-26). The findings it did not get to were then read as
+    fixed. A target that has answered nothing in this run is not judged here: a
+    scan of a host with no web app is an ordinary scan. One that answered an
+    earlier stage and is gone when this one starts is."""
+    if ctx.scope == "url" and not ctx.target_answered:
+        ctx.target_answered = not target_silent(ctx.target)
+    res = _run_one_stage(spec, ctx, raw_file, base, run_dir, progress=progress)
+    if not ctx.target_answered or res.status == "skipped":
+        return res
+    tries, pause = _ASK_AGAIN
+    why = target_silent(ctx.target)
+    for _ in range(tries - 1):
+        if not why:
+            return res
+        time.sleep(pause)
+        why = target_silent(ctx.target)
+    if not why:
+        return res
+    LOG.warning("GAP %s the target stopped answering during the stage: %s", spec.tool, why)
+    return res._replace(
+        status="gap" if res.status == "ok" else res.status,
+        detail="%s  ·  the target stopped answering before this stage ended (%s), so a "
+               "finding missing here was not fixed" % (res.detail, why),
+        ran=dict(res.ran or {}, target_gone=why))
 
 
 def _announce_budget(spec: StageSpec, ran: dict,
@@ -821,12 +866,22 @@ def _note_what_changes_the_scan(spec: StageSpec, cmd: List[str], ran: dict,
         ran["tree_config"] = in_tree
         LOG.warning("%s obeys files in the target, which can hide findings: %s",
                     spec.tool, ", ".join(in_tree))
+    if spec.tool == "gitleaks" and "--no-git" not in cmd and _is_shallow(target):
+        ran["shallow"] = True
     aside = env_set_aside(cmd)
     if aside:
         ran["env_set_aside"] = aside
         LOG.warning("%s runs without %s from the environment, which can change what "
                     "it reports unsaid; the profile's extra_args can set it",
                     spec.tool, ", ".join(aside))
+
+
+def _is_shallow(repo: str) -> bool:
+    """Whether `repo` is a clone whose history was cut, as `git clone --depth`
+    and most CI checkouts make. gitleaks reads what is there and calls it whole."""
+    code, out, _err = run_cmd(["git", "-C", repo, "rev-parse", "--is-shallow-repository"],
+                              None, 10)
+    return code == 0 and out.strip() == "true"
 
 
 def _keep_stderr(err: str, cmd: List[str], raw_file: str, run_dir: str,
@@ -1119,6 +1174,9 @@ def _with_unread(status: str, detail: str, ran: dict, tool: str) -> Tuple[str, s
     if left_out:
         notes.append("%d %s past the first %d were not scanned"
                      % (left_out["files"], left_out["unit"], HANDED_LIMIT))
+    if ran.get("shallow"):
+        notes.append("this clone is shallow, so the older history was not scanned: run "
+                     "`git fetch --unshallow` in it and scan again")
     unparsed = [f for f in ran.get("unparsed") or [] if f not in unread]
     alarming = [f for f in unparsed if writable(f) not in (ran.get("accepted") or {})]
     if unparsed and not notes and status == "ok":
@@ -1277,7 +1335,8 @@ def _execute_service_inner(service: Service, target: str, evidence_root: str,
             progress({"phase": "start", "i": idx, "n": total,
                       "tool": spec.tool, "mode": spec.mode})
 
-        res = writable(_run_one_stage(spec, ctx, raw_file, base, run_dir, progress=progress))
+        res = writable(_run_watched_stage(spec, ctx, raw_file, base, run_dir,
+                                          progress=progress))
         results.append(res)
         ledger_rows.append("%s\t%s\t%s\t%s\t%s" % (
             res.tool, res.mode, res.status, res.detail, res.raw_file or "-"))

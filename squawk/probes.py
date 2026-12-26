@@ -175,6 +175,34 @@ def _first_of(resp: Any) -> str:
     return raw.decode("latin-1", "replace")
 
 
+#: What a proxy or an ingress answers when the app behind it is gone. Its port
+#: stays open, so a connection alone would call the app up.
+_NOBODY_HOME = (502, 503, 504)
+
+
+def target_silent(url: str, timeout: float = 5.0) -> str:
+    """Why the app at `url` does not answer, in a few words; "" when it does.
+
+    Any answer in HTTP counts as one, a 404 or a login page too, except the
+    three a proxy gives in place of an app it cannot reach."""
+    url = url if "://" in url else "http://" + url
+    if not _web_url(url):
+        return "not a web address"
+    req = urllib.request.Request(url, headers={"User-Agent": "Squawk"})
+    try:
+        _target_opener().open(req, timeout=timeout).close()
+    except urllib.error.HTTPError as exc:
+        return "it answers %d" % exc.code if exc.code in _NOBODY_HOME else ""
+    except http.client.RemoteDisconnected:
+        return "it closed the connection without an answer"
+    except http.client.HTTPException:
+        return ""                # something answered, not in HTTP
+    except (OSError, ValueError) as exc:
+        reason = getattr(exc, "reason", exc)
+        return str(getattr(reason, "strerror", None) or reason or "no answer")[:120]
+    return ""
+
+
 def _http_probe(url: str, timeout: float = 4.0) -> Optional[dict]:
     """One GET for recon: status, Server, title and a fingerprint of the page,
     or None when nothing answered in HTTP. A redirect is followed on the same
@@ -2004,6 +2032,24 @@ REGIONAL_SERVICES = (
 )
 
 
+def _recording(trails: List[dict], timeout: int) -> Tuple[List[dict], List[str]]:
+    """(the trails that are recording, why the rest could not be asked). A trail
+    that somebody stopped is still listed, and nothing in the list says so."""
+    on, unread = [], []
+    for trail in trails:
+        argv = ["cloudtrail", "get-trail-status",
+                "--name", str(trail.get("TrailARN") or trail.get("Name") or "")]
+        if trail.get("HomeRegion"):
+            argv += ["--region", str(trail["HomeRegion"])]
+        status, why = _aws_json(argv, timeout)
+        logging = (status or {}).get("IsLogging")
+        if logging is True:
+            on.append(trail)
+        elif logging is not False:
+            unread.append(why or "the answer did not say")
+    return on, unread
+
+
 def _cloudtrail(timeout: int) -> dict:
     """A trail is account-wide when it is multi-region, so this is asked once."""
     data, why = _aws_json(["cloudtrail", "describe-trails"], timeout)
@@ -2013,13 +2059,26 @@ def _cloudtrail(timeout: int) -> dict:
     multi = [t for t in trails if t.get("IsMultiRegionTrail")]
     if not trails:
         return {"state": OFF, "detail": "no trail — API calls are not recorded"}
-    validated = [t for t in multi if t.get("LogFileValidationEnabled")]
-    if not multi:
-        return {"state": PARTIAL,
-                "detail": "%d trail(s), none multi-region" % len(trails)}
-    return {"state": ON,
-            "detail": "%d multi-region trail(s), %d with log file validation"
-                      % (len(multi), len(validated))}
+    on, unread = _recording(trails, timeout)
+    if any(t in multi for t in on):
+        recording = [t for t in on if t in multi]
+        validated = [t for t in recording if t.get("LogFileValidationEnabled")]
+        rest = len(multi) - len(recording)
+        return {"state": ON,
+                "detail": "%d multi-region trail(s) recording, %d with log file "
+                          "validation%s" % (len(recording), len(validated),
+                                            ", %d not" % rest if rest else "")}
+    if unread:
+        return {"state": UNKNOWN,
+                "detail": "%d trail(s), and whether they are recording could not be "
+                          "read: %s" % (len(trails), unread[0])}
+    if not on:
+        return {"state": OFF, "detail": "%d trail(s), all stopped — API calls are "
+                                        "not recorded" % len(trails)}
+    return {"state": PARTIAL,
+            "detail": "%d trail(s) recording, none multi-region%s"
+                      % (len(on), ", and %d multi-region stopped" % len(multi)
+                         if multi else "")}
 
 
 def _root_account(timeout: int) -> dict:
@@ -2589,7 +2648,8 @@ def _principal_values(principal: object) -> List[Tuple[str, str]]:
 # policy, printed with confidence.
 #
 # `...IfExists` is a suffix on any of them and changes when the test applies,
-# not what it means, so it is stripped before the comparison.
+# not what it means, so it is stripped before the comparison. When it applies
+# is `_passes_without_the_key`'s question.
 NEGATING_OPERATORS = frozenset({
     "stringnotequals", "stringnotequalsignorecase", "stringnotlike",
     "arnnotequals", "arnnotlike", "numericnotequals", "datenotequals",
@@ -2622,6 +2682,18 @@ def _operator_sense(operator: str) -> str:
     return "affirms"
 
 
+def _passes_without_the_key(operator: str) -> bool:
+    """Whether the operator is true for a request that does not carry the key.
+
+    AWS: with `...IfExists`, "if the key is not present, evaluate the condition
+    element as true"; and `ForAllValues` "also returns true if there are no
+    context keys in the request" (IAM User Guide, read 2026-12-26). A `*`
+    limited to an organization that way lets in every account that is in no
+    organization, and it read as limited to that one (fixed 2026-12-26)."""
+    low = str(operator).lower()
+    return low.endswith("ifexists") or low.startswith("forallvalues:")
+
+
 def _condition_values(value: object) -> List[str]:
     """A condition value as the strings IAM compares it as.
 
@@ -2650,16 +2722,21 @@ def _condition_map(condition: object) -> Dict[str, List[Tuple[str, List[str]]]]:
     """Every condition key, lowercased, with the operators applied to it.
 
     The shape `_condition_keys` throws away. A reader that decides who a
-    statement admits has to know whether the operator said "is" or "is not"."""
+    statement admits has to know whether the operator said "is" or "is not", or
+    "optional": "is, when the request says at all". A `Null: false` on the same
+    key requires it, which turns that one back into "is"."""
     out: Dict[str, List[Tuple[str, List[str]]]] = {}
     if not isinstance(condition, dict):
         return out
-    for operator, block in condition.items():
-        if not isinstance(block, dict):
-            continue
+    blocks = [(str(op), block) for op, block in condition.items() if isinstance(block, dict)]
+    required = {str(key).lower() for op, block in blocks if op.lower() == "null"
+                for key, value in block.items() if _condition_values(value) == ["false"]}
+    for operator, block in blocks:
         for key, value in block.items():
-            out.setdefault(str(key).lower(), []).append(
-                (_operator_sense(operator), _condition_values(value)))
+            low, sense = str(key).lower(), _operator_sense(operator)
+            if sense == "affirms" and low not in required and _passes_without_the_key(operator):
+                sense = "optional"
+            out.setdefault(low, []).append((sense, _condition_values(value)))
     return out
 
 
@@ -2694,6 +2771,38 @@ def _mask_account_ids(value: str) -> str:
     Trust policies name other accounts, and an account id is an identifier this
     tool does not print (PRODUCT rule 6)."""
     return _ACCOUNT_IN_ARN.sub(lambda m: mask_account(m.group(0)), value)
+
+
+def _any_principal(scope: str, who: str, conditions: Dict[str, List[str]]) -> Dict[str, str]:
+    """The reach of a `*` in a trust policy, and why, from what
+    `_who_a_condition_names` says of its condition.
+
+    Only a condition that names WHO narrows a `*` principal. The common false
+    friend is `sts:ExternalId`: a shared string against the confused deputy, not
+    an identity, so a role trusting `*` with nothing but an ExternalId is
+    assumable by anyone who learns it. `aws:SourceArn` is the other -- it names
+    the resource that called, which sts:AssumeRole does not populate for an
+    `AWS: "*"` principal. Both used to read as narrowings because the check was
+    `bool(conditions)`."""
+    if scope == "optional":
+        return {"reach": "anyone", "why": "ANY AWS principal — %s" % who}
+    if scope == "inverted":
+        # The policy names who is kept OUT. A role every account on AWS except
+        # this one can assume was filed as internal.
+        return {"reach": "anyone",
+                "why": "ANY AWS principal — the condition admits %s, which is wider "
+                       "than the `*` it sits beside, not narrower" % who}
+    if scope in ("internal", "organization", "external", "unsettled"):
+        # `organization` is its own answer. Collapsing it into `external` filed a
+        # `*` narrowed to aws:PrincipalOrgID as a role outside the account, while
+        # the identical condition on an SNS topic was read as "the answer to who"
+        # and produced nothing -- the scale disagreeing with itself.
+        return {"reach": scope, "why": "any principal, narrowed to %s" % who}
+    if conditions:
+        return {"reach": "anyone",
+                "why": "ANY AWS principal — the condition on %s narrows something "
+                       "other than who" % ", ".join(sorted(conditions))}
+    return {"reach": "anyone", "why": "ANY AWS principal, with no condition narrowing it"}
 
 
 def who_can_assume(doc: object, account: str,
@@ -2732,16 +2841,7 @@ def who_can_assume(doc: object, account: str,
         # that keeps a few repositories out and admits every other one -- read
         # as a pin to the organization it named.
         negated = frozenset(k for k, c in clauses.items() if _is_negated(c))
-        scope, who = _who_a_condition_names(st.get("Condition"), account, org)
-        # Only a condition that names WHO narrows a `*` principal. The common
-        # false friend is `sts:ExternalId`: a shared string against the confused
-        # deputy, not an identity, so a role trusting `*` with nothing but an
-        # ExternalId is assumable by anyone who learns it. `aws:SourceArn` is
-        # the other -- it names the resource that called, which sts:AssumeRole
-        # does not populate for an `AWS: "*"` principal. Both used to read as
-        # narrowings because the check was `bool(conditions)`.
-        names_who = scope in ("internal", "organization", "external",
-                              "unsettled")
+        scope, who = _who_a_condition_names(st.get("Condition"), account, org, signed=True)
         excluded = _principal_values(st.get("NotPrincipal"))
         if excluded:
             # An allow on NotPrincipal admits every principal it does not name,
@@ -2763,36 +2863,7 @@ def who_can_assume(doc: object, account: str,
                                             negated))
                 continue
             if value == "*":
-                if scope == "inverted":
-                    # The policy names who is kept OUT. A role every account on
-                    # AWS except this one can assume was filed as internal
-                    #.
-                    out.append({"kind": "aws", "who": "*", "reach": "anyone",
-                                "why": "ANY AWS principal — the condition "
-                                       "admits %s, which is wider than the "
-                                       "`*` it sits beside, not narrower"
-                                       % who})
-                elif names_who:
-                    # `organization` is its own answer. Collapsing it into
-                    # `external` filed a `*` narrowed to aws:PrincipalOrgID as
-                    # a role outside the account, while the identical condition
-                    # on an SNS topic was read as "the answer to who" and
-                    # produced nothing -- the scale disagreeing with itself
-                    #.
-                    out.append({"kind": "aws", "who": "*",
-                                "reach": scope if scope in
-                                ("internal", "organization", "unsettled")
-                                else "external",
-                                "why": "any principal, narrowed to %s" % who})
-                elif conditions:
-                    out.append({"kind": "aws", "who": "*", "reach": "anyone",
-                                "why": "ANY AWS principal — the condition on %s "
-                                       "narrows something other than who"
-                                       % ", ".join(sorted(conditions))})
-                else:
-                    out.append({"kind": "aws", "who": "*", "reach": "anyone",
-                                "why": "ANY AWS principal, with no condition "
-                                       "narrowing it"})
+                out.append(dict(_any_principal(scope, who, conditions), kind="aws", who="*"))
                 continue
             found = _ACCOUNT_IN_ARN.search(value)
             other = found.group(0) if found else ""
@@ -3323,10 +3394,13 @@ def _lambda_functions(region: str, limit: int,
     return rows, bool(data.get("NextToken") or data.get("NextMarker")), ""
 
 
-def _function_url(region: str, name: str, timeout: int) -> Optional[dict]:
-    """A function's URL configuration, or None when it has none: an empty
-    list, or AWS's ResourceNotFoundException for a function gone since it was
-    listed. Any other failure is a URL whose auth is unknown.
+def _function_urls(region: str, name: str, timeout: int) -> List[dict]:
+    """A function's URL configurations. None of them means an empty list from
+    AWS, or its ResourceNotFoundException for a function gone since it was
+    listed. Any other failure is one URL whose auth is unknown.
+
+    A function can have a URL of its own and one more for each alias, each with
+    its own auth. `qualifier` is the alias, or "" for the function's own.
 
     The test is AWS's error code, not the words "not found". Those are also
     what an endpoint says about a call it does not implement -- an emulator's
@@ -3336,16 +3410,18 @@ def _function_url(region: str, name: str, timeout: int) -> Optional[dict]:
                            "--function-name", name, "--region", region], timeout)
     if data is None:
         if "resourcenotfound" in why.lower():
-            return None
-        return {"auth": "unknown", "url": "", "why": why, "cors": []}
-    configs = _rows(data.get("FunctionUrlConfigs"))
-    if not configs:
-        return None
-    conf = configs[0]
-    cors = (conf.get("Cors") or {}).get("AllowOrigins") or []
-    return {"auth": str(conf.get("AuthType", "")),
-            "url": str(conf.get("FunctionUrl", "")), "why": "",
-            "cors": [str(c) for c in cors if isinstance(c, str)]}
+            return []
+        return [{"auth": "unknown", "url": "", "why": why, "cors": [], "qualifier": ""}]
+    out = []
+    for conf in _rows(data.get("FunctionUrlConfigs")):
+        cors = (conf.get("Cors") or {}).get("AllowOrigins") or []
+        # arn:aws:lambda:REGION:ACCOUNT:function:NAME, then :ALIAS if there is one
+        arn = str(conf.get("FunctionArn") or "").split(":")
+        out.append({"auth": str(conf.get("AuthType", "")),
+                    "url": str(conf.get("FunctionUrl", "")), "why": "",
+                    "cors": [str(c) for c in cors if isinstance(c, str)],
+                    "qualifier": arn[7] if len(arn) > 7 else ""})
+    return out
 
 
 def _load_balancers(region: str, timeout: int) -> Tuple[List[dict], List[str]]:
@@ -3423,10 +3499,9 @@ def aws_edge(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
                 lambda_bad.append("function URLs in %s (%s)"
                                   % (region, BUDGET_MARK))
                 break
-            conf = _function_url(region, fn["name"], call_timeout)
-            if conf:
+            for conf in _function_urls(region, fn["name"], call_timeout):
                 urls.append(dict(fn, **conf))
-                # "No URL" is an answer, and `_function_url` tells it from a
+                # "No URL" is an answer, and `_function_urls` tells it from a
                 # failure by AWS's error code. A refusal lands here with
                 # auth "unknown" — a URL whose authentication nobody could
                 # read, which is exactly the row that must not sit under a
@@ -4674,44 +4749,36 @@ def _outside_account(other: str, org: "Optional[dict]",
     return "external", words
 
 
-def _who_a_condition_names(conditions: object, account: str,
-                           org: "Optional[dict]" = None) -> Tuple[str, str]:
-    """Who a condition admits, as (scope, words), or ("", "") for no one.
+def _names_one_source(arn: str) -> bool:
+    """Whether an `aws:SourceArn` value names whose resource may call.
 
-    `scope` is what the caller acts on: "internal" and "organization" are not
-    findings, "service" is an integration, "external" names an account that is
-    not this one, "unsettled" names an account that may or may not be in this
-    organization because the member list was refused, "inverted" is a
-    condition that names who is kept OUT and so admits everyone else, and ""
-    means the condition does not name a principal at all -- an address range,
-    a TLS flag, a referer -- so the `*` still stands.
+    An ARN whose account is a wildcard matches that resource in anybody's
+    account. An S3 bucket's ARN has no account, and its name is unique, so the
+    whole name says whose it is and part of one does not."""
+    # A policy variable has a colon of its own: `${aws:PrincipalAccount}`.
+    parts = re.sub(r"\$\{[^}]*\}", "${}", arn).split(":", 5)
+    if len(parts) < 6 or parts[0] != "arn":
+        return False
+    account, resource = parts[4], parts[5]
+    if account.isdigit() or _is_policy_variable(account):
+        return True
+    if parts[2] == "s3":
+        return _pins([resource.split("/")[0]])
+    return not account and _pins([resource])
 
-    Takes the raw Condition block. It used to take the flattened key/value map,
-    which had already thrown the operator away -- and the operator is half the
-    sentence.
 
-    `org` is the organization stage's reading -- {"id", "management",
-    "accounts", "accounts_listed", "standalone"} -- or None when that stage
-    did not run. It used to take only the id, so a standalone account, whose
-    reading has no id, was indistinguishable from an account whose
-    organization could not be read.
-    """
-    clauses = (conditions if isinstance(conditions, dict)
-               and any(isinstance(v, list) for v in conditions.values())
-               else None)
-    by_key = clauses or _condition_map(conditions)
-    org = org if isinstance(org, dict) else None
+#: The keys AWS puts on every request, and those it puts on every signed one. A
+#: test that passes without the key is no way round one that is always there.
+_ALWAYS_SENT = ("aws:principalaccount",)
+_SENT_WHEN_SIGNED = (*_ALWAYS_SENT, PRINCIPAL_ARN_KEY)
+
+
+def _which_organization(by_key: Dict[str, List[Tuple[str, List[str]]]],
+                        org: "Optional[dict]") -> Optional[Tuple[str, str]]:
+    """Whose organization an affirming test on an organization key names, as
+    (scope, words), or None when none of them names one."""
     org_id = str(org.get("id") or "") if org else ""
     standalone = bool(org and org.get("standalone"))
-
-    # A negated test on a key that names WHO is the policy saying "everybody
-    # except these", which is wider than the bare `*` it sits beside, not
-    # narrower. It is reported before any affirming clause, because one
-    # negation is enough to admit the world.
-    for key in tuple(ORG_KEYS) + tuple(ACCOUNT_KEYS) + (PRINCIPAL_ARN_KEY,):
-        if _is_negated(by_key.get(key)):
-            return "inverted", ("everyone the %s condition does NOT match" % key)
-
     for key in ORG_KEYS:
         affirmed = _affirmed(by_key.get(key))
         if not affirmed:
@@ -4726,6 +4793,8 @@ def _who_a_condition_names(conditions: object, account: str,
         values = [v for v in affirmed if v.startswith("o-")]
         if not values:
             continue
+        if not _pins([v.split("/")[0] for v in values]):
+            return "external", "principals in any organization the pattern matches"
         # WHICH organization. A queue narrowed to somebody else's org id read
         # as "principals in this organization" and produced nothing, because
         # the reader never knew which one this account belongs to -- and the
@@ -4754,6 +4823,57 @@ def _who_a_condition_names(conditions: object, account: str,
             return "organization", "principals in this organization"
         return "external", ("principals in a DIFFERENT organization from the "
                             "one this account belongs to")
+    return None
+
+
+def _who_a_condition_names(conditions: object, account: str,
+                           org: "Optional[dict]" = None,
+                           signed: bool = False) -> Tuple[str, str]:
+    """Who a condition admits, as (scope, words), or ("", "") for no one.
+
+    `scope` is what the caller acts on: "internal" and "organization" are not
+    findings, "service" is an integration, "external" names an account that is
+    not this one, "unsettled" names an account that may or may not be in this
+    organization because the member list was refused, "inverted" is a
+    condition that names who is kept OUT and so admits everyone else,
+    "optional" is one that names who and lets in a request that does not say,
+    and "" means the condition does not name a principal at all -- an address
+    range, a TLS flag, a referer -- so the `*` still stands.
+
+    Takes the raw Condition block. It used to take the flattened key/value map,
+    which had already thrown the operator away -- and the operator is half the
+    sentence.
+
+    `org` is the organization stage's reading -- {"id", "management",
+    "accounts", "accounts_listed", "standalone"} -- or None when that stage
+    did not run. It used to take only the id, so a standalone account, whose
+    reading has no id, was indistinguishable from an account whose
+    organization could not be read.
+
+    `signed` is for a call that only a signed request can make, as
+    sts:AssumeRole is.
+    """
+    clauses = (conditions if isinstance(conditions, dict)
+               and any(isinstance(v, list) for v in conditions.values())
+               else None)
+    by_key = dict(clauses or _condition_map(conditions))
+    for key in _SENT_WHEN_SIGNED if signed else _ALWAYS_SENT:
+        if key in by_key:
+            by_key[key] = [("affirms" if sense == "optional" else sense, values)
+                           for sense, values in by_key[key]]
+    org = org if isinstance(org, dict) else None
+
+    # A negated test on a key that names WHO is the policy saying "everybody
+    # except these", which is wider than the bare `*` it sits beside, not
+    # narrower. It is reported before any affirming clause, because one
+    # negation is enough to admit the world.
+    for key in tuple(ORG_KEYS) + tuple(ACCOUNT_KEYS) + (PRINCIPAL_ARN_KEY,):
+        if _is_negated(by_key.get(key)):
+            return "inverted", ("everyone the %s condition does NOT match" % key)
+
+    named = _which_organization(by_key, org)
+    if named:
+        return named
 
     for key in ACCOUNT_KEYS:
         values = _affirmed(by_key.get(key))
@@ -4795,9 +4915,13 @@ def _who_a_condition_names(conditions: object, account: str,
             return "internal", "named principals"
 
     sources = _affirmed(by_key.get(SOURCE_ARN_KEY))
-    if sources and all(v.startswith("arn:") for v in sources):
+    if sources and all(map(_names_one_source, sources)):
         return "service", "one named AWS resource"
 
+    for key in (*ORG_KEYS, *ACCOUNT_KEYS, PRINCIPAL_ARN_KEY, SOURCE_ARN_KEY):
+        if any(sense == "optional" for sense, _values in by_key.get(key) or []):
+            return "optional", ("the condition on %s also passes for a request that does "
+                                "not carry it" % key)
     return "", ""
 
 # A `*` that something narrowed, but not to anyone this account can name: the
@@ -4898,6 +5022,8 @@ def _public_policy_reasons(doc: object, label: str, account: str = "",
             out.append("%s allows ANY principal except those the condition "
                        "names — %s — which is wider than an unconditional `*`, "
                        "not narrower" % (label, who))
+        elif scope == "optional":
+            out.append("%s allows ANY principal — %s" % (label, who))
         elif scope == "external":
             out.append("%s allows %s, which is not this one" % (label, who))
         elif conditions:
@@ -4974,7 +5100,9 @@ def _ecs_services(region: str, timeout: int, deadline: float,
         truncated = truncated or len(all_services) > limit
         arns = all_services[:limit]
         for chunk in [arns[i:i + 10] for i in range(0, len(arns), 10)]:
-            if not chunk or time.monotonic() >= deadline:
+            if time.monotonic() >= deadline:
+                unreadable.append("ECS services in cluster %s in %s (the budget ran out)"
+                                  % (str(arn).rsplit("/", 1)[-1], region))
                 break
             got, why = _aws_json(["ecs", "describe-services", "--cluster",
                                   str(arn), "--services", *chunk,
@@ -6211,6 +6339,7 @@ __all__ = [
     'self_audit',
     'self_audit_checks',
     'skill_audit',
+    'target_silent',
     'webauth_probe',
     'who_can_assume',
     'widest_reach',

@@ -125,19 +125,25 @@ class TestTheSbomSaysWhatIsInTheRelease:
         assert capsys.readouterr().out == ""
 
 
-def _sarif(folder, language, results=(), read=1, finished=True):
-    """One result file, in the shape CodeQL 2.27 writes."""
+def _sarif(folder, language, results=(), read=1, finished=True, broken=()):
+    """One result file, in the shape CodeQL 2.27 writes. It lists a file with a
+    syntax error as read, and says beside that what went wrong with it."""
     notes = [{"descriptor": {"id": language + "/diagnostics/successfully-extracted-files"}}] * read
     notes.append({"descriptor": {"id": "py/baseline/expected-extracted-files"}})
+    notes += [{"descriptor": {"id": language + "/diagnostics/" + kind},
+               "message": {"text": "Extraction failed in /x/%s with error Syntax Error" % name},
+               "locations": [{"physicalLocation": {"artifactLocation": {"uri": name}}}]}
+              for kind, name in broken]
     (folder / (language + ".sarif")).write_text(json.dumps({"runs": [{
         "invocations": [{"executionSuccessful": finished,
                          "toolExecutionNotifications": notes}],
         "results": [{"ruleId": rule, "locations": [{"physicalLocation": {
-            "artifactLocation": {"uri": name}, "region": {"startLine": 3}}}]}
-            for rule, name in results]}]}))
+            "artifactLocation": {"uri": name}, "region": {"startLine": line}}}]}
+            for rule, name, line in results]}]}))
 
 
-ENTRY = {"rule": "py/redos", "file": "a.py", "count": 1, "why": "read, and harmless"}
+ENTRY = {"rule": "py/redos", "file": "a.py", "lines": ["risky(x)"], "why": "read, and harmless"}
+REDOS = ("py/redos", "a.py", 3)
 
 
 class TestACodeScanPassesOnlyWhenItRanAndFoundNothingNew:
@@ -151,7 +157,10 @@ class TestACodeScanPassesOnlyWhenItRanAndFoundNothingNew:
                            **(how if language == "py" else {}))
             path = tmp_path / "accepted.json"
             path.write_text(json.dumps(list(accepted)))
+            for name in ("a.py", "b.py"):
+                (tmp_path / name).write_text("import x\n\n    risky(x)\nother(x)\n    risky(x)\n")
             monkeypatch.setattr(gate, "ACCEPTED", path)
+            monkeypatch.setattr(gate, "TREE", tmp_path)
             code = gate.main([str(tmp_path)])
             both = capsys.readouterr()
             return code, both.out + both.err
@@ -161,17 +170,38 @@ class TestACodeScanPassesOnlyWhenItRanAndFoundNothingNew:
         assert judge() == (0, "\n0 findings, all of them accepted\n")
 
     def test_a_finding_fails_and_is_named(self, judge):
-        code, said = judge(py=[("py/redos", "a.py")])
+        code, said = judge(py=[REDOS])
         assert code == 1
-        assert "py/redos a.py:3" in said and "1 found, 0 accepted" in said
+        assert "py/redos a.py:3" in said and "1 found, 0 accepted: risky(x)" in said
 
     def test_an_accepted_finding_passes(self, judge):
-        assert judge([ENTRY], py=[("py/redos", "a.py")])[0] == 0
+        assert judge([ENTRY], py=[REDOS])[0] == 0
+
+    def test_it_stays_accepted_when_its_line_number_moves(self, judge):
+        assert judge([ENTRY], py=[("py/redos", "a.py", 5)])[0] == 0
 
     @pytest.mark.parametrize("found", [
-        [("py/redos", "a.py")] * 2, [("py/redos", "b.py")], [("py/other", "a.py")]])
+        [REDOS] * 2, [("py/redos", "b.py", 3)], [("py/other", "a.py", 3)]])
     def test_an_acceptance_covers_one_rule_in_one_file_that_many_times(self, judge, found):
         assert judge([ENTRY], py=found)[0] == 1
+
+    def test_a_new_finding_does_not_take_the_place_of_an_accepted_one(self, judge):
+        """The list held a count for each rule and file. One finding fixed and
+        another added left the count right, and the new one passed as read."""
+        code, said = judge([ENTRY], py=[("py/redos", "a.py", 4)])
+        assert code == 1
+        assert "1 found, 0 accepted: other(x)" in said
+        assert "0 found, 1 accepted. Bring the entry up to date: risky(x)" in said
+
+    @pytest.mark.parametrize("kind", ["extraction-errors", "extraction-warnings"])
+    def test_a_file_codeql_could_not_read_fails(self, judge, kind):
+        """JavaScript's are errors and Python's are warnings."""
+        code, said = judge(broken=[(kind, "a.py")])
+        assert code == 1 and "a.py: CodeQL could not read this file" in said
+
+    def test_a_finding_in_a_file_that_is_not_here_fails(self, judge):
+        code, said = judge(py=[("py/redos", "gone.py", 1)])
+        assert code == 1 and "could not read the results" in said
 
     def test_an_acceptance_that_matches_nothing_fails(self, judge):
         """Left in the list, it would hide the next finding of that kind."""
@@ -179,10 +209,10 @@ class TestACodeScanPassesOnlyWhenItRanAndFoundNothingNew:
         assert code == 1 and "up to date" in said
 
     def test_an_acceptance_needs_a_reason(self, judge):
-        assert judge([dict(ENTRY, why=" ")], py=[("py/redos", "a.py")])[0] == 1
+        assert judge([dict(ENTRY, why=" ")], py=[REDOS])[0] == 1
 
     def test_the_same_place_is_not_accepted_twice(self, judge):
-        code, said = judge([ENTRY, ENTRY], py=[("py/redos", "a.py")])
+        code, said = judge([ENTRY, ENTRY], py=[REDOS])
         assert code == 1 and "twice" in said
 
     @pytest.mark.parametrize("language", gate.LANGUAGES)
@@ -208,6 +238,7 @@ class TestACodeScanPassesOnlyWhenItRanAndFoundNothingNew:
         entries = json.loads((ROOT / "dev/codeql-accepted.json").read_text(encoding="utf-8"))
         assert entries
         for entry in entries:
-            assert set(entry) == {"rule", "file", "count", "why"}, entry
-            assert entry["count"] > 0 and len(entry["why"].split()) > 5, entry
-            assert os.path.isfile(ROOT / entry["file"]), entry
+            assert set(entry) == {"rule", "file", "lines", "why"}, entry
+            assert entry["lines"] and len(entry["why"].split()) > 5, entry
+            code = (ROOT / entry["file"]).read_text(encoding="utf-8").split("\n")
+            assert set(entry["lines"]) <= {line.strip() for line in code}, entry

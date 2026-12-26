@@ -23,7 +23,7 @@ Where a decision looks arbitrary, one of four documents says why:
 [`CORRELATION-DESIGN.md`](docs/CORRELATION-DESIGN.md) for how findings are
 joined across layers.
 
-## Unreleased
+## 0.18.0 — 2026-12-26
 
 ### Before you upgrade
 
@@ -31,6 +31,14 @@ joined across layers.
   findings that were open for more than a year. A run it removed cannot come back,
   so a date that moved stays moved.
 - `prune` can keep more old runs than before, each without its raw output.
+- More runs are a gap, so `run --strict` can exit 3 where it exited 0. The ones to
+  expect: a shallow clone, as most CI checkouts make (fetch the whole history first);
+  an account with more than 100 buckets or 1,000 Security Hub findings (raise
+  `cloud_max_buckets` or `cloud_max_findings`); and an app that went down mid-scan.
+- A run with AWS's `ViewOnlyAccess` now says unknown for CloudTrail. That policy may
+  list trails and may not ask whether they are recording. `SecurityAudit` may do both.
+- `--update` can exit non-zero where it exited 0, when an older copy of a scanner comes
+  first on PATH. It names the copy to remove.
 - A `SQUAWK_WEBAUTH_CHECKS` with a name that is not a check now stops `authdast`.
 - Runs and reports you already have are not changed. If bandit found a password written
   over two lines, or one with a quote in it, its title there still shows some of it.
@@ -52,6 +60,50 @@ joined across layers.
 
 ### Fixed
 
+- **An app that goes down mid-scan no longer reads as a clean one.** nuclei,
+  ZAP and Schemathesis each ended with a normal report when the app they were scanning
+  died. The stage said `ok`, `--strict` passed, and open findings read as fixed. Squawk
+  now asks the target whether it still answers after each stage, and a 502, 503 or 504
+  from a proxy counts as no answer. It also reads each scanner's own word for having
+  stopped early. Either one makes the stage a gap.
+- **A cloud read that stopped at a limit is a gap.** A stage that ran out of time
+  before the last region, or met more items than its setting allows, said "a FLOOR, not
+  a total" and still read `ok`. With 100 newer buckets in the account, a public one was
+  no longer read, and its finding was closed. The line names the setting to raise.
+- **A shallow clone is a gap for gitleaks.** It reads the history that is there. In
+  a clone of depth 1, a secret that had been removed from the files but not from the
+  history was gone, and read as fixed. The line says to run `git fetch --unshallow`.
+- **`verify` keeps reporting a ledger that was cut short.** When the newest line of
+  the decisions, retention, checklist, watchlist or accepted-files record was removed,
+  the first `verify` said so and the next one passed. A withdrawn acceptance was then
+  in force again. It is now reported until the line is back. If it cannot come back,
+  `squawk verify --accept-lost --reason TEXT` records who accepted that and why, and
+  every later `verify` shows it.
+- **A policy condition that also passes when its key is missing is no limit.** `StringEqualsIfExists`
+  and `ForAllValues:` are true for a request that does not carry the key. AWS leaves
+  the organization key out for an account that is in no organization. A role or a queue
+  open to `*` behind such a test read as limited to your organization, and is open to
+  anyone. It is now reported that way, unless a `Null` test requires the key or the key
+  is one AWS always sends. An `aws:SourceArn` that matches any account's resource, such
+  as `arn:aws:s3:::*`, no longer counts as naming one.
+- **Every URL of a Lambda function is read.** A function can have one of its own
+  and one for each alias. Only the first was read, so an alias open to the internet was
+  not reported. The finding names it as `function:alias`.
+- **A CloudTrail trail that was stopped is not on.** The list of trails does not say
+  which of them are recording, so an account with every trail stopped read as covered.
+  Squawk now asks each trail, and says unknown when it may not.
+- **A profile that limits the cloud reads is shown.** With `cloud_inventory_budget = 2`
+  every cloud stage stopped early, and the run said that no value differed from the
+  built-in. The run, its page and `config show` now list each such setting.
+- **`prune` keeps the last run in which a scanner answered.** When a target's newest run
+  had failed and the one before it was past the drop age, `prune --apply` removed the
+  only record of what was open. The findings came back later as new, with a new deadline.
+- **`--update` checks the copy that a scan runs.** It put the pinned version in one
+  folder and printed `ok` while an older copy, earlier on PATH, went on doing every scan.
+  It now names that copy and counts the step as failed. It does not remove it.
+- **The CodeQL check holds each accepted finding to its line of code.** It compared a
+  count for each rule and file, so a new finding passed when an accepted one in the same
+  file was fixed. A file that CodeQL could not read now fails the check as well.
 - **A crafted file can no longer hang a scan.** The pattern that removes a password
   from a bandit title could take minutes on a string with many backslashes: 28 of
   them took 41 seconds, and each one more doubled it.

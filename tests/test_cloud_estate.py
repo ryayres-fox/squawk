@@ -2157,7 +2157,7 @@ class TestTheLostCommunicationsAlarmSaysWhatHappened:
         raised = next(r for r in squawk.squawk_check(root, man)
                       if r["code"] == "7600")
         detail = "\n".join(raised["detail"])
-        assert "cloudorg reported, with a read refused" in detail
+        assert "cloudorg reported, and did not see everything" in detail
         assert "cloudedge read nothing" in detail
         assert "cloudiam ran and did not finish" in detail
         assert "cloudstore did not run" in detail
