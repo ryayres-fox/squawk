@@ -10,7 +10,6 @@ import time
 import urllib.error
 import urllib.request
 import webbrowser
-from http.server import ThreadingHTTPServer
 from typing import List, Optional, Tuple
 
 from squawk.core import (
@@ -30,6 +29,7 @@ from squawk.core import (
 )
 from squawk.evidence import list_runs, record_aborted_run, record_aborted_runs
 from squawk.proc import STOP_REQUESTED, env, run_cmd, terminate_children
+from squawk.relay import LoopbackServer
 from squawk.runtime import (
     _alive,
     _drain_jobs,
@@ -406,7 +406,7 @@ def serve_web(args: argparse.Namespace) -> int:
         print("Squawk cannot start: %s" % why)
         LOG.error("server start refused: %s", why)
         return 1
-    httpd = ThreadingHTTPServer((host, port), make_handler(root, repo))
+    httpd = LoopbackServer((host, port), make_handler(root, repo))
     shown = "[::1]" if host == "::1" else host
     url = "http://%s:%d/" % (shown, port)
     LOG.info("server start: version=%s url=%s evidence=%s repo=%s pid=%d",

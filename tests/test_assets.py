@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from support import (
     _patch_all,
+    needs_path,
 )
 
 
@@ -420,6 +421,7 @@ class TestAsset:
         torn down bottom-up because `shutil.rmtree` would recurse on those
         versions too."""
         from squawk.stages import workflow_files_in
+        needs_path(tmp_path, len("/deep") + 1500 * len("/d") + len("/action.yml"))
         root = tmp_path / "deep"
         root.mkdir()
         cur = root

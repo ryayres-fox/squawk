@@ -22,11 +22,17 @@ import atexit
 import http.server
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import threading
 
 import pytest
+
+# Python's own test servers look their address up in DNS as they open. On a macOS
+# runner that took 28 seconds for each one on 127.0.0.2. The app's servers do not
+# look anything up, and tests/test_service.py holds them to that.
+socket.getfqdn = lambda name="": name
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
