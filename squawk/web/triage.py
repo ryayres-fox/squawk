@@ -4,7 +4,7 @@ from typing import Dict, List, Optional, Tuple
 
 from squawk.baselines import baseline_identity_set
 from squawk.core import SEVERITY_ORDER
-from squawk.decisions import current_decisions, summarize
+from squawk.decisions import current_decisions, decisions_to_repeat, summarize
 from squawk.evidence import list_runs, load_findings
 from squawk.markup import SEV_COLORS, SEV_MARKS, E, empty_state, script_json, static_text
 from squawk.scanners import rule_of
@@ -46,6 +46,21 @@ def _triage_payload(ordered: List[dict], cur: Dict[Tuple[str, str], dict]) -> st
          "evidence": _first_of(d["items"], ("evidence", "attack", "code")),
          "ref": _first_of(d["items"], ("reference", "url"))}
         for d in ordered])
+
+
+def _repeat_note(findings: List[dict], again: Dict[Tuple[str, str], dict]) -> str:
+    """Which findings an older decision no longer covers, and why, or ""."""
+    held = [ev for ev in (again.get((f["scanner"], f["identity"])) for f in findings) if ev]
+    if not held:
+        return ""
+    newest = max(held, key=lambda ev: str(ev.get("at", "")))
+    return (
+        "<div class='banner'><b>%d finding(s) here need deciding again.</b> Up to 0.18.0 "
+        "this page showed a cloud stage as one row, under the title of its first rule, and "
+        "one mark decided every rule in it. The newest such mark, <b>%s</b> by %s on %s, "
+        "does not count. It stays in the record.</div>"
+        % (len(held), E(str(newest.get("status", ""))), E(str(newest.get("who", ""))),
+           E(_fmt_run_time(str(newest.get("at", ""))))))
 
 
 def view_triage(root: str, run_id: Optional[str],
@@ -118,7 +133,8 @@ def view_triage(root: str, run_id: Optional[str],
         "hidden as <b>already filed</b>. <a href='#' id='showfiled'>Show them "
         "anyway</a>. <span class='muted'>A match means this exact identity was "
         "filed — not necessarily from this target.</span></div>" % filed_hidden
-        if filed_hidden else "")
+        if filed_hidden else "") + _repeat_note(
+            findings, decisions_to_repeat(root, man.get("target", "")))
 
     return (
         "<h1>Triage</h1>"

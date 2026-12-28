@@ -211,7 +211,7 @@ def _flags(set_cookie):
                         urllib.request.Request("https://app.example/"))
     assert len(jar) == 1
     return [f["detail"].split("missing ")[1]
-            for f in squawk.probes._check_session_cookie_flags({"A": {"jar": jar}}, {})]
+            for f in squawk.probes._check_session_cookie_flags({"A": {"jar": jar}}, {})[0]]
 
 
 class TestTheLoginChecks:

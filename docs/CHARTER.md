@@ -90,6 +90,25 @@ Including me, across sessions, which is the case these exist for.
   Rewriting one so a page groups better makes every existing finding look new
   and silently rewrites the history. Change the view, or the function the view
   groups by, and leave the key alone.
+- **An identity that is wrong is changed once, and old runs are read under the
+  new name.** Wrong means two findings share one, or one finding has several.
+  The rule goes in `identities.findings_today`, which works from what each run
+  recorded, and the run on disk is not touched (I17). `NAMES_SCHEMA` goes up, so
+  a run says which names it holds. A decision or a deadline must survive the
+  change, or read as undecided. It never covers something nobody decided on.
+- **A scanner that asks something new on every run cannot close a finding by
+  silence.** Its missing finding is tested by its own saved request (`replays`),
+  and stays open, with the reason, when that shows nothing. A tool that saves no
+  request to send again must say how else its findings close before it ships.
+- **The scanned code does not decide what is a finding.** Whoever wrote it wrote its
+  settings files and comments too. A scanner that obeys one is asked again without it
+  (`second_look`), and what it hid is reported and marked. A person closes it, with a
+  reason. A scanner whose settings can name code to run is never given the target's,
+  and neither is git (`git_view`): a repository's own config can name programs.
+- **An answer that shows nothing closes nothing.** An API that says it is busy, a
+  redirect to a login page or a check that was not set up leaves the finding open
+  (`replays`), with the reason.
+  A new scanner needs a way to be asked without the target's files before it ships.
 - **Nothing writes into a finished run without saying so, and the record
   lives outside the run.** A run directory is sealed and hashed the moment it
   finishes (I17). Anything that legitimately removes a file afterwards has to

@@ -9,6 +9,7 @@ from urllib.parse import urljoin, urlparse
 
 from squawk.core import (
     NO_COVERAGE,
+    SEVERITY_ORDER,
     Coverage,
     Finding,
     _rel,
@@ -17,6 +18,12 @@ from squawk.core import (
     as_text,
     nmap_report,
     norm_severity,
+)
+from squawk.identities import (
+    cloud_identity,
+    control_identity,
+    operation_identity,
+    operation_place,
 )
 from squawk.probes import AST10
 
@@ -370,7 +377,9 @@ def _cov_schemathesis(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     An API that stops answering partway ends the run early, and the report then
     says so in `stop_reason` and `errors` while its exit code and `complete`
     look like any other run's. An operation it skipped or could not finish was
-    not tested, so any of those makes the count a floor."""
+    not tested, so any of those makes the count a floor. So does a phase that
+    ended in `error`: with one seed of VAmPI the fuzzing phase did, and `errors`
+    was empty (4.36.3, 2026-12-26)."""
     d = _report(raw, dict)
     ops = d.get("operations") if isinstance(d.get("operations"), dict) else {}
     tested = ops.get("tested")
@@ -386,8 +395,30 @@ def _cov_schemathesis(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     titles = sorted({as_text(e.get("title")) for e in _rows(errors)} - {""})
     if titles:
         notes.append("its own errors: %s" % ", ".join(titles))
+    phases = d.get("phases") if isinstance(d.get("phases"), dict) else {}
+    broken = sorted(as_text(name) for name, p in phases.items()
+                    if isinstance(p, dict) and p.get("status") == "error")
+    if broken:
+        notes.append("part of the scan ended in an error: %s" % ", ".join(broken))
+    limited = _warned_operations(d, "rate_limited")
+    if limited:
+        notes.append("%d of the %d operations answered 429 and were not tested"
+                     % (limited, tested))
+    floor = bool(notes or errors or skipped)
+    refused = _warned_operations(d, "missing_auth")
+    if refused:
+        notes.append("%d of the %d operations answered only 401 or 403" % (refused, tested))
     return Coverage(tested, "API operations", skipped, len(errors), " · ".join(notes),
-                    floor=bool(notes or errors or skipped))
+                    floor=floor)
+
+
+def _warned_operations(report: dict, about: str) -> int:
+    """How many operations the scanner warned about. `missing_auth` let none of its requests
+    in: that is said and is not a gap, because an API scanned without a login would be one
+    for good. `rate_limited` answered nine in ten with 429, and the next scan may not."""
+    warned = report.get("warnings")
+    names = warned.get(about) if isinstance(warned, dict) else None
+    return len(names) if isinstance(names, (list, dict)) else 0
 
 
 #: BOLA severities. A cross-identity read of an object is the finding; it is
@@ -929,7 +960,8 @@ def norm_cloudedge(raw: str, base: str) -> List[Finding]:
         return []
     out: List[Finding] = []
     for row in edge_findings(data):
-        ident = "edge:%s:%s" % (row["key"], row["resource"])
+        ident = cloud_identity("edge", row["key"], row["resource"],
+                               row.get("region", ""), row["title"])
         out.append(Finding(
             "cloudedge", ident, norm_severity(row["severity"]), row["title"],
             "aws:%s" % row.get("region", ""),
@@ -985,7 +1017,8 @@ def norm_cloudstore(raw: str, base: str) -> List[Finding]:
         return []
     out: List[Finding] = []
     for row in storage_findings(data):
-        ident = "storage:%s:%s" % (row["key"], row["resource"])
+        ident = cloud_identity("storage", row["key"], row["resource"],
+                               row.get("region", ""), row["title"])
         out.append(Finding(
             "cloudstore", ident, norm_severity(row["severity"]), row["title"],
             "aws:%s" % row.get("region", ""),
@@ -1081,7 +1114,8 @@ def norm_cloudfront(raw: str, base: str) -> List[Finding]:
         return []
     out: List[Finding] = []
     for row in frontdoor_findings(data):
-        ident = "frontdoor:%s:%s" % (row["key"], row["resource"])
+        ident = cloud_identity("frontdoor", row["key"], row["resource"],
+                               row.get("region", ""), row["title"])
         out.append(Finding(
             "cloudfront", ident, norm_severity(row["severity"]), row["title"],
             "aws:%s" % row.get("region", ""),
@@ -1193,7 +1227,8 @@ def norm_cloudanalyzer(raw: str, base: str) -> List[Finding]:
         return []
     out: List[Finding] = []
     for row in analyzer_findings(data):
-        ident = "analyzer:%s:%s" % (row["key"], row["resource"])
+        ident = cloud_identity("analyzer", row["key"], row["resource"],
+                               row.get("region", ""), row["title"])
         out.append(Finding(
             "cloudanalyzer", ident, norm_severity(row["severity"]), row["title"],
             "aws:%s" % row.get("region", ""),
@@ -1216,7 +1251,8 @@ def norm_cloudcontain(raw: str, base: str) -> List[Finding]:
         return []
     out: List[Finding] = []
     for row in container_findings(data):
-        ident = "containers:%s:%s" % (row["key"], row["resource"])
+        ident = cloud_identity("containers", row["key"], row["resource"],
+                               row.get("region", ""), row["title"])
         out.append(Finding(
             "cloudcontain", ident, norm_severity(row["severity"]), row["title"],
             "aws:%s" % row.get("region", ""),
@@ -1233,7 +1269,8 @@ def norm_clouddata(raw: str, base: str) -> List[Finding]:
         return []
     out: List[Finding] = []
     for row in dataservice_findings(data):
-        ident = "data:%s:%s" % (row["key"], row["resource"])
+        ident = cloud_identity("data", row["key"], row["resource"],
+                               row.get("region", ""), row["title"])
         out.append(Finding(
             "clouddata", ident, norm_severity(row["severity"]), row["title"],
             "aws:%s" % row.get("region", ""),
@@ -2438,37 +2475,35 @@ def _text(html_ish):
 
 
 def norm_schemathesis(raw: str, base: str) -> List[Finding]:
-    """Schemathesis's JSON run report -> Findings, one per failing check.
+    """Schemathesis's JSON run report -> Findings, one per failing check and
+    operation.
 
-    A failure aggregates the operations where a check failed, with the check's
-    own code, title and severity. The identity is the code plus a hash of the
-    operations it failed on, so the same check failing on the same operations
-    diffs as one finding, and a different set diffs apart. The operations carry
-    no host, so a target served at another address diffs as the same finding."""
-    out: List[Finding] = []
+    The report lists a failing check once, with every operation it failed on. Each
+    operation is a finding of its own: it is fixed on its own, it can start failing on
+    its own, and it has its own deadline and decision."""
+    found: Dict[str, Finding] = {}
     data = _report(raw, dict)
     for f in _rows(data.get("failures")):
         code = str(f.get("code") or f.get("type") or "check")
-        ops = sorted(str(o) for o in (f.get("operations") or []) if o)
-        anchor = (hashlib.sha256("\n".join(ops).encode("utf-8")).hexdigest()[:12]
-                  if ops else "all")
-        ident = "%s:%s" % (code, anchor)
         title = " ".join(str(f.get("title") or code).split())
         sev = _SCHEMATHESIS_SEV.get(str(f.get("severity") or "").lower(), "medium")
         # An unhandled server error is the finding that matters most; keep it at least high.
         if "servererror" in str(f.get("type") or "").lower() and sev in ("medium", "low", "info"):
             sev = "high"
-        count = f.get("count")
-        where = ", ".join(ops[:6]) + ("" if len(ops) <= 6 else ", +%d more" % (len(ops) - 6))
-        out.append(Finding(
-            "schemathesis", ident, sev, title, "",
-            {"description": "%s: on %s operation(s)%s" % (
-                title, count if isinstance(count, int) else len(ops),
-                " (" + where + ")" if where else ""),
-             "evidence": where,
-             "reference": _SCHEMATHESIS_DOCS,
-             "rule": code, "operations": ops}))
-    return out
+        for op in sorted({str(o) for o in (f.get("operations") or []) if o}) or [""]:
+            path, place = operation_place(title, op)
+            ident = operation_identity(code, op)
+            # Two entries can share a code. The worse of the two is the finding.
+            if ident in found and (SEVERITY_ORDER.index(found[ident].severity)
+                                   <= SEVERITY_ORDER.index(sev)):
+                continue
+            found[ident] = Finding("schemathesis", ident, sev, title, path, {
+                **place, "reference": _SCHEMATHESIS_DOCS, "rule": code})
+    return list(found.values())
+
+
+#: How the finding says that both identities were nobody.
+AS_NOBODY = "no identity was configured"
 
 
 def norm_authz(raw: str, base: str) -> List[Finding]:
@@ -2488,7 +2523,7 @@ def norm_authz(raw: str, base: str) -> List[Finding]:
         title = ("One identity can read another's object by its ID"
                  if kind == "cross-object-read"
                  else "A listing exposes objects created under another identity")
-        how = ("no identity was configured, so this is a read with no scoping "
+        how = (AS_NOBODY + ", so this is a read with no scoping "
                "credential (set SQUAWK_AUTHZ_A/B to test tenant isolation)"
                if not configured else
                "read under identity %s an object created under another" % "/".join(readers))
@@ -2724,9 +2759,10 @@ _ASFF_SEV = {"CRITICAL": "critical", "HIGH": "high", "MEDIUM": "medium",
 
 def norm_asff(raw: str, base: str) -> List[Finding]:
     """AWS Security Finding Format (Security Hub get-findings) -> Findings.
-    Identity is control id : account : resource id, with no timestamps and no
-    session values (credential rule 6), so a cloud finding diffs across
-    rescans like a code finding. Passed controls are not findings; they are
+    Identity is control id : account : resource id, and the region for a
+    control on the account as a whole. No timestamps and no session values
+    (credential rule 6), so a cloud finding diffs across rescans like a code
+    finding. Passed controls are not findings; they are
     counted in coverage instead."""
     out: List[Finding] = []
     data = _report(raw, dict)
@@ -2743,7 +2779,7 @@ def norm_asff(raw: str, base: str) -> List[Finding]:
         label = str((f.get("Severity") or {}).get("Label", "")).upper()
         sev = _ASFF_SEV.get(label) or norm_severity(label)
         rec = (f.get("Remediation") or {}).get("Recommendation") or {}
-        ident = "%s:%s:%s" % (control, account, res_id)
+        ident = control_identity(control, account, res_id, str(f.get("Region", "")))
         out.append(Finding(
             "awscli", ident, sev, _title(f.get("Title") or control), res_id or account,
             {"description": str(f.get("Description", "")),
@@ -2762,6 +2798,17 @@ def norm_asff(raw: str, base: str) -> List[Finding]:
 # after the first probe, and one decision for all of them (found 2026-12-23).
 _RULE_PREFIX: Dict[str, str] = {"garak": "ai:prompt-injection:"}
 
+# Which segment of the identity holds the rule, for the scanners that put another
+# word first. A cloud identity is `edge:lambda-url-without-auth:export`, and its first
+# segment made one row, and one decision, of every rule a stage has. A note made
+# by hand is `note:<target>:<title>`, and every note in the estate was one row.
+_RULE_SEGMENT: Dict[str, int] = {
+    "cloudinv": 1, "cloudiam": 1, "cloudorg": 1, "cloudedge": 1, "cloudstore": 1,
+    "cloudfront": 1, "cloudanalyzer": 1, "cloudcontain": 1, "clouddata": 1,
+    "operator": 2}
+#: Of those, the ones Triage showed as one row for all their rules, up to 0.18.0.
+ONE_ROW_PER_STAGE = frozenset(s for s in _RULE_SEGMENT if s.startswith("cloud"))
+
 
 def rule_of(finding: dict) -> str:
     """The advisory a finding belongs to, which is what every view groups by.
@@ -2778,7 +2825,7 @@ def rule_of(finding: dict) -> str:
     identities are the stable key and changing one to fix a display would make
     every existing finding look new — is that a first segment equal to the
     scanner's name is a prefix, not a rule. A constant that is not the
-    scanner's name is listed in `_RULE_PREFIX`.
+    scanner's name is listed in `_RULE_PREFIX` or `_RULE_SEGMENT`.
     """
     ident = str(finding.get("identity", ""))
     scanner = str(finding.get("scanner", ""))
@@ -2786,6 +2833,9 @@ def rule_of(finding: dict) -> str:
     if prefix and ident.startswith(prefix) and len(ident) > len(prefix):
         return ident[len(prefix):]
     parts = ident.split(":")
+    at = _RULE_SEGMENT.get(scanner, 0)
+    if at and len(parts) > at and parts[at]:
+        return parts[at]
     if len(parts) > 1 and parts[0] == scanner and parts[1]:
         return parts[1]
     return parts[0] or ident
@@ -2864,6 +2914,7 @@ NORMALIZERS: Dict[str, Callable[[str, str], List[Finding]]] = {
 
 
 __all__ = [
+    'AS_NOBODY',
     'COVERAGE',
     'CREDENTIAL_MARKERS',
     'CREDENTIAL_RULES',
@@ -2873,6 +2924,7 @@ __all__ = [
     'IGNORE_COMMENTS',
     'JSON_LINES',
     'NORMALIZERS',
+    'ONE_ROW_PER_STAGE',
     'REPORT_SHAPES',
     'SCRUBBERS',
     'STDERR_KEEPS',

@@ -230,8 +230,9 @@ No engine rewrite — the same registry pattern as everything else.
   findings-normalizer already parses ASFF and is reference for the mapping.
 - **Fallback stage** — `prowler` (and later targeted direct queries: Resource
   Graph KQL, AWS `describe-*`) for when native security is off.
-- **Identity keys** — account/subscription-scoped resource id plus check id, no
-  timestamps, no session data. Cloud findings then diff across rescans and feed
+- **Identity keys** — check id, region and resource name, no timestamps, no
+  session data. The account is the run's target. A bucket, a CloudFront
+  distribution and an IAM role are not per region and carry none. Cloud findings then diff across rescans and feed
   remediation tracking exactly like code findings.
 - **Credentials** — read from the environment (`AWS_PROFILE`, `az login`), never
   stored by Squawk. `--doctor` reports which cloud contexts are reachable and as

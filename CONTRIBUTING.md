@@ -113,6 +113,8 @@ caused a specific defect.
   as not computing it.
 - **An identity is never changed to fix a display.** Identities are the stable
   key every diff, baseline, decision and timeline hangs off. Change the view.
+  When two findings share an identity, or one has several, the charter says how
+  to change it so that old runs, decisions and deadlines carry over.
 - **Add to the registry, not beside it.** `SCANNERS`, `STAGES`, `SERVICES`,
   `NORMALIZERS`. Anything reaching findings by another route skips identity,
   evidence, history and baselines.

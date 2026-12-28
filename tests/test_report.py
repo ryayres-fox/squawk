@@ -143,6 +143,27 @@ class TestSarif:
         run = next(r for r in doc["runs"] if r["tool"]["driver"]["name"] == "mystery")
         assert len(run["results"]) == 1
 
+    @pytest.mark.parametrize("path, uri", [
+        ("src/a b#c.py", "src/a%20b%23c.py"), ("a?b.py", "a%3Fb.py"), ("100%.py", "100%25.py"),
+        ("src/app.py", "src/app.py"), ("pkg@1.2", "pkg@1.2"), ("", "unknown"),
+        ("https://app.example/a?b=1#c", "https://app.example/a?b=1#c"),
+    ])
+    def test_a_location_is_an_address_that_reads_back_to_the_file(self, path, uri):
+        """`a#b.py` as it stands means the file `a`, so an alert pointed at the wrong one."""
+        doc = squawk.sarif.sarif_document(self._man(), [self._finding(path=path)])
+        place = doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
+        assert place["artifactLocation"]["uri"] == uri
+
+    @pytest.mark.parametrize("reference, uri", [
+        ("https://a.example/1 https://b.example/2", "https://a.example/1"),
+        ("https://a.example/1, https://b.example/2", "https://a.example/1"),
+        ("see section 4", None),
+    ])
+    def test_help_is_one_address_or_none(self, reference, uri):
+        finding = self._finding(detail={"rule": "r", "reference": reference})
+        doc = squawk.sarif.sarif_document(self._man(), [finding])
+        assert doc["runs"][0]["tool"]["driver"]["rules"][0].get("helpUri") == uri
+
     def test_the_target_is_masked(self):
         doc = squawk.sarif.sarif_document(self._man(target="111111111111"), [])
         assert "111111111111" not in json.dumps(doc)

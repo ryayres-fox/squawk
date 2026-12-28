@@ -195,7 +195,7 @@ class TestAMemoryBudgetForTheProbe:
         _patch_all(monkeypatch, "tool_path",
                    lambda name: None if name == "zap-baseline.py" else "/usr/bin/" + name)
         _patch_all(monkeypatch, "run_cmd",
-                   lambda cmd, cwd, timeout: (1, "", "Failed to access summary file"))
+                   lambda cmd, cwd, timeout, **_k: (1, "", "Failed to access summary file"))
         out = squawk.execute_service(squawk.SERVICES["liveprobe"], "http://127.0.0.1:5000",
                                      str(ev), str(tmp_path))
         man = next(m for m in squawk.list_runs(str(ev)) if m["run_id"] == out["run_id"])
@@ -220,7 +220,7 @@ class TestAMemoryBudgetForTheProbe:
         said = "first line, which is all the ledger held\nsecond line\nthird line\n"
         _patch_all(monkeypatch, "tool_path",
                    lambda name: None if name == "zap-baseline.py" else "/usr/bin/" + name)
-        _patch_all(monkeypatch, "run_cmd", lambda cmd, cwd, timeout: (1, "", said))
+        _patch_all(monkeypatch, "run_cmd", lambda cmd, cwd, timeout, **_k: (1, "", said))
         out = squawk.execute_service(squawk.SERVICES["liveprobe"], "http://127.0.0.1:5000",
                                      str(ev), str(tmp_path))
         run_dir = os.path.join(str(ev), out["run_id"])
@@ -244,7 +244,7 @@ class TestAMemoryBudgetForTheProbe:
         ev.mkdir()
         _patch_all(monkeypatch, "tool_path",
                    lambda name: None if name == "zap-baseline.py" else "/usr/bin/" + name)
-        _patch_all(monkeypatch, "run_cmd", lambda cmd, cwd, timeout: (0, "{}", "   \n"))
+        _patch_all(monkeypatch, "run_cmd", lambda cmd, cwd, timeout, **_k: (0, "{}", "   \n"))
         out = squawk.execute_service(squawk.SERVICES["liveprobe"], "http://127.0.0.1:5000",
                                      str(ev), str(tmp_path))
         raw = os.path.join(str(ev), out["run_id"], "raw")

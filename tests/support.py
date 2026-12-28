@@ -79,7 +79,7 @@ class _serve:
         sock.close()
         self.srv = ThreadingHTTPServer(("127.0.0.1", self.port),
                                        squawk.make_handler(self.root, self.repo))
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(target=self.srv.serve_forever, args=(0.02,), daemon=True).start()
         return "http://127.0.0.1:%d" % self.port
 
     def __exit__(self, *_exc):

@@ -3,6 +3,7 @@
 import calendar
 import contextvars
 import datetime
+import errno
 import hashlib
 import json
 import logging
@@ -11,14 +12,17 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import sys
 import threading
 import time
 import zipfile
 from typing import (
     Any,
+    BinaryIO,
     Callable,
     Dict,
+    FrozenSet,
     Iterator,
     List,
     Mapping,
@@ -385,13 +389,22 @@ def is_test_code(relpath: str) -> bool:
             or base in TEST_DIRS)
 
 
-def is_contaminated(relpath: str) -> bool:
+#: The directories with such a name that git tracks files in, for the run in this
+#: thread. They are part of the target: a secret in a tracked `.venv-tools/` was found
+#: and then dropped, and the run said nothing was wrong (2026-12-27).
+TRACKED_DIRS: "contextvars.ContextVar[FrozenSet[str]]" = contextvars.ContextVar(
+    "squawk_tracked_dirs", default=frozenset())
+
+
+def contaminated_dirs(relpath: str) -> List[str]:
+    """Each directory on this path that a working tree gathers and nobody wrote."""
     parts = relpath.replace("\\", "/").split("/")
-    for p in parts:
-        for bad in CONTAMINATION_DIRS:
-            if p == bad or (bad == ".venv" and p.startswith(".venv")):
-                return True
-    return False
+    return ["/".join(parts[:n]) for n, p in enumerate(parts, 1)
+            if p in CONTAMINATION_DIRS or p.startswith(".venv")]
+
+
+def is_contaminated(relpath: str) -> bool:
+    return any(d not in TRACKED_DIRS.get() for d in contaminated_dirs(relpath))
 
 
 # --------------------------------------------------------------------------- #
@@ -1042,7 +1055,7 @@ SUPPORTING = {
 
 DB_STALE_DAYS = 7          # vulnerability data is published daily
 STALE_SCAN_DAYS = 7        # the overview's own words: a week with no scan is a gap
-__version__ = "0.18.0"
+__version__ = "0.19.0"
 PID_FILENAME = "squawk.pid"      # under the evidence root; who is serving, where
 SERVE_LOG = "squawk-serve.log"   # stdout/stderr of a background (--daemon) server
 ABORT_SWEEP_AGE = 3 * 3600       # an unfinished run older than this is recorded aborted
@@ -1586,7 +1599,8 @@ TOOL_CONFIG_NOTES: Dict[str, Callable[[], List[str]]] = {
 }
 
 #: Per tool, the files in a scanned tree that it obeys and that can hide a
-#: finding, and whether it reads one below the top directory. Measured one file
+#: finding (`second_look` asks it again without them, and checkov is kept from
+#: its own), and whether it reads one below the top directory. Measured one file
 #: at a time, 2026-12-24: gitleaks 8.30.1, bandit, checkov and semgrep each
 #: reported less with the file than without it. trivy, hadolint, grype, syft and
 #: trufflehog did not. trivy reads its own from the working directory, so it runs
@@ -1609,8 +1623,21 @@ TREE_CONFIG_FILES: Dict[str, Tuple[Tuple[str, ...], bool]] = {
 #: so (0.77.0, 2026-12-24).
 _TRIVY_READS = re.compile(r"(\.(tf|tofu|ya?ml|json|hcl|tpl)"
                           r"|(^|[./-])(docker|container)file.*)$", re.I)
-_TRIVY_IGNORES = re.compile(rb"(#|//|/\*)\s*(trivy|tfsec):ignore:")
-_TRIVY_FILE_LIMIT = 5 * 1024 * 1024
+#: Anywhere in the file, because the order may follow other words of a comment: `# agreed
+#: with ops trivy:ignore:*` took 2 findings to 0 (0.77.0, 2026-12-27). One that is no order
+#: costs a second scan and hides nothing.
+TRIVY_ORDER = re.compile(rb"(trivy|tfsec):ignore:")
+
+
+def open_regular(path: str) -> BinaryIO:
+    """A file of a scanned tree, open to read, or OSError when it is not a regular one. A
+    named pipe waits for a writer that never comes, and the run hung on one for good; a link
+    to `/dev/zero` never ends."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError(errno.EINVAL, "not a regular file", path)
+    return os.fdopen(fd, "rb")
 
 
 def walk_tree(root: str, onerror: Optional[Callable[[OSError], None]] = None
@@ -1712,11 +1739,32 @@ def _trivy_ignores(target: str) -> List[str]:
             if not _TRIVY_READS.search(name) or is_contaminated(rel):
                 continue
             try:
-                with open(path, "rb") as fh:
-                    if _TRIVY_IGNORES.search(fh.read(_TRIVY_FILE_LIMIT)):
+                with open_regular(path) as fh:
+                    if TRIVY_ORDER.search(fh.read()):
                         found.append(rel)
             except OSError:
                 continue
+    return found
+
+
+def trivy_reads(name: str) -> bool:
+    """Whether `trivy config` reads a file of this name."""
+    return bool(_TRIVY_READS.search(name) or name.endswith(".tfvars"))
+
+
+def _above_target(target: str, names: Tuple[str, ...]) -> List[str]:
+    """The files of these names above `target`, up to the top of its repository.
+    semgrep obeys them: a `.semgrepignore` at the top of a repository took a scan of
+    one folder in it from 2 findings to 0 (1.189.0, 2026-12-27)."""
+    found: List[str] = []
+    here = os.path.abspath(target)
+    while not os.path.exists(os.path.join(here, ".git")):
+        parent = os.path.dirname(here)
+        if parent == here:
+            return []                            # no repository, so nothing above counts
+        here = parent
+        found += [os.path.relpath(os.path.join(here, n), target) for n in names
+                  if os.path.isfile(os.path.join(here, n))]
     return found
 
 
@@ -1729,7 +1777,7 @@ def tree_config_found(tool: str, target: str, mode: str = "") -> List[str]:
     names, nested = TREE_CONFIG_FILES.get(tool, ((), False))
     if not names:
         return []
-    found = []
+    found = _above_target(target, names) if tool == "semgrep" else []
     for here, dirs, files in walk_tree(target):
         dirs[:] = [d for d in dirs if d != ".git"] if nested else []
         found += [os.path.relpath(os.path.join(here, n), target) for n in names if n in files]
@@ -2824,7 +2872,9 @@ __all__ = [
     'TEST_SUFFIXES',
     'TOOL_CONFIG_NOTES',
     'TOOL_PREFLIGHT',
+    'TRACKED_DIRS',
     'TREE_CONFIG_FILES',
+    'TRIVY_ORDER',
     'Asset',
     'Coverage',
     'Finding',
@@ -2844,6 +2894,7 @@ __all__ = [
     'asset_identity',
     'build_id',
     'checkov_config_narrowing',
+    'contaminated_dirs',
     'disposition_problems',
     'entry_file',
     'evidence_writable',
@@ -2865,6 +2916,7 @@ __all__ = [
     'note_problems',
     'nuclei_config_narrowing',
     'nuclei_config_refusal',
+    'open_regular',
     'parse_note',
     'parse_toml',
     'profile_path',
@@ -2883,6 +2935,7 @@ __all__ = [
     'tool_path',
     'tool_version',
     'tree_config_found',
+    'trivy_reads',
     'unread_by',
     'unread_paths',
     'version_reported',

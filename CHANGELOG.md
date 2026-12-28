@@ -23,6 +23,116 @@ Where a decision looks arbitrary, one of four documents says why:
 [`CORRELATION-DESIGN.md`](docs/CORRELATION-DESIGN.md) for how findings are
 joined across layers.
 
+## 0.19.0 — 2026-12-27
+
+### Before you upgrade
+
+- **API findings are counted per operation.** A check that fails on six operations was
+  one finding and is now six. Triage still shows one row per check. The page of an older
+  run lists more findings than the run counted, and says so.
+- **Some findings have a new identity**: API checks, Security Hub controls on the
+  account as a whole, and cloud resources that belong to a region. Older runs are read
+  under the new names, so first-seen dates, deadlines and decisions carry over. No file
+  of an older run is changed.
+- **Some API findings open again.** An older run closed a finding when the API scanner did
+  not report it. Such a finding is open until the next scan sends its saved request. If
+  that passes and only one scan ever saw the finding, it stays open, and you can close it
+  with `--disposition` and a reason. The open count of an API can go up.
+- **Findings that a file in your code was hiding appear.** Such a file is
+  `.gitleaks.toml`, `.gitleaksignore`, `.bandit`, `.semgrepignore`, `osv-scanner.toml`,
+  `.checkov.yaml`, or one with a `trivy:ignore` comment. A repository whose
+  `.semgrepignore` skips a large folder can gain many at once. To close one that is
+  hidden on purpose, use `--disposition` with a reason. Such a scan runs twice, so it
+  takes longer.
+- **Some older decisions have to be made again.** Triage showed a cloud stage as one row,
+  under the title of its first rule, and one mark decided every rule in it. Such a mark
+  no longer counts. The Triage page says how many findings this reopens. A decision on a
+  renamed finding also stops counting when the run it was made on is gone.
+- **Findings that were hidden in other ways appear too**: in files over 1 MB (semgrep),
+  under a `.gitattributes` line that calls a file binary (gitleaks), in a lock file that
+  `.gitignore` names (osv-scanner), behind a `trivy:ignore` that follows other words in
+  its comment, and in a folder named `.venv*` that git tracks. A scan of a repository with
+  large data files can take longer, and a file semgrep gives up on is named.
+- **A profile that gives semgrep `--max-target-bytes` has to drop it.** Squawk now passes
+  that option, and semgrep refuses it twice.
+- **Some findings of the login checks open again.** `authdast` and `authprobe` runs of older
+  versions did not record which checks ran. A finding they closed is open until a run
+  tests its place again.
+- **A baseline on GitHub counts only when an owner, a member or a collaborator of the
+  repository wrote it.** Sync names anyone else it left out.
+- A baseline for these scanners that you posted to GitHub has to be generated and posted
+  again. The Baselines page names each one.
+- If you upload SARIF to GitHub, the alerts for these findings close and open again once.
+- 0.15.1 to 0.18.0 refuse a run written by this version and say why. Do not point an
+  older Squawk at the same evidence folder.
+
+### Fixed
+
+- **Scanning a repository no longer runs its code.** checkov reads a `.checkov.yaml` in
+  the folder it scans, and that file can name a folder of Python checks to load. So a
+  repository could run its own code as you, on the machine that scanned it. Up to 0.18.0
+  this is true of the services that run checkov. It is no longer given that file. Until
+  you upgrade, look for `.checkov.yaml` or `.checkov.yml` in code you do not trust
+  before you scan it.
+- **A scanned folder's `.git` can no longer run a program.** gitleaks and semgrep run
+  git, and a `.git/config` can name programs that git runs. `git clone` does not carry the
+  sender's file, but an archive or a copied folder does. Up to 0.18.0, scanning such a
+  folder ran that program as you. trivy could do the same when the evidence folder was
+  inside the scanned repository. Until you upgrade, do not scan an unpacked archive that has
+  a `.git` folder you did not make.
+- **An API that is busy or sends you to a login no longer closes a finding.** The
+  saved request of an open finding was sent, the API answered 429 or a redirect, and the
+  finding read as fixed. It stays open, with the reason. A scan in which operations
+  answered 429 is a gap.
+- **A login check that did not run no longer closes its finding.** With
+  `SQUAWK_WEBAUTH_PATHS` not set, an open high finding read as fixed.
+- **Five ways to hide a finding in the scanned code are closed.**
+  They are listed above. Replaced git objects and grafts, which hid a secret in the
+  history, are closed too.
+- **An API's schema can no longer name a file on your machine or another host.** The
+  scanner read the file and sent what was in it to the API. It now refuses, the scan is a
+  gap, and the stage line names what the schema asked for.
+- **A stranger can no longer supply your baseline.** Anyone who can open an issue on a
+  public repository could post one that marked your findings as decided.
+- **A named pipe in the scanned folder no longer hangs the scan.**
+- **Half an answer from the AWS CLI is unreadable.** It was read as a short list.
+- **The time a run took is right when the clock is set during it.**
+- **SARIF files hold valid addresses.** A path with a space or a `#` is quoted, and a
+  rule's help link is one address.
+- **The setup guide says which hosts the scanned code can make a scanner contact.**
+- **A file in the scanned code cannot hide or close a finding.** Six scanners obeyed one.
+  The run named the file, and a finding it hid read as fixed. Each of them now runs a
+  second time without it, and what the file hid is reported and marked. A finding that
+  only a rule in the target's own file reports stays open when that rule changes or goes.
+- **gitleaks no longer obeys the `.gitleaksignore` of the folder you start Squawk in.**
+- **A `.semgrepignore` above the scanned folder counts too.** semgrep obeys it up to the
+  top of the repository, and the run did not name it.
+- **An API finding no longer reads as fixed by chance.** Schemathesis sends new random
+  requests on every run, and Squawk called a finding fixed when they did not hit it. Of 7
+  scans of an unchanged API, one found its SQL injection. Each scan now sends the saved
+  request of every open finding it did not hit. A finding closes when that passes. If it
+  fails, or cannot be tested, the finding stays open with its first date, and the pages,
+  the report and SARIF say why. A failure that comes and goes with nothing changed is
+  marked so, and no pass closes it.
+- **An API scan with a broken phase is a gap.** Schemathesis can end a phase in an error
+  and list none. The stage line also says how many operations answered only 401 or 403.
+- **The shared report calls a finding fixed only when a scan could show it.** It counted
+  any later run of the service, even one whose scanner had failed.
+- **One more failing API operation no longer closes the finding.** A failing check was
+  one finding, named after the whole list of operations it failed on. When the list
+  changed, the finding read as fixed and a new one opened, with a new deadline and no
+  decision. There is now one finding per operation.
+- **A cloud finding is named with its region.** A function in one region and one with
+  the same name in another were one finding. The second never showed as new, and a
+  decision about the first covered both. Databases, APIs, container services, topics,
+  queues, registries and Access Analyzer rows had the same fault.
+- **A Security Hub control on the whole account is one finding per region.** GuardDuty
+  off in two regions was one finding. A control that is the same in every region, such as
+  the password policy, now shows once per region.
+- **Cloud findings are grouped by rule.** Findings, Triage and Estate put every rule of
+  a cloud stage in one row. Priority did too, and there the self-audit and garak were one
+  row each as well. Notes made by hand were one row in Estate.
+
 ## 0.18.0 — 2026-12-26
 
 ### Before you upgrade

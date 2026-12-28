@@ -542,7 +542,7 @@ class TestAScanSaysItIsNotStuck:
             self, tmp_path, monkeypatch):
         events = []
         _patch_all(monkeypatch, "tool_path", lambda name: "/bin/" + name)
-        _patch_all(monkeypatch, "run_cmd", lambda cmd, cwd, timeout: (0, "{}", ""))
+        _patch_all(monkeypatch, "run_cmd", lambda cmd, cwd, timeout, **_k: (0, "{}", ""))
         repo = tmp_path / "repo"
         repo.mkdir()
         (repo / "Dockerfile").write_text("FROM ubuntu:latest\n")
@@ -622,7 +622,7 @@ class TestATimeoutNamesItsBudget:
     def test_it_names_the_setting_the_section_and_a_value(self, tmp_path, monkeypatch):
         _patch_all(monkeypatch, "tool_path", lambda name: "/usr/bin/" + name)
         _patch_all(monkeypatch, "run_cmd",
-                   lambda cmd, cwd, timeout: (124, "", "timed out after %ss" % timeout))
+                   lambda cmd, cwd, timeout, **_k: (124, "", "timed out after %ss" % timeout))
         ev = str(tmp_path / "ev")
         out = squawk.execute_service(squawk.SERVICES["cloudaws"], "000000000000",
                                      ev, str(tmp_path))
@@ -646,7 +646,7 @@ class TestATimeoutNamesItsBudget:
         the service, so the advice raises the one stage that asked."""
         _patch_all(monkeypatch, "tool_path", lambda name: "/usr/bin/" + name)
         _patch_all(monkeypatch, "run_cmd",
-                   lambda cmd, cwd, timeout: (124, "", "timed out after %ss" % timeout))
+                   lambda cmd, cwd, timeout, **_k: (124, "", "timed out after %ss" % timeout))
         ev = str(tmp_path / "ev")
         out = squawk.execute_service(squawk.SERVICES["preflight"], str(tmp_path),
                                      ev, str(tmp_path))
@@ -665,7 +665,7 @@ class TestATimeoutNamesItsBudget:
 
     def test_a_stage_that_failed_some_other_way_is_left_alone(self, tmp_path, monkeypatch):
         _patch_all(monkeypatch, "tool_path", lambda name: "/usr/bin/" + name)
-        _patch_all(monkeypatch, "run_cmd", lambda cmd, cwd, timeout: (1, "", "boom"))
+        _patch_all(monkeypatch, "run_cmd", lambda cmd, cwd, timeout, **_k: (1, "", "boom"))
         ev = str(tmp_path / "ev")
         out = squawk.execute_service(squawk.SERVICES["cloudaws"], "000000000000",
                                      ev, str(tmp_path))
@@ -699,7 +699,7 @@ class TestAStageIsTimedOnTheClockItsBudgetUses:
         wall = itertools.count(5000.0, wall_jump)
         _patch_all(monkeypatch, "tool_path", lambda name: "/usr/bin/" + name)
         _patch_all(monkeypatch, "run_cmd",
-                   lambda cmd, cwd, timeout: (124, "", "timed out after %ss" % timeout))
+                   lambda cmd, cwd, timeout, **_k: (124, "", "timed out after %ss" % timeout))
         monkeypatch.setattr(squawk.engine.time, "monotonic", lambda: next(mono))
         monkeypatch.setattr(squawk.engine.time, "time", lambda: next(wall))
         ev = str(tmp_path / "ev")
@@ -784,7 +784,7 @@ class TestAToolThatRefusedTheCommandSaysWhatItRefused:
             profile = None
             service = "compliance"
         cmd, _timeout = squawk.stage_checkov(Ctx())
-        assert cmd[:5] == ["checkov", "-d", "a-target", "-o", "json"]
+        assert cmd == ["checkov", "--directory=a-target", "-o", "json"]
         assert "--compact" not in cmd and "--quiet" not in cmd
 
     def test_a_refusal_reaches_the_stage_detail(self, tmp_path, monkeypatch):
@@ -1121,10 +1121,11 @@ class TestTheBudgetStep:
 class TestTheAnnounceBudgetStep:
     def test_the_budget_is_announced_before_the_wait(self):
         seen = []
-        E._announce_budget(_spec(), {"timeout": 60, "timeout_from": "built-in"},
-                           seen.append)
-        assert seen == [{"phase": "budget", "tool": "bandit", "mode": "recursive",
-                         "timeout": 60, "timeout_from": "built-in"}]
+        for spec in (_spec(), _spec()._replace(second_look=True)):
+            E._announce_budget(spec, {"timeout": 60, "timeout_from": "built-in"}, seen.append)
+        first = {"phase": "budget", "tool": "bandit", "mode": "recursive",
+                 "timeout": 60, "timeout_from": "built-in", "again": False}
+        assert seen == [first, dict(first, again=True)]
 
     def test_no_listener_is_not_an_error(self):
         E._announce_budget(_spec(), {"timeout": 60, "timeout_from": "built-in"}, None)
@@ -1370,8 +1371,10 @@ class TestTheVerdictStep:
     def test_a_clean_report_counts_and_names_what_it_excluded(self):
         assert E._stage_verdict("bandit", 0, '{"results": []}', "", [], [], 0) == \
             ("ok", "0 finding(s)")
-        assert E._stage_verdict("bandit", 1, '{"results": []}', "", [], [], 2) == \
-            ("ok", "0 finding(s) (2 excluded)")
+        found = [squawk.Finding("bandit", "r:%s" % p, "low", "t", p)
+                 for p in (".venv/a.py", "svc/.terraform/b.py")]
+        assert E._stage_verdict("bandit", 1, '{"results": []}', "", found, [], 2) == \
+            ("ok", "0 finding(s) (2 excluded in .venv, svc/.terraform)")
 
 
 class TestTheExplainFailureStep:

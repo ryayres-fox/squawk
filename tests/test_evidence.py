@@ -723,7 +723,7 @@ class TestTamperEvidence:
         s.close()
         srv = ThreadingHTTPServer(("127.0.0.1", port),
                                   squawk.make_handler(root, str(tmp_path)))
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
         try:
             url = "http://127.0.0.1:%d/healthz" % port
             with urllib.request.urlopen(url, timeout=5) as r:

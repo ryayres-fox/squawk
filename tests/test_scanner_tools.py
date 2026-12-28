@@ -767,7 +767,7 @@ class TestHadolint:
             self, tmp_path, monkeypatch):
         seen = []
 
-        def fake_run(cmd, cwd, timeout):
+        def fake_run(cmd, cwd, timeout, **_k):
             seen.append(list(cmd))
             return 0, self.REPORT.replace("bad/Dockerfile",
                                           str(tmp_path / "repo" / "bad" / "Dockerfile")), ""
@@ -951,7 +951,7 @@ class TestTrufflehog:
         line = self._line(token, file=str(app / "settings.py"), line=1)
         _patch_all(monkeypatch, "tool_path", lambda name: "/usr/bin/" + name)
         _patch_all(monkeypatch, "run_cmd",
-                   lambda cmd, cwd, timeout: (0, line + "\n", self.STDERR))
+                   lambda cmd, cwd, timeout, **_k: (0, line + "\n", self.STDERR))
         root = tmp_path / "ev"
         out = squawk.execute_service(
             squawk.Service("t", "T", "code", "repo", ("trufflehog",), "instant", ""),
@@ -1108,7 +1108,7 @@ class TestDockle:
             self, tmp_path, monkeypatch):
         seen = {}
 
-        def fake_run(cmd, cwd, timeout):
+        def fake_run(cmd, cwd, timeout, **_k):
             seen["cwd"] = cwd
             return 0, self.REPORT, ""
         _patch_all(monkeypatch, "tool_path", lambda name: "/usr/bin/" + name)
@@ -1166,6 +1166,14 @@ class TestDockle:
         sc = squawk.SCANNERS["dockle"]
         assert (sc.binary, sc.kind, sc.network) == ("dockle", "iac", True)
         assert squawk.SERVICES["cargo"].stages[-1] == "dockle"
+
+
+class TestOsvScannerReadsWhatGitTracks:
+    @pytest.mark.parametrize("hides", [True, False])
+    def test_gitignore_counts_only_when_it_hides_nothing_tracked(self, monkeypatch, hides):
+        monkeypatch.setattr(squawk.stages, "gitignore_hides_tracked", lambda _target: hides)
+        cmd, _timeout = squawk.stages.stage_osv_scanner(squawk.RunContext("/t", "repo", "/r", "/t"))
+        assert ("--no-ignore" in cmd) == hides and cmd[-1] == "/t"
 
 
 class TestOsvScanner:
@@ -1434,11 +1442,11 @@ class TestSemgrepOwnRules:
         ctx = squawk.RunContext("/t", "repo", str(tmp_path / "run"), "/t")
         assert squawk.STAGES["semgrep"].build(ctx)[0] == [
             "semgrep", "--config", "p/default", "--json", "--verbose",
-            "--disable-nosem", "/t"]
+            "--max-target-bytes=0", "--disable-nosem", "/t"]
         ctx.profile = self._profile(tmp_path / "ev", '[scanners.semgrep]\nrules = ["%s"]\n' % d)
         assert squawk.STAGES["semgrep"].build(ctx)[0] == [
             "semgrep", "--config", "p/default", "--config", "own-rules", "--json", "--verbose",
-            "--disable-nosem", "/t"]
+            "--max-target-bytes=0", "--disable-nosem", "/t"]
         assert squawk.STAGES["semgrep"].cwd_raw is True
         assert not (tmp_path / "run").exists(), "the builder wrote nothing"
 
@@ -1449,7 +1457,7 @@ class TestSemgrepOwnRules:
         self._profile(ev, '[scanners.semgrep]\nrules = ["%s"]\n' % d)
         seen = {}
 
-        def fake_run(cmd, cwd, timeout):
+        def fake_run(cmd, cwd, timeout, **_k):
             seen["cwd"], seen["cmd"] = cwd, list(cmd)
             seen["copied"] = sorted(os.listdir(os.path.join(cwd, "own-rules")))
             return 0, json.dumps({"results": [], "errors": [],
@@ -1703,7 +1711,8 @@ class TestZizmor:
         base = self._tree(repo)
         log = " INFO audit: zizmor: completed %s/.github/workflows/deploy.yml\n" % base
         _patch_all(monkeypatch, "tool_path", lambda name: "/usr/bin/" + name)
-        _patch_all(monkeypatch, "run_cmd", lambda cmd, cwd, timeout: (0, self._report(base), log))
+        _patch_all(monkeypatch, "run_cmd",
+                   lambda cmd, cwd, timeout, **_k: (0, self._report(base), log))
         root = tmp_path / "ev"
         out = squawk.execute_service(self._service(), base, str(root), base)
         res = out["results"][0]
@@ -1773,15 +1782,23 @@ class TestSchemathesis:
         't_id}","GET /documents/{document_id}/export","POST /search","PUT /do'
         'cuments/{document_id}","Stateful tests"]}],"errors":[]}')
 
-    def test_the_real_report_reads_into_well_formed_findings(self):
-        got = {f.detail["rule"]: f for f in squawk.norm_schemathesis(self.REPORT, "/b")}
-        assert sorted(got) == ["ST103", "ST205"]
-        f = got["ST103"]
+    def test_the_real_report_reads_into_one_finding_per_operation(self):
+        got = {f.identity: f for f in squawk.norm_schemathesis(self.REPORT, "/b")}
+        assert len(got) == 8
+        assert {f.detail["rule"] for f in got.values()} == {"ST103", "ST205"}
+        f = got["ST103:DELETE /documents/{document_id}"]
         assert f.severity == "medium" and f.title == "Undocumented status code"
-        assert f.path == "" and f.detail["reference"].startswith("https://schemathesis")
-        assert "on 6 operation(s)" in f.detail["description"]
-        assert "DELETE /documents/{document_id}" in f.detail["evidence"]
-        assert all(":" in x.identity for x in got.values())
+        assert f.path == "/documents/{document_id}" and f.detail["method"] == "DELETE"
+        assert f.detail["reference"].startswith("https://schemathesis")
+        assert f.detail["description"] == (
+            "Undocumented status code: on DELETE /documents/{document_id}")
+
+    def test_a_step_that_is_not_an_operation_has_no_path(self):
+        """A real report names its stateful phase as one of the operations."""
+        got = {f.identity: f for f in squawk.norm_schemathesis(self.REPORT, "/b")}
+        f = got["ST103:Stateful tests"]
+        assert (f.path, f.detail["method"]) == ("", "")
+        assert f.detail["evidence"] == "Stateful tests"
 
     def test_a_clean_report_is_readable_and_a_wrong_shape_is_not(self):
         clean = '{"operations":{"tested":8},"failures":[],"errors":[],"exit_code":0}'
@@ -1790,20 +1807,28 @@ class TestSchemathesis:
         why = squawk.report_unreadable("schemathesis", '{"results": []}')
         assert why, why
 
-    def test_identity_is_stable_across_operation_order_and_differs_by_set(self):
-        import json as _json
-        base = {"operations": {"tested": 3},
-                "failures": [{"type": "x", "code": "ST103", "title": "Undocumented",
-                              "severity": "low", "count": 2,
-                              "operations": ["GET /a", "GET /b"]}],
-                "errors": [], "exit_code": 1}
-        a = squawk.norm_schemathesis(_json.dumps(base), "/b")[0]
-        base["failures"][0]["operations"] = ["GET /b", "GET /a"]        # reordered
-        b = squawk.norm_schemathesis(_json.dumps(base), "/b")[0]
-        assert a.identity == b.identity, "operation order is not identity"
-        base["failures"][0]["operations"] = ["GET /a", "GET /c"]        # different set
-        c = squawk.norm_schemathesis(_json.dumps(base), "/b")[0]
-        assert a.identity != c.identity, "a different operation set is a different finding"
+    @staticmethod
+    def _of(*failures):
+        return squawk.norm_schemathesis(json.dumps(
+            {"operations": {"tested": 3}, "errors": [], "exit_code": 1, "failures": [
+                {"type": "x", "code": "ST103", "title": "Undocumented", "severity": sev,
+                 "count": len(ops), "operations": ops} for sev, ops in failures]}), "/b")
+
+    def test_one_more_failing_operation_leaves_the_others_as_they_were(self):
+        before = {f.identity for f in self._of(("low", ["GET /b", "GET /a"]))}
+        after = {f.identity for f in self._of(("low", ["GET /a", "GET /c", "GET /b"]))}
+        assert before == {"ST103:GET /a", "ST103:GET /b"}
+        assert after - before == {"ST103:GET /c"} and before <= after
+
+    def test_a_check_that_names_no_operation_is_still_a_finding(self):
+        [f] = self._of(("low", []))
+        assert (f.identity, f.path, f.detail["description"]) == (
+            "ST103:all", "", "Undocumented")
+
+    @pytest.mark.parametrize("order", [("low", "high"), ("high", "low")])
+    def test_two_entries_for_one_operation_are_one_finding_at_the_worse_severity(self, order):
+        [f] = self._of(*((sev, ["GET /a"]) for sev in order))
+        assert (f.identity, f.severity) == ("ST103:GET /a", "high")
 
     def test_a_server_error_is_never_softened_below_high(self):
         import json as _json
@@ -1848,7 +1873,7 @@ class TestSchemathesis:
         return squawk.Service("t", "T", "web", "url", ("schemathesis",), "instant", "")
 
     def test_the_engine_counts_operations_and_seals_the_report(self, tmp_path, monkeypatch):
-        def fake_run(cmd, cwd, timeout):
+        def fake_run(cmd, cwd, timeout, **_k):
             # schemathesis writes its report to the cwd (the raw dir); exit 1 = failures
             open(__import__("os").path.join(cwd, "schemathesis.json"), "w").write(self.REPORT)
             return 1, "", ""
@@ -1860,7 +1885,7 @@ class TestSchemathesis:
                                      str(root), "http://127.0.0.1:8099")
         res = out["results"][0]
         assert res.status == "ok", res
-        assert res.detail == "2 finding(s) across 8 API operations", res.detail
+        assert res.detail == "8 finding(s) across 8 API operations", res.detail
         assert squawk.verify_root(str(root))["exit"] == 0
 
     def test_it_is_registered_in_apiprobe(self):
@@ -1870,7 +1895,7 @@ class TestSchemathesis:
         assert squawk.SERVICES["apiprobe"].scope == "url"
 
     def test_its_retest_reruns_the_api_probe(self):
-        f = {"scanner": "schemathesis", "identity": "ST103:abc", "path": "",
+        f = {"scanner": "schemathesis", "identity": "ST103:GET /me", "path": "/me",
              "detail": {"rule": "ST103"}}
         assert squawk.report.retest_for(f) == (
             "squawk run apiprobe --target <url>: ST103 no longer reported")

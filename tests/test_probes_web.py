@@ -705,7 +705,7 @@ class TestReconCalibratesForCatchAll:
                 pass
 
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
         return srv
 
     @staticmethod
@@ -786,7 +786,7 @@ class TestReconStaysOnItsHost:
 
         target = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Target)
         for srv in (other, target):
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
         return target, other, hits
 
     def test_a_redirect_to_another_host_is_reported_not_followed(self):
@@ -1281,7 +1281,7 @@ class TestAuthenticatedDastProbe:
         port = sock.getsockname()[1]
         sock.close()
         srv = ThreadingHTTPServer(("127.0.0.1", port), self._app(**kw))
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
         return srv, "http://127.0.0.1:%d" % port
 
     def _run(self, monkeypatch, *, env, **appkw):

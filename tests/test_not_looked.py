@@ -507,18 +507,28 @@ class TestTheTreeCanHideFindings:
     def test_a_scanner_that_ignores_them_is_not_blamed(self, tree):
         assert squawk.core.tree_config_found("trivy", tree(".trivyignore", ".bandit")) == []
 
-    def test_the_run_says_so(self, tree, tmp_path, monkeypatch):
-        def line(target):
+    def test_the_run_records_them(self, tree, tmp_path, monkeypatch):
+        """What Squawk does about them is in test_second_look.py."""
+        def kept(target):
             got = one_stage(tmp_path, monkeypatch, "bandit", target, {
                 "results": [], "errors": [], "metrics": {"_totals": {"loc": 9}, "app.py": {}}})
-            return got.status, got.detail, got.ran.get("tree_config")
+            return got.status, got.ran.get("tree_config")
 
-        status, detail, kept = line(tree("app.py"))
-        assert (status, kept) == ("ok", None) and "can hide" not in detail
-        status, detail, kept = line(tree(*("d%d/.bandit" % i for i in range(5))))
-        assert status == "ok" and len(kept) == 5
-        assert detail.endswith("the target's own d0/.bandit, d1/.bandit, d2/.bandit, and 2 more "
-                               "can hide findings from this scanner")
+        assert kept(tree("app.py")) == ("ok", None)
+        status, files = kept(tree(*("d%d/.bandit" % i for i in range(5))))
+        assert status == "ok" and len(files) == 5
+
+    def test_one_above_the_target_counts_for_semgrep(self, tree):
+        """semgrep obeys a `.semgrepignore` up to the top of the repository."""
+        root = tree(".semgrepignore", "repo/.git/HEAD", "repo/.semgrepignore",
+                    "repo/a/.semgrepignore", "repo/a/b/c/app.py", "loose/a/app.py",
+                    "repo/.bandit", "loose/.semgrepignore")
+        found = squawk.core.tree_config_found
+        assert found("semgrep", root + "/repo/a/b/c") == ["../../.semgrepignore",
+                                                          "../../../.semgrepignore"]
+        assert found("semgrep", root + "/repo") == [".semgrepignore", "a/.semgrepignore"]
+        assert found("semgrep", root + "/loose/a") == []
+        assert found("bandit", root + "/repo/a/b/c") == []
 
 
 class TestACommentCannotHideAFinding:
@@ -566,7 +576,7 @@ class TestACommentCannotHideAFinding:
         (tree / "main.tf").write_text("#trivy:ignore:*\n")
         got = one_stage(tmp_path, monkeypatch, "trivy-config", str(tree), {
             "SchemaVersion": 2, "Results": [{"Target": "main.tf"}]})
-        assert got.detail.endswith("the target's own main.tf can hide findings from this scanner")
+        assert got.ran["tree_config"] == ["main.tf"]
 
     def test_a_secret_is_marked_without_its_line_being_kept(self, tmp_path):
         (tmp_path / "f").write_text("k = 'THE-SECRET'  # gitleaks:allow\n")
@@ -589,6 +599,9 @@ class TestACommentCannotHideAFinding:
     @pytest.mark.parametrize("name, text, named", [
         ("main.tf", "#trivy:ignore:*\n", True), ("Dockerfile", "# trivy:ignore:DS-0002\n", True),
         ("api.Dockerfile", "#tfsec:ignore:x\n", True), ("k8s/pod.yaml", "# trivy:ignore:K\n", True),
+        ("main.tf", "# agreed with ops trivy:ignore:*\n", True),
+        ("main.tf", "#" * (6 * 1024 * 1024) + "\n#trivy:ignore:*\n", True),
+        ("main.tf", "# trivy ignore: x\n", False),
         ("README.md", "`#trivy:ignore:x`\n", False), ("main.tf", "resource {}\n", False),
         (".terraform/m.tf", "#trivy:ignore:*\n", False)])
     def test_trivy_has_no_such_option_so_its_files_are_named(self, tmp_path, name, text, named):

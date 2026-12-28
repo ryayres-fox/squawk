@@ -11,6 +11,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 from squawk.core import FEEDS_DIRNAME, LOG, SEVERITY_ORDER, _report, _rows
+from squawk.scanners import rule_of
 
 FEED_STALE_DAYS = 7          # KEV changes weekly or faster; EPSS is daily
 EPSS_HOT = 0.10              # EPSS at or above this: likely to be exploited soon
@@ -233,7 +234,7 @@ def rank_run(findings: List[dict], feeds: dict) -> dict:
     that lands below the shortlist is counted by severity, never dropped."""
     groups: Dict[Tuple[str, str], dict] = {}
     for f in findings:
-        rule = str(f.get("identity", "")).split(":")[0]
+        rule = rule_of(f)
         g = groups.setdefault((f["scanner"], rule), {
             "scanner": f["scanner"], "rule": rule, "title": f["title"],
             "sev": f["severity"], "items": [], "detail": f.get("detail") or {},

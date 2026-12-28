@@ -11,6 +11,11 @@ shows the sequence of minds changed, not only the last one.
 A decision is keyed to the target the run scanned and to each finding identity it
 covered, so it follows the finding on to every later run of that target and
 never leaks to a different target that happens to contain the same identity.
+
+Some identities changed in 0.19.0. A line written before then is read through the run
+it was made on: it covers what that run found, under the names those findings have
+today. When the run is gone it covers nothing that was renamed, and those findings read
+as undecided.
 """
 
 import getpass
@@ -21,6 +26,8 @@ import time
 from typing import Dict, List, Optional, Tuple
 
 from squawk.core import LOG, append_chained, walk_chain
+from squawk.evidence import NAMES_SCHEMA, names_today
+from squawk.scanners import ONE_ROW_PER_STAGE, rule_of
 
 DECISION_STATES = ("open", "reviewed", "flagged", "skipped")
 NOTE_CAP = 2000
@@ -74,6 +81,8 @@ def record_decision(evidence_root: str, run_id: str, target: str, service: str,
         "status": status,
         "note": note,
         "identities": idents,
+        # Which names these are. A line without it holds the names of its run.
+        "names": NAMES_SCHEMA,
     }
     # Append-only by construction and chained: each line carries the hash of
     # the line before it, the read of that line and the append happen under
@@ -149,16 +158,49 @@ def load_decisions(evidence_root: str,
     return events
 
 
-def current_decisions(evidence_root: str, target: str) -> Dict[Tuple[str, str], dict]:
-    """{(scanner, identity): latest decision} for one target. Later lines win,
-    so re-marking an advisory supersedes the earlier mark without erasing it."""
-    out: Dict[Tuple[str, str], dict] = {}
+def _covers_several_rules(ev: dict) -> bool:
+    """An older line that decided more than one cloud rule at once. Triage showed a cloud
+    stage as one row under the title of its first rule, so nobody saw what else the click
+    decided."""
+    return (ev.get("scanner") in ONE_ROW_PER_STAGE and "names" not in ev
+            and len({rule_of({"scanner": ev.get("scanner"), "identity": i})
+                     for i in ev.get("identities", [])}) > 1)
+
+
+def _read_decisions(evidence_root: str, target: str
+                    ) -> Tuple[Dict[Tuple[str, str], dict], Dict[Tuple[str, str], dict]]:
+    """(what is decided, what has to be decided again) for one target."""
+    decided: Dict[Tuple[str, str], dict] = {}
+    again: Dict[Tuple[str, str], dict] = {}
+    names: Dict[str, Dict[Tuple[str, str], List[str]]] = {}
     for ev in load_decisions(evidence_root):
         if ev.get("target") != target:
             continue
-        for ident in ev.get("identities", []):
-            out[(ev.get("scanner", ""), ident)] = ev
-    return out
+        rid, scanner = str(ev.get("run_id") or ""), ev.get("scanner", "")
+        if "names" not in ev and rid not in names:
+            names[rid] = names_today(os.path.join(evidence_root, rid))
+        today = {} if "names" in ev else names[rid]
+        # A line that is set aside also ends what an earlier line said: it may have
+        # reopened the finding.
+        take, drop = (again, decided) if _covers_several_rules(ev) else (decided, again)
+        for old in ev.get("identities", []):
+            for ident in today.get((scanner, old), [old]):
+                take[(scanner, ident)] = ev
+                drop.pop((scanner, ident), None)
+    return decided, again
+
+
+def current_decisions(evidence_root: str, target: str) -> Dict[Tuple[str, str], dict]:
+    """{(scanner, identity): latest decision} for one target. Later lines win,
+    so re-marking an advisory supersedes the earlier mark without erasing it."""
+    return _read_decisions(evidence_root, target)[0]
+
+
+def decisions_to_repeat(evidence_root: str, target: str) -> Dict[Tuple[str, str], dict]:
+    """{(scanner, identity): the older decision} for each finding whose latest decision
+    covered several cloud rules under one title. It does not count. The line stays in the
+    ledger, and the next decision on the finding takes its place."""
+    return _read_decisions(evidence_root, target)[1]
 
 
 def summarize(events: List[Optional[dict]]) -> dict:
@@ -317,6 +359,7 @@ __all__ = [
     'WATCH_ACTIONS',
     'current_decisions',
     'current_watchlist',
+    'decisions_to_repeat',
     'is_cve_id',
     'ledger_path',
     'load_decisions',

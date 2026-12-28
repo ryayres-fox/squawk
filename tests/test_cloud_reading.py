@@ -63,7 +63,7 @@ class TestCloudIngest:
         assert len(finds) == 1, "a PASSED control is not a finding"
         f = finds[0]
         assert f.scanner == "awscli" and f.severity == "medium"
-        assert f.identity == "S3.1:123456789012:AWS::::Account:123456789012"
+        assert f.identity == "S3.1:123456789012:AWS::::Account:123456789012:us-east-1"
         assert "2026" not in f.identity, "no timestamps in an identity (rule 6)"
         assert f.detail["remediation"] == "Enable block public access"
         assert f.detail["reference"] == "https://docs.example/s3.1"
@@ -131,6 +131,22 @@ class TestCloudIngest:
         assert "arn:aws:iam::********9012:user/ro" in html
         assert "123456789012" not in html
         assert "value='cloudaws'" in html and "Read Security Hub as ********9012" in html
+
+
+class TestAnAnswerCutShort:
+    """The CLI exited 0 with half a document and the reader took the half it could parse as
+    the whole list, so the buckets after the cut were not there."""
+
+    @pytest.mark.parametrize("out, said", [
+        ('{"Buckets": [{"Name": "a"},', (None, "unreadable response")),
+        ('[1]', (None, "unreadable response")),
+        ('warning {"Buckets": []}', (None, "unreadable response")),
+        ("", ({}, "")), ("\n", ({}, "")),
+        ('{"Buckets": []}', ({"Buckets": []}, "")),
+    ])
+    def test_only_a_whole_document_is_an_answer(self, monkeypatch, out, said):
+        monkeypatch.setattr(squawk.probes, "run_cmd", lambda *_a, **_k: (0, out, ""))
+        assert squawk.probes._aws_json(["s3api", "list-buckets"], 5) == said
 
 
 class TestTheSuiteNeverRunsTheRealAws:
@@ -324,11 +340,11 @@ class TestWhetherTheIdentityCanWrite:
     def _no_iam(monkeypatch):
         """The identity cannot list its own policies."""
         monkeypatch.setattr(squawk.stages, "run_cmd",
-                            lambda cmd, cwd, timeout: (255, "", "AccessDenied"))
+                            lambda cmd, cwd, timeout, **_k: (255, "", "AccessDenied"))
 
     @staticmethod
     def _iam(monkeypatch, attached, inline=()):
-        def fake(cmd, cwd, timeout):
+        def fake(cmd, cwd, timeout, **_k):
             if "list-attached-role-policies" in cmd or "list-attached-user-policies" in cmd:
                 return 0, json.dumps(
                     {"AttachedPolicies": [{"PolicyName": p} for p in attached]}), ""
@@ -388,7 +404,7 @@ class TestWhetherTheIdentityCanWrite:
         `list-*`, held to the same charter rule as any built command."""
         calls = []
 
-        def fake(cmd, cwd, timeout):
+        def fake(cmd, cwd, timeout, **_k):
             calls.append(cmd)
             return 255, "", "denied"
         import types
@@ -458,7 +474,8 @@ class TestTheAccountIsMaskedOnScreen:
         """Masking is for the screen. A run that could not say which account
         it read would not be evidence of anything."""
         _patch_all(monkeypatch, "tool_path", lambda name: "/usr/bin/" + name)
-        _patch_all(monkeypatch, "run_cmd", lambda cmd, cwd, timeout: (0, '{"Findings": []}', ""))
+        _patch_all(monkeypatch, "run_cmd",
+                   lambda cmd, cwd, timeout, **_k: (0, '{"Findings": []}', ""))
         ev = str(tmp_path / "ev")
         out = squawk.execute_service(squawk.SERVICES["cloudaws"], self.ACCOUNT,
                                      ev, str(tmp_path))

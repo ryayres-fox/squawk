@@ -272,7 +272,7 @@ class TestAStoppedRunStaysInItsEngagement:
         root = str(tmp_path / "ev")
         _patch_all(monkeypatch, "tool_path", lambda name: "/usr/bin/" + name)
         monkeypatch.setattr(squawk.cli, "squawk_check", lambda _r, _m: [])
-        _patch_all(monkeypatch, "run_cmd", lambda cmd, cwd, timeout: (
+        _patch_all(monkeypatch, "run_cmd", lambda cmd, cwd, timeout, **_k: (
             0, json.dumps({"results": {"failed_checks": [], "passed_checks": [{"id": 1}]},
                            "summary": {"resource_count": 3},
                            "Results": [{"Target": "a.tf", "Misconfigurations": []}]}), ""))
@@ -281,7 +281,7 @@ class TestAStoppedRunStaysInItsEngagement:
         squawk.cli.main(args)
         time.sleep(1.1)                    # run ids are second-granular
 
-        def ctrl_c(cmd, cwd, timeout):
+        def ctrl_c(cmd, cwd, timeout, **_k):
             raise KeyboardInterrupt
         _patch_all(monkeypatch, "run_cmd", ctrl_c)
         assert squawk.cli.main(args) == 130, "a Ctrl-C ends the command with 130"

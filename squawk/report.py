@@ -38,7 +38,7 @@ from squawk.core import (
     tool_path,
 )
 from squawk.engagements import engagement_for, load_engagements
-from squawk.evidence import list_runs, load_findings, load_verify
+from squawk.evidence import NAMES_SCHEMA, list_runs, load_findings, load_verify, names_shown
 from squawk.feeds import EPSS_HOT, cve_of, exploitability, load_feeds
 from squawk.markup import E, script_json
 from squawk.proc import run_cmd
@@ -613,6 +613,10 @@ def _where(f: dict, clean) -> str:
     path = clean(f.get("path") or "")
     if d.get("line"):
         return "%s:%s" % (path, d["line"])
+    if d.get("operation"):
+        # The method as well: GET and DELETE on one path are two findings.
+        return clean(d["operation"]) + (" (not seen in the newest scan)" if d.get("not_seen")
+                                        else "")
     tail = str(f.get("identity") or "").rsplit(":", 1)[-1]
     if tail and not tail.isdigit() and "." in tail and "/" not in tail \
             and tail != (f.get("path") or ""):
@@ -813,9 +817,26 @@ def load_dispositions(runs: List[dict]
                 unreadable.append(rid)
                 break
             for target in d["targets"]:
-                for ident in d["identities"]:
-                    out[(str(target), str(ident))] = dict(d, run=rid)
+                for ident in _decided_names(d, str(target), man, runs):
+                    out[(str(target), ident)] = dict(d, run=rid)
     return out, unreadable
+
+
+def _decided_names(decision: dict, target: str, man: dict, runs: List[dict]) -> List[str]:
+    """The identities a decision covers, as they are named today. One recorded before
+    NAMES_SCHEMA names a finding as the report did then, so it is read through the newest
+    run of the target that held the finding when it was recorded. With no such run it
+    covers the old name, which no finding has: undecided, never decided unseen."""
+    recorded = [str(i) for i in decision["identities"]]
+    if man.get("schema_version", 1) >= NAMES_SCHEMA:
+        return recorded
+    before = [m for m in reversed(runs) if str(m.get("target") or "") == target
+              and str(m.get("run_id") or "") < str(man.get("run_id") or "")]
+    out: List[str] = []
+    for ident in recorded:
+        shown = (names_shown(str(m.get("_dir") or ""), ident) for m in before)
+        out.extend(next((names for names in shown if names), [ident]))
+    return out
 
 
 def first_seen_index(runs: List[dict]) -> Dict[Tuple[str, str], str]:
@@ -960,6 +981,37 @@ def _ran_rows(runs: List[dict], clean) -> Tuple[List[List[str]], List[dict]]:
     return not_covered, ran
 
 
+def _answers_for(man: dict, f: dict) -> bool:
+    """Whether a finding missing from this run was fixed: its scanner ran, read the file
+    it was in, and tested its request again if it is one that must. The report counted
+    any later run, so one whose scanner had failed closed what the scanner had found."""
+    tool = str(f.get("scanner") or "")
+    return (tool in man.get("_ok_tools", ()) and tool not in man.get("_untested", ())
+            and str(f.get("path") or "") not in man.get("_unread", {}).get(tool, ()))
+
+
+def _rescan_of(f: dict, runs: List[dict]) -> Optional[str]:
+    """Retesting is re-running the service. "" while no later run of a service that saw
+    the finding shows it fixed; else the run after which no run reported it. None when
+    the newest run holds it and could not test it, so a person's word counts."""
+    if (f.get("detail") or {}).get("not_seen"):
+        return None
+    seen = {str(r) for r in f["runs"]}
+    last: Dict[Tuple[str, str], str] = {}
+    for m in runs:                          # oldest first, so the last one wins
+        if str(m.get("run_id")) in seen:
+            last[(str(m.get("service")), str(m.get("target") or ""))] = str(m.get("run_id"))
+    gone = []
+    for key, rid in last.items():
+        after = [str(m.get("run_id")) for m in runs
+                 if (str(m.get("service")), str(m.get("target") or "")) == key
+                 and str(m.get("run_id")) > rid and _answers_for(m, f)]
+        if not after:
+            return ""
+        gone.append(min(after))
+    return max(gone) if gone else ""
+
+
 def share_model(root: str, session: str,
                 redactor: Optional[Redactor] = None,
                 today: Optional[str] = None) -> dict:
@@ -978,31 +1030,6 @@ def share_model(root: str, session: str,
         man.get("scope") != "image" or not _summarised(f)))
     manual = [f for f in found if f.get("scanner") == MANUAL_SCANNER]
     scanner = [f for f in found if f.get("scanner") != MANUAL_SCANNER]
-    # Retesting is re-running the service: a fixed finding is one the newest
-    # run of the same service on the same target no longer reports. Without
-    # this the report listed it from the older runs as if nothing changed.
-    key_of = {str(m.get("run_id")): (str(m.get("service")), str(m.get("target") or ""))
-              for m in runs}
-    newest: Dict[Tuple[str, str], str] = {}
-    for m in runs:                          # oldest first, so the last one wins
-        newest[key_of[str(m.get("run_id"))]] = str(m.get("run_id"))
-
-    by_key: Dict[Tuple[str, str], List[str]] = {}
-    for m in runs:
-        by_key.setdefault(key_of[str(m.get("run_id"))], []).append(str(m.get("run_id")))
-
-    def rescan_of(f: dict) -> str:
-        """"" while the newest run of any service that saw it still reports
-        it; else the run after which no run reported it."""
-        seen = {str(r) for r in f["runs"]}
-        gone = []
-        for key in {key_of[r] for r in seen if r in key_of}:
-            if newest[key] in seen:
-                return ""
-            last = max(r for r in seen if key_of.get(r) == key)
-            gone.append(min(r for r in by_key[key] if r > last))
-        return max(gone) if gone else ""
-
     policy = load_profile(root).remediation()
     when = today or today_utc()
     everything = list_runs(root)
@@ -1089,7 +1116,7 @@ def share_model(root: str, session: str,
             "remediation": clean((f.get("detail") or {}).get("remediation") or ""),
             "reference": clean((f.get("detail") or {}).get("reference") or ""),
             "cve": cve_of(f) or "", "kev": kev, "retest": clean(retest_for(f)),
-            "runs": len(f["runs"])}, **sla(f, kev, rescan_of(f))))
+            "runs": len(f["runs"])}, **sla(f, kev, _rescan_of(f, runs))))
     image_rows = _image_rows(runs, r, feeds, policy, when, decided, seen_first, keys)
     ids = [str(m.get("run_id") or "") for m in runs]
     targets = sorted({clean(m.get("target")) for m in rest

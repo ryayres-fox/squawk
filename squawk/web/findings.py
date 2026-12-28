@@ -1,11 +1,17 @@
 """`/findings`: one run's findings, grouped, with what was resolved."""
 
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from squawk.analysis import _run_incomplete, accepted_lines, gap_accepted, squawk_check
 from squawk.core import SEVERITY_ORDER, is_test_code, mask_account
 from squawk.decisions import current_decisions, summarize
-from squawk.evidence import finding_history, history_entries, list_runs, load_findings
+from squawk.evidence import (
+    NAMES_SCHEMA,
+    finding_history,
+    history_entries,
+    list_runs,
+    load_findings,
+)
 from squawk.markup import E, empty_state, icon, sev_pill
 from squawk.scanners import _real_evidence, rule_of
 from squawk.web.layout import _fmt_run_time, _short_target, rescan_form
@@ -57,6 +63,41 @@ def resolved_block(timeline: Dict[Tuple[str, str], dict], persisted: bool) -> st
                "" if persisted else " Reconstructed now: this run predates the "
                                     "history file.",
                rows))
+
+
+def _more_than_recorded(man: dict, findings: List[dict]) -> str:
+    """Why this page lists more findings than the run's own count, or ""."""
+    recorded = (man.get("counts") or {}).get("total", 0)
+    if man.get("schema_version", 1) >= NAMES_SCHEMA or len(findings) <= recorded:
+        return ""
+    return ("<div class='card tight'>This run recorded <b>%d</b> finding(s), and this page "
+            "lists <b>%d</b>. Up to 0.18.0 a failing API check was one finding for every "
+            "operation it failed on. It is now one finding per operation. The run on disk "
+            "is unchanged.</div>" % (recorded, len(findings)))
+
+
+def _seen_cell(f: dict, h: Optional[dict], tl: dict) -> str:
+    """When a finding was seen: `h` from `finding_history`, `tl` from the timeline. One
+    this run holds and did not see says so, and why it is open."""
+    detail = f.get("detail") or {}
+    if detail.get("not_seen"):
+        return ("<span class='silent'>not seen this time, still open &middot; last seen %s"
+                "<br>%s</span>" % (E(_fmt_run_time(str(detail.get("last_seen_run") or ""))),
+                                   E(str(detail["not_seen"]))))
+    if tl.get("status") == "regressed":
+        # Loud on purpose: it was gone and it is back. The dates are the evidence.
+        return ("<span class='regress'>regressed &middot; resolved %s, back "
+                "%s</span>" % (E(_fmt_run_time(tl.get("resolved_on") or "")),
+                               E(_fmt_run_time(tl.get("regressed_on") or ""))))
+    if not h or h["runs"] <= 1:
+        return "<span class='muted'>first seen this run</span>"
+    return ("<span class='muted'>seen in %d runs &middot; first %s"
+            "</span>" % (h["runs"], E(_fmt_run_time(h["first"]))))
+
+
+def _not_seen_note(findings: List[dict]) -> str:
+    n = sum(1 for f in findings if (f.get("detail") or {}).get("not_seen"))
+    return " &middot; %d of them not seen this time and still open" % n if n else ""
 
 
 def view_findings(root: str, run_id: Optional[str],
@@ -170,7 +211,7 @@ def view_findings(root: str, run_id: Optional[str],
                E(man["run_id"]), icon("scan"),
                rescan_form(man.get("service", ""), man.get("target", ""),
                            "Rescan this target"),
-               squawk_banner(squawk_check(root, man))))
+               squawk_banner(squawk_check(root, man)) + _more_than_recorded(man, findings)))
 
     if path_filter:
         # Drilled in from the Assets page to one file. Say so, with the way out.
@@ -302,18 +343,7 @@ def view_findings(root: str, run_id: Optional[str],
         inst_rows = []
         for f in sorted(g["items"], key=lambda x: x["path"]):
             h = hist.get(f["identity"])
-            tl = timeline.get((f["scanner"], f["identity"])) or {}
-            if tl.get("status") == "regressed":
-                # Loud on purpose: it was gone and it is back. The dates are
-                # the evidence.
-                seen = ("<span class='regress'>regressed &middot; resolved %s, back "
-                        "%s</span>" % (E(_fmt_run_time(tl.get("resolved_on") or "")),
-                                        E(_fmt_run_time(tl.get("regressed_on") or ""))))
-            elif not h or h["runs"] <= 1:
-                seen = "<span class='muted'>first seen this run</span>"
-            else:
-                seen = ("<span class='muted'>seen in %d runs &middot; first %s"
-                        "</span>" % (h["runs"], E(_fmt_run_time(h["first"]))))
+            seen = _seen_cell(f, h, timeline.get((f["scanner"], f["identity"])) or {})
             det = f.get("detail") or {}
             cells = ["<td class='mono' style='font-size:.78rem'>%s</td>"
                      % E(f["path"] or "/")]
@@ -372,10 +402,10 @@ def view_findings(root: str, run_id: Optional[str],
     n_reg_total = sum(1 for f in shown
                       if (timeline.get((f["scanner"], f["identity"])) or {}).get("status")
                       == "regressed")
-    summary = ("<p class='sub'>%d finding(s) in %d group(s)%s%s. Expand a row for "
+    summary = ("<p class='sub'>%d finding(s) in %d group(s)%s%s%s. Expand a row for "
                "what it is, what proved it, what to do, and whether it has "
                "appeared before.</p>"
-               % (len(shown), len(ordered),
+               % (len(shown), len(ordered), _not_seen_note(shown),
                   " &middot; <span class='regress'>%d regressed</span>" % n_reg_total
                   if n_reg_total else "",
                   " &middot; %d resolved before this run" % n_resolved

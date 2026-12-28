@@ -1195,7 +1195,7 @@ class TestWhatTheScreenshotsShowed:
                                      str(tmp_path))
         html = squawk.view_priority(root, out["run_id"])
         assert "no tier has an entry" in html or "shortlisted across" in html
-        if "0 of" in html:
+        if re.search(r"\b0 of", html):          # not the end of "10 of"
             assert "across 1 tier" not in html
 
     def test_the_browse_marker_needs_no_glyph(self):
@@ -2130,3 +2130,60 @@ class TestEachGarakProbeIsItsOwnRow:
         ident = "ai:prompt-injection:dan.A"
         assert squawk.rule_of({"scanner": "semgrep", "identity": ident}) == "ai"
         assert squawk.rule_of({"scanner": "garak", "identity": "ai:prompt-injection:"}) == "ai"
+
+
+class TestEachCloudRuleIsItsOwnRow:
+    """A cloud identity starts with the stage's own word, `edge:` or `data:`. Every
+    rule the stage has was one row in Findings, Triage, Priority and Estate, named
+    after the first of them, and one click decided them all."""
+
+    def _finds(self):
+        read = {"regional": {"us-east-1": {"urls": [
+            {"name": "export", "auth": "NONE"},
+            {"name": "billing", "auth": "UNKNOWN", "why": "denied"}]}}}
+        return [f._asdict() for f in squawk.norm_cloudedge(json.dumps(read), "")]
+
+    def _run(self, root):
+        return _write_run(root, "20260101T000000Z", self._finds(), service="cloud",
+                          scope="aws", target="111111111111")
+
+    @pytest.mark.parametrize("scanner,identity,rule", [
+        ("cloudinv", "cloud:reachable-admin-port:us-east-1/i-1", "reachable-admin-port"),
+        ("cloudiam", "iam:credential-without-mfa:ann", "credential-without-mfa"),
+        ("cloudorg", "org:one-account-of-many:o-1", "one-account-of-many"),
+        ("cloudedge", "edge:lambda-url-without-auth:fn", "lambda-url-without-auth"),
+        ("cloudstore", "storage:bucket-public:b", "bucket-public"),
+        ("cloudfront", "frontdoor:cloudfront-without-waf:d", "cloudfront-without-waf"),
+        ("cloudanalyzer", "analyzer:analyzer-public:t", "analyzer-public"),
+        ("cloudcontain", "containers:eks-without-control-plane-logs:c",
+         "eks-without-control-plane-logs"),
+        ("clouddata", "data:messaging-open-to-any-principal:t",
+         "messaging-open-to-any-principal"),
+        ("operator", "note:app-example:weak-lockout", "weak-lockout")])
+    def test_the_rule_is_the_rule(self, scanner, identity, rule):
+        assert squawk.rule_of({"scanner": scanner, "identity": identity}) == rule
+
+    def test_a_short_identity_is_still_a_row(self):
+        assert squawk.rule_of({"scanner": "cloudedge", "identity": "edge"}) == "edge"
+        assert squawk.rule_of({"scanner": "operator", "identity": "note:x"}) == "note"
+
+    def test_every_cloud_stage_is_read_that_way(self):
+        """A new cloud stage left out of the table would group by its own word."""
+        stages = {s.tool for k, s in squawk.STAGES.items() if k.startswith("cloud-")}
+        # `cloudenable` reports what is watching, and files no findings.
+        assert stages - {"cloudenable"} == {
+            s for s in squawk.scanners._RULE_SEGMENT if s.startswith("cloud")}
+
+    def test_triage_decides_one_rule_at_a_time(self, tmp_path):
+        root = str(tmp_path / "ev")
+        page = squawk.view_triage(root, self._run(root))
+        rows = json.loads(page.split("var DECISIONS=", 1)[1].split(",SEV=", 1)[0])
+        assert {r["rule"]: len(r["ids"]) for r in rows} == {
+            "lambda-url-without-auth": 1, "lambda-url-unreadable": 1}
+
+    def test_findings_and_priority_show_both(self, tmp_path):
+        root = str(tmp_path / "ev")
+        assert "2 finding(s) in 2 group(s)" in squawk.view_findings(root, self._run(root))
+        ranked = squawk.rank_run(self._finds(), {"present": False, "kev": {}, "epss": {}})
+        shown = [g["rule"] for tier in ranked["tiers"].values() for g in tier]
+        assert shown == ["lambda-url-without-auth"]

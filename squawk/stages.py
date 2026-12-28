@@ -21,11 +21,13 @@ from squawk.core import (
     _report,
     is_contaminated,
     make_asset,
+    open_regular,
     redact_identifiers,
     semgrep_rule_files,
     tool_path,
     walk_tree,
 )
+from squawk.git_view import gitignore_hides_tracked, repository_of
 from squawk.probes import (
     LOCATION_LIMIT,
     _http_probe,
@@ -50,12 +52,22 @@ from squawk.proc import env, run_cmd
 from squawk.relay import Scope, is_private_address, resolved_addresses
 from squawk.scanners import IGNORE_COMMENTS
 
+# What gitleaks hands `git log`. The first three are its own, for a run given
+# none. A `.gitattributes` line, `*.env -diff`, makes git print "Binary files
+# differ" in place of the lines, and the secret in them was not found (8.30.1,
+# 2026-12-27). `--text` prints them. `--no-textconv` is for your own git config,
+# which can have a program rewrite the lines for reading.
+GITLEAKS_LOG = "--full-history --all --diff-filter=tuxdb --text --no-textconv"
+
 
 def stage_gitleaks(ctx: RunContext) -> Tuple[List[str], int]:
     src = ctx.target
     cmd = ["gitleaks", "detect", "--source", src, "--report-format", "json",
            "--report-path", "-", "--redact", "--exit-code", "0",
-           IGNORE_COMMENTS["gitleaks"].flag]
+           IGNORE_COMMENTS["gitleaks"].flag,
+           # By default it obeys the `.gitleaksignore` of whatever directory
+           # Squawk was started in. The run's raw directory holds none.
+           "--gitleaks-ignore-path", os.path.dirname(ctx.raw_path) or "."]
     # `--no-git` was decided by SCOPE alone, and scope is what the operator
     # ASKED for; `.git` is what is actually there. Pointed at a directory that
     # holds repositories rather than being one -- "GitHub Repos/example" --
@@ -80,21 +92,11 @@ def stage_gitleaks(ctx: RunContext) -> Tuple[List[str], int]:
     # secret removed from the tree and left in history was missed under a
     # coverage line that read as though the history had been scanned
     #.
-    if ctx.scope != "repo" or not _inside_a_repository(src):
+    if ctx.scope != "repo" or repository_of(src) is None:
         cmd.append("--no-git")
+    else:
+        cmd += ["--log-opts", GITLEAKS_LOG]
     return cmd, 900
-
-
-def _inside_a_repository(path: str) -> bool:
-    """Whether `path` is a git checkout or sits inside one."""
-    here = os.path.abspath(path)
-    while True:
-        if os.path.exists(os.path.join(here, ".git")):
-            return True
-        parent = os.path.dirname(here)
-        if parent == here:
-            return False
-        here = parent
 
 
 # trufflehog reads `.git` as files and decodes the objects in it, so a secret
@@ -129,7 +131,11 @@ def stage_semgrep(ctx: RunContext) -> Tuple[List[str], int]:
         # the runner has copied the rules (`semgrep_bundle`).
         cmd += ["--config", OWN_RULES_DIR]
     # --verbose, or the report does not list the files semgrep left out.
-    return [*cmd, "--json", "--verbose", IGNORE_COMMENTS["semgrep"].flag, ctx.target], 1200
+    # --max-target-bytes=0: over 1 MB it reads no file, so a comment long enough
+    # took 4 findings away. With no limit it reads the file, or names it as one it
+    # did not finish (1.189.0, 2026-12-27).
+    return [*cmd, "--json", "--verbose", "--max-target-bytes=0",
+            IGNORE_COMMENTS["semgrep"].flag, ctx.target], 1200
 
 
 def semgrep_bundle(ctx: RunContext) -> List[Tuple[str, str]]:
@@ -1200,7 +1206,7 @@ def workflow_assets(root: str) -> Inventory:
         # is recorded like an unreadable directory: the file's own asset stands,
         # but the list is no longer provably complete.
         try:
-            with open(path, "rb") as fh:
+            with open_regular(path) as fh:
                 data = fh.read(WORKFLOW_READ_LIMIT + 1)
         except OSError:
             skipped.append(Skipped(name, "unreadable"))
@@ -1304,7 +1310,12 @@ def stage_checkov(ctx: RunContext) -> Tuple[List[str], int]:
     # what a checkov refused, which cost the whole IaC half of a compliance
     # run. A flag that changes nothing about
     # the answer is a flag that can only fail.
-    return ["checkov", "-d", ctx.target, "-o", "json"], 900
+    #
+    # `--directory=` in one word: given `-d DIR`, checkov reads a `.checkov.yaml` in
+    # DIR, and that file can name a folder of Python checks for it to load. A
+    # repository ran its own code on this machine that way (3.4.15, 2026-12-27). In one
+    # word it does not look there. `--config-file` does not stop it.
+    return ["checkov", "--directory=%s" % ctx.target, "-o", "json"], 900
 
 
 def stage_trivy_config(ctx: RunContext) -> Tuple[List[str], int]:
@@ -1341,10 +1352,14 @@ def stage_osv_scanner(ctx: RunContext) -> Tuple[List[str], int]:
     # and grype do. Measured on a review target: the same 27 advisories.
     # Resolving what a manifest pulls in still asks deps.dev about the
     # manifest's packages; `contributes` says so.
+    # --no-ignore: it leaves out what a `.gitignore` names, and git goes on
+    # tracking a file that is named after it was added. One line there took a
+    # lock file and its 9 advisories out (2.7.0, 2026-12-27).
+    whole = ["--no-ignore"] if gitignore_hides_tracked(ctx.target) else []
     return ["osv-scanner", "scan", "source", "-r", "--format", "json",
             "--all-packages", "--allow-no-lockfiles", "--no-call-analysis=all",
             "--offline-vulnerabilities", "--download-offline-databases",
-            ctx.target], 600
+            *whole, ctx.target], 600
 
 
 def stage_syft(ctx: RunContext) -> Tuple[List[str], int]:
@@ -1800,6 +1815,8 @@ class StageSpec(NamedTuple):
     gated: Optional["Gated"] = None
     # A last look at the target before the scan: why it must not run, or "".
     check: Optional[Callable[["RunContext"], str]] = None
+    # The second scan of a tree, without the target's own settings (`second_look`).
+    second_look: bool = False
 
 
 def config_path(raw_path: str, suffix: str = ".config.yaml") -> str:
@@ -2034,7 +2051,9 @@ SERVICES: Dict[str, Service] = {
         "writes, so point it at a throwaway target you own; it does not send "
         "attack payloads (that is activeprobe). It cannot test authorization "
         "or business logic, and an operation missing from the schema is not "
-        "tested — the operation count says how much was covered. It does not "
+        "tested — the operation count says how much was covered. It sends again "
+        "the saved request of each finding from before that it did not hit, "
+        "and only a request that passes closes one. It does not "
         "run when the schema redirects to another host, because the schema "
         "decides what is sent."),
     "authprobe": Service(
@@ -2471,6 +2490,7 @@ __all__ = [
     'DISCOVERY_STAGES',
     'DISPOSITION_SERVICE',
     'DOMAINS',
+    'GITLEAKS_LOG',
     'HADOLINT_CONFIG',
     'HANDED_LIMIT',
     'NOTE_SERVICE',
