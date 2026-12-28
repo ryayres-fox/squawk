@@ -3,10 +3,11 @@
 import json
 import os
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from squawk.core import BASE_TITLE, fingerprint, tool_path
-from squawk.evidence import load_identities
+from squawk.evidence import NAMES_SCHEMA, load_identities
+from squawk.identities import RENAMED_SCANNERS
 from squawk.proc import env, run_cmd
 
 # --------------------------------------------------------------------------- #
@@ -42,8 +43,21 @@ def _baseline_res():
                 r"^\|\s*([\w.-]+)\s*\|\s*(\d+)\s*\|\s*([0-9a-f]{16})\s*\|\s*$",
                 re.MULTILINE),
             "fence": re.compile(r"```\n(.*?)```", re.DOTALL),
+            "names": re.compile(r"^Identity names: (\d+)\s*$", re.MULTILINE),
         }
     return _SUMMARY_RE
+
+
+def _posted_under_old_names(scanner: str, entry: dict) -> dict:
+    """The entry, or an unusable one when its identities are names no finding has any
+    more. A posted set names no run, so it cannot be brought up to date as a run can.
+    Left as it was it would match nothing, and say nothing."""
+    if (scanner not in RENAMED_SCANNERS or entry.get("status") != "ok"
+            or entry.get("names", 1) >= NAMES_SCHEMA):
+        return entry
+    return dict(entry, status="unusable",
+                reason="posted before 0.19.0, which changed how this scanner's findings "
+                       "are named: generate this baseline again and post it")
 
 
 def parse_baseline_text(text: str) -> Dict[str, dict]:
@@ -108,6 +122,10 @@ def parse_baseline_text(text: str) -> Dict[str, dict]:
         entry.update(ids=sorted(set(ids)), status="ok",
                      reason="hash reconciles (%d identities)" % len(ids))
         out[scanner] = entry
+    marked = [int(m.group(1)) for m in rx["names"].finditer(text)]
+    for scanner, entry in out.items():
+        out[scanner] = _posted_under_old_names(
+            scanner, dict(entry, names=max(marked, default=1)))
     # details blocks with no table row are unusable too — no hash to check
     for scanner in slices:
         if scanner not in out:
@@ -124,9 +142,14 @@ def baselines_cache_path(evidence_root: str) -> str:
 def load_baselines(evidence_root: str) -> dict:
     try:
         with open(baselines_cache_path(evidence_root), encoding="utf-8") as fh:
-            return json.load(fh)
+            cache = json.load(fh)
     except (OSError, json.JSONDecodeError):
         return {}
+    # A set pulled by an earlier Squawk is judged by the rule in use now.
+    if isinstance(cache, dict) and isinstance(cache.get("scanners"), dict):
+        cache["scanners"] = {s: _posted_under_old_names(s, e)
+                             for s, e in cache["scanners"].items()}
+    return cache
 
 
 def baseline_identity_set(evidence_root: str) -> Dict[str, set]:
@@ -154,6 +177,47 @@ def resolve_gh_repo(explicit: Optional[str], repo_path: Optional[str]) -> Option
     return None
 
 
+#: Who may write a baseline: someone who belongs to the repository. On a public one anybody
+#: can open an issue with the right title, and a list in it marked this user's findings as
+#: decided. The hash says that a list is whole and nothing of who wrote it.
+MAY_DECIDE = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+_PAGE = 100
+
+
+def _gh_api(gh_repo: str, path: str) -> Any:
+    """What GitHub's API says of one repository, or None. `gh issue view` does not give the
+    standing of an issue's author."""
+    host, _, name = gh_repo.rpartition("/")[0].rpartition("/")
+    where = ["--hostname", host] if host else []
+    full = "%s/%s" % (name, gh_repo.rpartition("/")[2])
+    code, out, _err = run_cmd(["gh", "api", *where, "repos/%s/%s" % (full, path)],
+                              cwd=None, timeout=60)
+    try:
+        return json.loads(out) if code == 0 else None
+    except json.JSONDecodeError:
+        return None
+
+
+def _issue_text(gh_repo: str, number: int) -> Tuple[str, List[str]]:
+    """(what those who may decide wrote in an issue, who else wrote a baseline there)."""
+    parts = [_gh_api(gh_repo, "issues/%d" % number)]
+    page = 1
+    while True:
+        more = _gh_api(gh_repo, "issues/%d/comments?per_page=%d&page=%d" % (number, _PAGE, page))
+        parts += more if isinstance(more, list) else []
+        if not isinstance(more, list) or len(more) < _PAGE:
+            break
+        page += 1
+    text, others = [], []
+    for part in (p for p in parts if isinstance(p, dict)):
+        body = str(part.get("body") or "")
+        if part.get("author_association") in MAY_DECIDE:
+            text.append(body)
+        elif parse_baseline_text(body):
+            others.append(str((part.get("user") or {}).get("login") or "somebody"))
+    return "\n\n".join(text), sorted(set(others))
+
+
 def sync_baselines(evidence_root: str, gh_repo: str) -> Tuple[bool, str, dict]:
     """Pull baseline issues via gh (read-only) and cache the reconciled sets."""
     if not tool_path("gh"):
@@ -174,26 +238,21 @@ def sync_baselines(evidence_root: str, gh_repo: str) -> Tuple[bool, str, dict]:
 
     merged: Dict[str, dict] = {}
     used_issue = None
+    strangers: List[str] = []
     for issue in sorted(issues, key=lambda i: i["number"], reverse=True):
-        code, out, _err = run_cmd(
-            ["gh", "issue", "view", str(issue["number"]), "--repo", gh_repo,
-             "--json", "body,comments"], cwd=None, timeout=60)
-        if code != 0:
-            continue
-        try:
-            data = json.loads(out)
-        except json.JSONDecodeError:
-            continue
-        text = (data.get("body") or "") + "\n\n" + "\n\n".join(
-            c.get("body", "") for c in (data.get("comments") or []))
+        text, others = _issue_text(gh_repo, int(issue["number"]))
+        strangers += others
         parsed = parse_baseline_text(text)
         if parsed:
             merged = parsed
             used_issue = issue["number"]
             break  # newest issue with any baseline section wins
 
+    left_out = (" · left out: a baseline by %s, who is no owner, member or collaborator of it"
+                % ", ".join(sorted(set(strangers)))) if strangers else ""
     if not merged:
-        return False, "no '## Diff baseline' section found in any candidate issue", {}
+        return False, ("no '## Diff baseline' section found in any candidate issue%s"
+                       % left_out), {}
 
     cache = {"repo": gh_repo, "issue": used_issue,
              "synced_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -203,8 +262,8 @@ def sync_baselines(evidence_root: str, gh_repo: str) -> Tuple[bool, str, dict]:
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(cache, fh, indent=2)
     ok_n = sum(1 for e in merged.values() if e["status"] == "ok")
-    return True, ("issue #%s: %d scanner(s) reconcile, %d unusable"
-                  % (used_issue, ok_n, len(merged) - ok_n)), cache
+    return True, ("%s issue #%s: %d scanner(s) reconcile, %d unusable%s"
+                  % (gh_repo, used_issue, ok_n, len(merged) - ok_n, left_out)), cache
 
 
 def generate_baseline_comments(run_dir: str) -> List[str]:
@@ -217,6 +276,7 @@ def generate_baseline_comments(run_dir: str) -> List[str]:
               "| scanner | findings | sha256 |", "|---|---|---|"]
     for tool, ids in sorted(identities.items()):
         header.append("| %s | %d | %s |" % (tool, len(ids), fingerprint(ids)))
+    header += ["", "Identity names: %d" % NAMES_SCHEMA]
     comments: List[str] = ["\n".join(header)]
 
     budget = GH_COMMENT_CAP - 2000  # headroom for wrapper text
@@ -253,6 +313,7 @@ def generate_baseline_comments(run_dir: str) -> List[str]:
 
 __all__ = [
     'GH_COMMENT_CAP',
+    'MAY_DECIDE',
     'baseline_identity_set',
     'baselines_cache_path',
     'generate_baseline_comments',

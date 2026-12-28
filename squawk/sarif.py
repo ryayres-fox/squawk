@@ -21,7 +21,7 @@ matched credentials.
 """
 import re
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from squawk.core import __version__, mask_account, redact_identifiers
 
@@ -59,7 +59,9 @@ def _artifact_location(path: str) -> Dict[str, Any]:
     """A finding's location. Relative where the finding is relative, which is
     what a stable identity already guarantees; an absolute path or a URL is
     passed through as a URI so a DAST finding still points somewhere."""
-    return {"uri": path or "unknown"}
+    if "://" in path:
+        return {"uri": quote(path, safe="%/:?#[]@!$&'()*+,;=~")}
+    return {"uri": quote(path, safe="/@+,=~") or "unknown"}
 
 
 def _located(man: Dict[str, Any], finding: Dict[str, Any]) -> Dict[str, Any]:
@@ -95,6 +97,9 @@ def _result_for(finding: Dict[str, Any], rule_index: int) -> Dict[str, Any]:
         "partialFingerprints": {"squawkIdentity/v1": finding.get("identity") or ""},
         "properties": {"severity": sev, "scanner": finding.get("scanner") or ""},
     }
+    if detail.get("not_seen"):
+        out["message"]["text"] += " (not seen in this scan, still open: %s)" % (
+            redact_identifiers(str(detail["not_seen"])))
     line = detail.get("line")
     if isinstance(line, int) and line > 0:
         out["locations"][0]["physicalLocation"]["region"] = {"startLine": line}
@@ -120,8 +125,10 @@ def _rules_for(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             rule["fullDescription"] = {"text": desc}
         if detail.get("remediation"):
             rule["help"] = {"text": redact_identifiers(detail["remediation"])}
-        if detail.get("reference"):
-            rule["helpUri"] = detail["reference"]
+        # One address, which is all the field may hold; a finding can cite several.
+        address = re.search(r"https?://[^\s,<>\"]+", str(detail.get("reference") or ""))
+        if address:
+            rule["helpUri"] = address.group(0)
         rules.append(rule)
     return rules
 

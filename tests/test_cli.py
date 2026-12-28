@@ -159,7 +159,7 @@ class TestAStoppedRunKeepsWhatItSaw:
         root = str(tmp_path / "ev")
         _patch_all(monkeypatch, "tool_path", lambda name: "/usr/bin/" + name)
 
-        def ctrl_c(cmd, cwd, timeout):
+        def ctrl_c(cmd, cwd, timeout, **_k):
             exc = KeyboardInterrupt()
             exc.squawk_output = ("partial report line\n", "requests 445 of 12581\n")
             raise exc
@@ -302,7 +302,7 @@ class TestACtrlCEndsInOneLine:
         (tmp / "a.tf").write_text('resource "x" "y" {}\n', encoding="utf-8")
         _patch_all(monkeypatch, "tool_path", lambda name: "/usr/bin/" + name)
 
-        def ctrl_c(cmd, cwd, timeout):
+        def ctrl_c(cmd, cwd, timeout, **_k):
             raise KeyboardInterrupt
         _patch_all(monkeypatch, "run_cmd", ctrl_c)
         monkeypatch.setattr(squawk.engine, "record_aborted_run", lambda run_dir, reason: False)
@@ -636,3 +636,15 @@ class TestStopHonoursThePortItWasGiven:
         out = capsys.readouterr().out
         assert killed == [], "the CLI dropped the port and stopped the server"
         assert rc == 2 and "Refusing to stop" in out, out
+
+
+def test_a_clock_set_back_during_a_run_does_not_change_how_long_it_took(
+        tmp_path, capsys, monkeypatch):
+    """A run whose clock was corrected in the middle said it took -3734 seconds."""
+    clock = iter([5000.0, 1266.0, 1266.0, 1266.0])
+    monkeypatch.setattr(squawk.cli.time, "time", lambda: next(clock))
+    monkeypatch.setattr(squawk.cli, "execute_service",
+                        lambda *_a, **_k: {"run_id": "r1", "run_dir": str(tmp_path)})
+    squawk.cli._execute_until_stopped(squawk.SERVICES["contraband"], str(tmp_path),
+                                      str(tmp_path), "", lambda _ev: None, None, "")
+    assert "Run r1  \u00b7  0s" in capsys.readouterr().out

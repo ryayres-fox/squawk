@@ -5,7 +5,7 @@ import functools
 import json
 import os
 import time
-from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple, Union
 
 from squawk.core import (
     FEEDS_DIRNAME,
@@ -16,6 +16,7 @@ from squawk.core import (
     sha256_file,
     walk_chain,
 )
+from squawk.identities import RENAMED_SCANNERS, findings_today
 
 # --------------------------------------------------------------------------- #
 # Evidence reading — the run directory is the source of truth. Nothing here
@@ -104,6 +105,36 @@ def tools_and_unread(rows: Iterable[Tuple[str, str, Optional[dict]]]
     return ok, {t: frozenset(held) for t, held in unread.items() if t in ok}
 
 
+#: The scanners that send new requests on every run, so that a finding missing from one
+#: is not fixed until its own request was sent again and passed (`replays`).
+REPLAYED_SCANNERS = frozenset({"schemathesis"})
+#: Squawk's own probes that log in. Each says which findings it could have made
+#: again (`replays.keep_unjudged`).
+JUDGING_PROBES = frozenset({"authz", "webauth"})
+
+
+def _tested_again(rows: Iterable[dict]) -> Tuple[FrozenSet[str], Dict[str, Dict[str, str]]]:
+    """From a run's ledger: the scanners in it whose missing findings were not tested
+    again, and {scanner: {identity: why}} for the findings it holds that it did not see.
+    Untested are, in runs from before 0.19.0, the API scanner, the probes that log in, and
+    one that obeyed a file in the target and was not asked again without it (`second_look`)."""
+    untested: Set[str] = set()
+    not_seen: Dict[str, Dict[str, str]] = {}
+    for row in rows:
+        ran = row.get("ran") or {}
+        if row["tool"] in REPLAYED_SCANNERS:
+            tested = ran.get("replays")
+        elif row["tool"] in JUDGING_PROBES:
+            tested = ran.get("judged")
+        else:
+            tested = ran.get("second_look", None if ran.get("tree_config") else {})
+        if not isinstance(tested, dict):
+            untested.add(row["tool"])
+        elif tested.get("not_seen"):
+            not_seen.setdefault(row["tool"], {}).update(tested["not_seen"])
+    return frozenset(untested), not_seen
+
+
 def _paths_found(run_dir: str) -> Dict[Tuple[str, str], str]:
     """{(scanner, identity): path} for what a run found."""
     return {(f.get("scanner", ""), f.get("identity", "")): f.get("path", "")
@@ -169,6 +200,7 @@ def list_runs(evidence_root: str) -> List[dict]:
         man["_ok_tools"], man["_unread"] = tools_and_unread(
             (row["tool"], row.get("status", ""), row.get("ran"))
             for row in ([] if man.get("aborted") else man.get("ledger", [])))
+        man["_untested"], man["_not_seen"] = _tested_again(man.get("ledger", []))
         runs.append(man)
     runs.sort(key=lambda m: m.get("run_id", ""), reverse=True)
     return runs
@@ -203,20 +235,70 @@ def count_runs(evidence_root: str) -> int:
     return n
 
 
-def load_identities(run_dir: str) -> Dict[str, List[str]]:
+def _recorded(run_dir: str, name: str, empty: Any) -> Any:
+    """What a run's own file says, or `empty` when it cannot be read."""
     try:
-        with open(os.path.join(run_dir, "identities.json"), encoding="utf-8") as fh:
+        with open(os.path.join(run_dir, name), encoding="utf-8") as fh:
             return json.load(fh)
     except (OSError, ValueError):
+        return empty
+
+
+def _has_old_names(run_dir: str) -> bool:
+    """Whether this run was written before NAMES_SCHEMA, when some identities were
+    named otherwise. A run whose manifest cannot be read is taken as it stands."""
+    man = _recorded(run_dir, MANIFEST_FILE, None)
+    version = man.get("schema_version", 1) if isinstance(man, dict) else NAMES_SCHEMA
+    return isinstance(version, int) and version < NAMES_SCHEMA
+
+
+def names_today(run_dir: str) -> Dict[Tuple[str, str], List[str]]:
+    """{(scanner, identity as recorded): the identities it has today} for what an older
+    run found under a name that has changed. Empty for a run that needs none."""
+    old = [f for f in _recorded(run_dir, "findings.json", [])
+           if f.get("scanner") in RENAMED_SCANNERS]
+    if not old or not _has_old_names(run_dir):
         return {}
+    out: Dict[Tuple[str, str], List[str]] = {}
+    for f in old:
+        names = out.setdefault((str(f.get("scanner")), str(f.get("identity"))), [])
+        names.extend(str(n.get("identity")) for n in findings_today(f)
+                     if n.get("identity") not in names)
+    return out
+
+
+def names_shown(run_dir: str, identity: str) -> List[str]:
+    """What the row a report printed for `identity` is named today, from an older run,
+    or nothing when the run does not hold it. A report printed one row per identity, with
+    the last place found under it, so of two regions it showed one."""
+    for f in reversed(_recorded(run_dir, "findings.json", [])):
+        if f.get("identity") == identity:
+            return [str(n.get("identity")) for n in
+                    (findings_today(f) if _has_old_names(run_dir) else [f])]
+    return []
+
+
+def load_identities(run_dir: str) -> Dict[str, List[str]]:
+    """{scanner: identities} a run recorded, under the names they have today."""
+    ids: Dict[str, List[str]] = _recorded(run_dir, "identities.json", {})
+    if not RENAMED_SCANNERS.intersection(ids):
+        return ids
+    today = names_today(run_dir)
+    if not today:
+        return ids
+    return {tool: sorted({n for i in held for n in today.get((tool, i), [i])})
+            for tool, held in ids.items()}
 
 
 def load_findings(run_dir: str) -> List[dict]:
-    try:
-        with open(os.path.join(run_dir, "findings.json"), encoding="utf-8") as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
-        return []
+    """What a run found, under the names in use today. Every page, diff, deadline and
+    export reads a run through here or `load_identities`, so an older run is brought up
+    to date in one place and its files stay as they were sealed."""
+    found: List[dict] = _recorded(run_dir, "findings.json", [])
+    if (not any(f.get("scanner") in RENAMED_SCANNERS for f in found)
+            or not _has_old_names(run_dir)):
+        return found
+    return [n for f in found for n in findings_today(f)]
 
 
 def target_key(man: dict) -> str:
@@ -230,7 +312,8 @@ def diff_runs(older: dict, newer: dict) -> Dict[str, dict]:
     """Per-scanner identity diff. A scanner that did not run OK in BOTH runs is
     reported as silent, never as resolved — otherwise a one-tool run would read
     as everything else being fixed. A finding in a file the newer run did not
-    read in full is under `not_read`, and is not removed."""
+    read in full is under `not_read`, and is not removed. One the newer run did not
+    see and could not show fixed is under `not_seen`, and is not removed either."""
     old_ids = load_identities(older["_dir"])
     new_ids = load_identities(newer["_dir"])
     old_ok = older.get("_ok_tools", set())
@@ -244,9 +327,14 @@ def diff_runs(older: dict, newer: dict) -> Dict[str, dict]:
                 paths = _paths_found(older["_dir"])
                 held = {i for i in o - n
                         if paths.get((tool, i), "") in newer["_unread"][tool]}
-            out[tool] = {"silent": False,
-                         "added": sorted(n - o), "removed": sorted(o - n - held),
-                         "unchanged": len(o & n)}
+            not_seen = set(newer.get("_not_seen", {}).get(tool, ()))
+            if tool in newer.get("_untested", ()):
+                not_seen |= o - n
+            out[tool] = {"silent": False, "added": sorted(n - o - not_seen),
+                         "removed": sorted(o - n - held - not_seen),
+                         "unchanged": len((o & n) - not_seen)}
+            if not_seen:
+                out[tool]["not_seen"] = sorted(not_seen)
             if held:
                 out[tool]["not_read"] = sorted(held)
         else:
@@ -297,8 +385,8 @@ def finding_history(root: str, man: dict) -> Dict[str, dict]:
     hist: Dict[str, dict] = {}
     for run in same:
         rid = run["run_id"]
-        for ids in load_identities(run["_dir"]).values():
-            for ident in ids:
+        for tool, ids in load_identities(run["_dir"]).items():
+            for ident in set(ids).difference(run["_not_seen"].get(tool, ())):
                 h = hist.setdefault(ident, {"first": rid, "last": rid, "runs": 0})
                 h["last"] = rid
                 h["runs"] += 1
@@ -319,9 +407,11 @@ def remediation_timeline(root: str, man: dict) -> Dict[Tuple[str, str], dict]:
     regressed, if it had been resolved); absent from such a run after having
     been seen is resolved, dated to that run. A run where the scanner was a
     gap, an error or skipped changes nothing, so a disabled scanner never reads
-    as a fix. Nor does a file the scanner did not read in full. Reconstructed
-    from the immutable run evidence rather than kept in a mutable ledger, so it
-    cannot drift from what was recorded."""
+    as a fix. Nor does a file the scanner did not read in full, nor a request the
+    API scanner did not happen to send: such a finding is open, and
+    `not_seen_in` names the newest run that missed it. Reconstructed from the
+    immutable run evidence rather than kept in a mutable ledger, so it cannot
+    drift from what was recorded."""
     key = target_key(man)
     same = sorted((m for m in list_runs(root)
                    if target_key(m) == key and m["run_id"] <= man["run_id"]),
@@ -338,6 +428,7 @@ def remediation_timeline(root: str, man: dict) -> Dict[Tuple[str, str], dict]:
         ids = load_identities(run["_dir"])
         for tool in sorted(run.get("_ok_tools", set())):
             present = set(ids.get(tool, []))
+            not_seen = run["_not_seen"].get(tool, {})
             for ident in sorted(present):
                 h = state.get((tool, ident))
                 if h is None:
@@ -345,7 +436,13 @@ def remediation_timeline(root: str, man: dict) -> Dict[Tuple[str, str], dict]:
                         "first_seen": rid, "last_seen": rid, "runs": 1,
                         "status": "open", "resolved_on": None,
                         "regressed_on": None, "regressions": 0}
+                    if ident in not_seen:            # the run that saw it is gone
+                        state[(tool, ident)]["not_seen_in"] = rid
                     continue
+                if ident in not_seen:
+                    h["not_seen_in"] = rid
+                    continue
+                h.pop("not_seen_in", None)
                 h["runs"] += 1
                 h["last_seen"] = rid
                 if h["status"] == "resolved":
@@ -358,6 +455,10 @@ def remediation_timeline(root: str, man: dict) -> Dict[Tuple[str, str], dict]:
                     continue
                 if unread and paths(h["last_seen"]).get((t, ident), "") in unread:
                     continue
+                if tool in run["_untested"]:
+                    h["not_seen_in"] = rid
+                    continue
+                h.pop("not_seen_in", None)
                 h["status"] = "resolved"
                 h["resolved_on"] = rid
     return state
@@ -394,13 +495,24 @@ def history_entries(root: str, man: dict) -> Tuple[Dict[Tuple[str, str], dict], 
     now (runs older than the file). The flag says which, so a page can say
     whether it is reading a record or computing one."""
     doc = load_history(man.get("_dir", ""))
-    if doc is not None:
-        out: Dict[Tuple[str, str], dict] = {}
-        for e in doc["entries"]:
-            if isinstance(e, dict):
-                out[(str(e.get("scanner", "")), str(e.get("identity", "")))] = e
+    if doc is None:
+        return remediation_timeline(root, man), False
+    out: Dict[Tuple[str, str], dict] = {}
+    for e in doc["entries"]:
+        if isinstance(e, dict):
+            out[(str(e.get("scanner", "")), str(e.get("identity", "")))] = e
+    old = {k for k in out if k[0] in RENAMED_SCANNERS}
+    if not old or doc.get("schema_version", 1) >= NAMES_SCHEMA:
         return out, True
-    return remediation_timeline(root, man), False
+    # Written under names that have changed. Two old names can hold the same finding,
+    # so their dates cannot be carried over one by one: they are worked out again. An
+    # entry whose run is gone cannot be, and stays as it was recorded.
+    here = {m["run_id"] for m in list_runs(root)}
+    kept = {k: e for k, e in out.items()
+            if k not in old or e.get("last_seen") not in here}
+    fresh = remediation_timeline(root, man)
+    kept.update((k, e) for k, e in fresh.items() if k[0] in RENAMED_SCANNERS)
+    return kept, False
 
 
 # --------------------------------------------------------------------------- #
@@ -418,7 +530,12 @@ def history_entries(root: str, man: dict) -> Tuple[Dict[Tuple[str, str], dict], 
 # person who holds the files, not proof of authorship to a third party.
 # --------------------------------------------------------------------------- #
 
-SCHEMA_VERSION = 1
+# 2 (2026-12-26): an API check is named by its operation, and a cloud resource with its
+# region. The files did not change shape. The number tells a reader which names a run was
+# written with, and keeps a Squawk that knows only the old ones from calling every such
+# finding fixed and new.
+SCHEMA_VERSION = 2
+NAMES_SCHEMA = 2
 MANIFEST_FILE = "manifest.json"
 DIGEST_FILE = "digest.json"
 PRUNE_RECORD = "pruned.json"
@@ -1112,10 +1229,13 @@ __all__ = [
     'DIGEST_FILE',
     'DROPPED_FILE',
     'HISTORY_FILE',
+    'JUDGING_PROBES',
     'LATER_FILES',
     'MANIFEST_FILE',
+    'NAMES_SCHEMA',
     'PRUNE_RECORD',
     'REMEDIATION_STATES',
+    'REPLAYED_SCANNERS',
     'RETENTION_VERSION',
     'SCHEMA_VERSION',
     'STARTED_FILE',
@@ -1140,6 +1260,8 @@ __all__ = [
     'load_history',
     'load_identities',
     'load_verify',
+    'names_shown',
+    'names_today',
     'previous_run',
     'record_aborted_run',
     'record_aborted_runs',

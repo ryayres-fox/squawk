@@ -39,6 +39,11 @@ _BODY_LIMIT = 10 * 1024 * 1024      # bytes, for a request and for an answer
 CUT_STATUS = 599
 
 
+#: Answers that come from in front of the app: a rate limit, or a gateway with nothing
+#: behind it. A check that reads one has not tested the app.
+TURNED_AWAY = frozenset({429, 502, 503, 504})
+
+
 class AnswerCut(Exception):
     """An answer that was not read to its end. Its text says why, and `got` is
     the part that came: what is in it is there, what is not in it is unknown."""
@@ -269,6 +274,10 @@ class Scope:
             raise ValueError("no host in the target, or it does not resolve")
         self._known: Set[str] = {*self.connect_to, *resolved_addresses(self.host)}
 
+    def names(self) -> List[str]:
+        """The target's name and every address known for it."""
+        return sorted({self.host, *self._known})
+
     def holds(self, host: str) -> bool:
         """Whether `host` is the target. A second name for the same address is:
         an app that sends its address to its own name is still one app."""
@@ -460,6 +469,7 @@ def _host_asked(head: bytes) -> str:
 
 __all__ = [
     'CUT_STATUS',
+    'TURNED_AWAY',
     'AnswerCut',
     'ForwardRelay',
     'LoopbackRelay',

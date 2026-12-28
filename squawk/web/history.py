@@ -50,6 +50,9 @@ def _diff_cell(info: dict) -> str:
         parts.append("<span class='removed'>&minus;%d resolved</span>" % len(info["removed"]))
     if info.get("not_read"):
         parts.append("<span class='silent'>%d in files not read</span>" % len(info["not_read"]))
+    if info.get("not_seen"):
+        parts.append("<span class='silent'>%d not seen, still open</span>"
+                     % len(info["not_seen"]))
     if not parts:
         parts.append("<span class='muted'>no change (%d)</span>" % info["unchanged"])
     return " · ".join(parts)

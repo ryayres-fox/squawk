@@ -17,6 +17,7 @@ from squawk.analysis import (
     correlation_findings,
     scanner_differential,
 )
+from squawk.api_guard import held_to_the_api
 from squawk.core import (
     DISPOSITION_FIELDS,
     DISPOSITION_SECTIONS,
@@ -28,6 +29,8 @@ from squawk.core import (
     SEVERITY_ORDER,
     TOOL_CONFIG_NOTES,
     TOOL_PREFLIGHT,
+    TRACKED_DIRS,
+    TREE_CONFIG_FILES,
     Coverage,
     Finding,
     Inventory,
@@ -37,6 +40,7 @@ from squawk.core import (
     __version__,
     _rel,
     build_id,
+    contaminated_dirs,
     fingerprint,
     human_seconds,
     is_contaminated,
@@ -53,6 +57,8 @@ from squawk.core import (
 )
 from squawk.evidence import (
     HISTORY_FILE,
+    JUDGING_PROBES,
+    REPLAYED_SCANNERS,
     SCHEMA_VERSION,
     chain_fields,
     hash_run_files,
@@ -65,6 +71,7 @@ from squawk.evidence import (
     write_digest,
     write_json,
 )
+from squawk.git_view import is_shallow, own_git, tracked_files
 from squawk.probes import target_silent
 from squawk.proc import (
     STOP_REQUESTED,
@@ -75,6 +82,7 @@ from squawk.proc import (
     run_cmd,
 )
 from squawk.relay import ScopeGate
+from squawk.replays import keep_unjudged, settle_missing
 from squawk.scanners import (
     FILE_BY_FILE,
     JSON_LINES,
@@ -85,6 +93,14 @@ from squawk.scanners import (
     mark_ignored,
     report_unreadable,
     stage_coverage,
+)
+from squawk.second_look import (
+    SECOND_LOOK,
+    CannotLook,
+    compare_looks,
+    held_open,
+    state_of,
+    without_target_files,
 )
 from squawk.stages import (
     DISPOSITION_SERVICE,
@@ -124,24 +140,17 @@ _UNRECOGNISED = re.compile(r"unrecognized arguments: (?P<args>.+)$")
 # Where a tool reads arguments that did not come from the command line. Named
 # so the sentence can point at the file rather than leave a reader hunting.
 _OWN_CONFIG = {
-    "checkov": "a .checkov.yaml or .checkov.yml in the scanned tree, whose "
+    "checkov": "a .checkov.yaml or .checkov.yml in your home directory, whose "
                "keys checkov turns into command-line arguments",
 }
 
-# And what to do about it. Naming the cause left the reader with a diagnosis
-# and no move: a repository carrying its own checkov configuration loses
-# checkov on every run of `preflight` and `compliance`, which is two services
-# down to a coverage gap until somebody works out the remedy. Measured against
-# checkov 3.2.459: `--config-file` does NOT override the tree's own file, and the
-# working directory makes no difference — checkov reads it from the directory
-# being scanned. So there is no flag Squawk can add, and adding one that
-# silently overrode the operator's configuration would be the wrong fix even
-# if it existed. The file is the remedy, so the file is what the line names.
+# And what to do about it. Naming the cause left the reader with a diagnosis and no
+# move. checkov reads that file whatever `--config-file` names, so the file is the
+# remedy. It no longer reads the one in the scanned tree (`stages.stage_checkov`).
 _OWN_CONFIG_FIX = {
-    "checkov": "checkov reads that file from the scanned tree whatever this "
-               "run passes — --config-file does not override it — so the keys "
-               "in it have to be ones checkov itself accepts, or the file has "
-               "to go",
+    "checkov": "checkov reads that file whatever this run passes — --config-file does "
+               "not override it — so the keys in it have to be ones checkov itself "
+               "accepts, or the file has to go",
 }
 
 
@@ -423,7 +432,7 @@ def _run_scanner(cmd: List[str], spec: "StageSpec", raw_file: str, timeout: int,
     and what the gate refused. If the gate cannot be put in place, the scanner
     does not start."""
     if spec.gated is None:
-        return _run_and_keep(cmd, spec, raw_file, timeout)
+        return _run_and_keep(cmd, spec, raw_file, timeout, target, ran)
     try:
         gate = ScopeGate(target, spec.gated.crawl_first)
     except (OSError, ValueError) as exc:
@@ -435,7 +444,7 @@ def _run_scanner(cmd: List[str], spec: "StageSpec", raw_file: str, timeout: int,
             return 1, "", "not started: %s" % exc
         ran["command"] = list(cmd)
         try:
-            return _run_and_keep(cmd, spec, raw_file, timeout)
+            return _run_and_keep(cmd, spec, raw_file, timeout, target, ran)
         finally:
             if gate.refused:
                 ran["off_target"] = dict(gate.refused)
@@ -444,14 +453,21 @@ def _run_scanner(cmd: List[str], spec: "StageSpec", raw_file: str, timeout: int,
 
 
 def _run_and_keep(cmd: List[str], spec: "StageSpec", raw_file: str,
-                  timeout: int) -> Tuple[int, str, str]:
-    """run_cmd; if the run is stopped mid-scan, keep what the scanner had
+                  timeout: int, target: str, ran: dict) -> Tuple[int, str, str]:
+    """run_cmd, with Squawk's own git directory for a scanner that runs git on
+    the target (`git_view`), and its hook for one that reads an API's schema
+    (`api_guard`). If the run is stopped mid-scan, keep what the scanner had
     printed in raw/ before the stop goes on up."""
+    where = os.path.dirname(raw_file) if spec.cwd_raw else None
     try:
-        code, out, err = run_cmd(
-            cmd, cwd=os.path.dirname(raw_file) if spec.cwd_raw else None, timeout=timeout)
+        with own_git(spec.tool, target, where) as own, held_to_the_api(
+                spec.tool, target, raw_file, ran) as held:
+            code, out, err = run_cmd(cmd, cwd=where, timeout=timeout,
+                                     extra_env={**own, **held})
         keeps = STDERR_KEEPS.get(spec.tool)
         return code, out, keeps(err) if keeps else err
+    except (OSError, ValueError) as exc:
+        return 1, "", "not started: %s" % exc
     except BaseException as exc:
         _keep_stopped_output(exc, spec, raw_file)
         raise
@@ -585,6 +601,12 @@ def _run_watched_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
     if ctx.scope == "url" and not ctx.target_answered:
         ctx.target_answered = not target_silent(ctx.target)
     res = _run_one_stage(spec, ctx, raw_file, base, run_dir, progress=progress)
+    if spec.tool in REPLAYED_SCANNERS and res.status == "ok":
+        res = _with_replays(res, ctx, raw_file)
+    if spec.tool in JUDGING_PROBES and res.status == "ok":
+        res = _with_unjudged(res, ctx, raw_file)
+    if spec.tool in TREE_CONFIG_FILES or (res.ran or {}).get("tree_config"):
+        res = _with_second_look(res, spec, ctx, raw_file, base, run_dir, progress)
     if not ctx.target_answered or res.status == "skipped":
         return res
     tries, pause = _ASK_AGAIN
@@ -604,6 +626,131 @@ def _run_watched_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
         ran=dict(res.ran or {}, target_gone=why))
 
 
+def _with_replays(res: StageResult, ctx: RunContext, raw_file: str) -> StageResult:
+    """The stage's result, with each finding that was open and is missing from this scan
+    decided by its own request (`replays`). Only a finished scan gets here: a gap closes
+    nothing."""
+    ran = dict(res.ran or {})
+    settled = settle_missing(res.findings, res.tool, ctx, raw_file, ran.get("extra_args"))
+    ran["replays"] = settled.record
+    for note in settled.notes:
+        LOG.info("%s: %s", res.tool, note)
+    detail = res.detail.replace(_count_detail(res.findings), _count_detail(settled.findings), 1)
+    return res._replace(findings=settled.findings, ran=ran,
+                        detail="  ·  ".join([detail, *settled.notes]))
+
+
+def _with_unjudged(res: StageResult, ctx: RunContext, raw_file: str) -> StageResult:
+    """The stage's result, with each open finding the probe did not look for still in it."""
+    kept, why = keep_unjudged(res.findings, res.tool, ctx, raw_file)
+    ran = {**(res.ran or {}), "judged": {"not_seen": why}}
+    return _recounted(res, res.findings + kept, [
+        "%d of them not looked for this time and still open" % len(why)] if why else [], ran)
+
+
+def _usable(res: StageResult) -> bool:
+    """Whether a scan finished, but for files it named as not read in full."""
+    ran = res.ran or {}
+    return res.status == "ok" or (res.status == "gap" and bool(
+        ran.get("rest_read") or ran.get("gap_accepted")))
+
+
+def _with_second_look(res: StageResult, spec: StageSpec, ctx: RunContext, raw_file: str,
+                      base: str, run_dir: str,
+                      progress: Optional[Callable[[dict], None]] = None) -> StageResult:
+    """The stage's result once the target's own files can neither hide a finding nor close
+    one (`second_look`). A scan that did not finish is left as it is: it closes nothing."""
+    files = (res.ran or {}).get("tree_config") or []
+    state = state_of(ctx.target, files)
+    if files and res.document_ok and res.status in ("ok", "gap"):
+        res = _asked_again(res, spec, ctx, raw_file, base, run_dir, files, state, progress)
+    if not _usable(res):
+        return res
+    kept, why = held_open(res.findings, spec.tool, ctx, state)
+    if not why:
+        return res
+    ran = dict(res.ran or {})
+    ran["second_look"] = {**(ran.get("second_look") or {}), "not_seen": why}
+    return _recounted(res, res.findings + kept,
+                      ["%d of them not seen this time and still open" % len(why)], ran)
+
+
+def _recounted(res: StageResult, findings: List[Finding], notes: List[str],
+               ran: dict) -> StageResult:
+    """The result with these findings, their count on its line, and these notes after it."""
+    detail = res.detail.replace(_count_detail(res.findings), _count_detail(findings), 1)
+    return res._replace(findings=findings, ran=ran, detail="  ·  ".join([detail, *notes]))
+
+
+def _asked_again(res: StageResult, spec: StageSpec, ctx: RunContext, raw_file: str,
+                 base: str, run_dir: str, files: List[str], state: str,
+                 progress: Optional[Callable[[dict], None]]) -> StageResult:
+    """The scan and a second one without the target's `files`, as one result."""
+    stem, ext = os.path.splitext(raw_file)
+    ran = dict(res.ran or {})
+    named = _name_some(files)
+    second, failed = None, ""
+    try:
+        with without_target_files(spec, ctx, base) as (again, its_base):
+            second = _run_one_stage(again, ctx, stem + SECOND_LOOK + ext, its_base, run_dir,
+                                    progress=progress)
+    except (CannotLook, OSError) as exc:
+        failed = str(exc)
+    if second is not None and not _usable(second):
+        failed = second.detail
+    found = second.findings if second is not None else []
+    both = compare_looks(res.findings, found, spec.tool, files, "" if failed else state)
+    also = (second.ran if second is not None else None) or {}
+    ran["second_look"] = {
+        "command": also.get("command"), "elapsed": also.get("elapsed"),
+        "exit_code": also.get("exit_code"), "evidence": second.raw_file if second else None,
+        "state": state, "hidden": both.hidden, "target_rule": both.target_rule}
+    notes = ["%d of them hidden by the target's own %s" % (len(both.hidden), named)
+             if both.hidden else "the target's own %s hides nothing" % named]
+    if both.hidden:
+        LOG.warning("%s: the target's own %s hid %d finding(s)", spec.tool, named,
+                    len(both.hidden))
+    if second is None or failed:
+        LOG.warning("GAP %s was not asked again in full without %s: %s", spec.tool, named, failed)
+        ran["second_look"]["failed"] = failed
+        for mark in ("rest_read", "gap_accepted"):
+            ran.pop(mark, None)
+        notes = [*(notes if both.hidden else []), "the target's own %s can hide findings, and the "
+                 "scan without it did not finish: %s" % (named, failed)]
+        return _recounted(res._replace(status="gap"), both.findings, notes, ran)
+    lead = _joined(res, second, ran, notes)
+    return _recounted(lead, both.findings, notes, ran)
+
+
+def _joined(res: StageResult, second: StageResult, ran: dict, notes: List[str]) -> StageResult:
+    """The scan whose line stands for both. The second read at least as much, so it is that
+    one, unless the first did not finish. A first scan that read nothing because the
+    target's file left everything out has been made good by the second. Files only the second
+    scan met and could not read in full go into `ran`, and into `notes`."""
+    nothing = (res.status == "gap" and res.coverage is not None
+               and res.coverage.examined == 0 and not res.findings)
+    also = second.ran or {}
+    for mark in ("rest_read", "gap_accepted"):
+        gaps = [r.ran or {} for r in (res, second) if r.status == "gap" and not (
+            nothing and r is res)]
+        ran.pop(mark, None)
+        if gaps and all(g.get(mark) for g in gaps):
+            ran[mark] = True
+    ran["unparsed"] = sorted({*(ran.get("unparsed") or []), *(also.get("unparsed") or [])})
+    if not ran["unparsed"]:
+        del ran["unparsed"]
+    for mark in ("accepted", "acceptance_ended"):
+        if also.get(mark):
+            ran[mark] = {**(ran.get(mark) or {}), **also[mark]}
+    if res.status == "gap" and not nothing:
+        more = sorted(set(also.get("unparsed") or []) - set((res.ran or {}).get("unparsed") or []))
+        if more:
+            notes.append("%d more file(s) not read in full without it: %s"
+                         % (len(more), _name_some(more)))
+        return res
+    return second._replace(raw_file=res.raw_file)
+
+
 def _announce_budget(spec: StageSpec, ran: dict,
                      progress: Optional[Callable[[dict], None]]) -> None:
     """Announce the budget before the wait, not after it. A scanner publishes no
@@ -613,7 +760,8 @@ def _announce_budget(spec: StageSpec, ran: dict,
     nobody measured."""
     if progress:
         progress({"phase": "budget", "tool": spec.tool, "mode": spec.mode,
-                  "timeout": ran["timeout"], "timeout_from": ran["timeout_from"]})
+                  "timeout": ran["timeout"], "timeout_from": ran["timeout_from"],
+                  "again": spec.second_look})
 
 
 def _is_a_document(tool: str, out: str) -> bool:
@@ -861,12 +1009,14 @@ def _note_what_changes_the_scan(spec: StageSpec, cmd: List[str], ran: dict,
         ran["tool_config"] = narrows
         LOG.warning("%s reads its own configuration, which changes what it runs: %s",
                     spec.tool, "; ".join(narrows))
-    in_tree = tree_config_found(spec.tool, target, spec.mode)
-    if in_tree:
+    in_tree = [] if spec.second_look else tree_config_found(spec.tool, target, spec.mode)
+    if in_tree and spec.tool == "checkov":
+        ran["target_files_unused"] = in_tree
+    elif in_tree:
         ran["tree_config"] = in_tree
-        LOG.warning("%s obeys files in the target, which can hide findings: %s",
+        LOG.warning("%s obeys files in the target, so it is asked again without them: %s",
                     spec.tool, ", ".join(in_tree))
-    if spec.tool == "gitleaks" and "--no-git" not in cmd and _is_shallow(target):
+    if spec.tool == "gitleaks" and "--no-git" not in cmd and is_shallow(target):
         ran["shallow"] = True
     aside = env_set_aside(cmd)
     if aside:
@@ -874,14 +1024,6 @@ def _note_what_changes_the_scan(spec: StageSpec, cmd: List[str], ran: dict,
         LOG.warning("%s runs without %s from the environment, which can change what "
                     "it reports unsaid; the profile's extra_args can set it",
                     spec.tool, ", ".join(aside))
-
-
-def _is_shallow(repo: str) -> bool:
-    """Whether `repo` is a clone whose history was cut, as `git clone --depth`
-    and most CI checkouts make. gitleaks reads what is there and calls it whole."""
-    code, out, _err = run_cmd(["git", "-C", repo, "rev-parse", "--is-shallow-repository"],
-                              None, 10)
-    return code == 0 and out.strip() == "true"
 
 
 def _keep_stderr(err: str, cmd: List[str], raw_file: str, run_dir: str,
@@ -1031,7 +1173,8 @@ def _stage_verdict(tool: str, code: int, out: str, err: str, findings: list,
         return "error", "unreadable report — %s" % drift
     detail = _count_detail(kept)
     if excluded:
-        detail += " (%d excluded)" % excluded
+        dirs = sorted({contaminated_dirs(f.path)[0] for f in findings if is_contaminated(f.path)})
+        detail += " (%d excluded in %s)" % (excluded, _name_some(dirs))
     if code != 0 and code not in FINDING_EXIT_CODES.get(tool, ()):
         if not findings:
             return "error", "exited %d with no findings%s" % (code, ": " + first if first else "")
@@ -1128,16 +1271,15 @@ def _name_some(paths: List[str]) -> str:
 
 def _with_tool_config(detail: str, ran: dict) -> str:
     """The stage line, with what the scanner's own configuration changed, and
-    what a file in the scanned tree may have. A count of templates is only half a
+    a file in the scanned tree that was not used. A count of templates is only half a
     denominator when nuclei's ignore file left some out; the line the operator
     reads says so, not only the record."""
     notes = ran.get("tool_config") or []
     if notes:
         detail += "  ·  its own config: %s" % "; ".join(notes)
-    tree = ran.get("tree_config") or []
-    if tree:
-        detail += ("  ·  the target's own %s can hide findings from this scanner"
-                   % _name_some(tree))
+    unused = ran.get("target_files_unused") or []
+    if unused:
+        detail += "  ·  the target's own %s was not used" % _name_some(unused)
     return detail
 
 
@@ -1201,6 +1343,12 @@ def _with_off_target(status: str, detail: str, ran: dict) -> Tuple[str, str]:
     if ran.get("not_held") and status == "ok":
         return "gap", ("%s  ·  the scan never told Squawk its attack was starting, so it "
                        "was not held to the target" % detail)
+    files, away = ran.get("files_refused") or [], ran.get("only_redirects") or []
+    if files:
+        detail += ("  ·  the API's schema names %d file(s) on this machine, which were not "
+                   "read: %s" % (len(files), _name_some(files)))
+    if away:
+        detail += "  ·  %d operation(s) answered only a redirect" % len(away)
     refused = ran.get("off_target") or {}
     if not refused:
         return status, detail
@@ -1311,6 +1459,9 @@ def _execute_service_inner(service: Service, target: str, evidence_root: str,
     os.makedirs(evidence_root, exist_ok=True)
     rid, run_dir = claim_run_dir(evidence_root, service.scope)
     RUN_ID.set(rid)
+    TRACKED_DIRS.set(frozenset(
+        d for name in (tracked_files(target) if service.scope in ("repo", "dir") else ())
+        for d in contaminated_dirs(os.path.dirname(name))))
     raw_dir = os.path.join(run_dir, "raw")
     os.makedirs(raw_dir, exist_ok=True)
     _write_started(run_dir, rid, service, target, session)

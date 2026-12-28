@@ -99,7 +99,7 @@ class TestAFirstRunHasNoLastTime:
         (tmp / "a.tf").write_text('resource "x" "y" {}\n', encoding="utf-8")
         root = str(tmp_path / "ev")
         _patch_all(monkeypatch, "tool_path", lambda name: "/usr/bin/" + name)
-        _patch_all(monkeypatch, "run_cmd", lambda cmd, cwd, timeout: (
+        _patch_all(monkeypatch, "run_cmd", lambda cmd, cwd, timeout, **_k: (
             0, json.dumps({"results": {"failed_checks": [],
                                        "passed_checks": [{"id": 1}]},
                            "summary": {"resource_count": 3},

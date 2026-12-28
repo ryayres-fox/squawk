@@ -50,7 +50,7 @@ class TestFieldReports20260905:
         and cannot see it makes the operator remember what the tool wrote."""
         calls = []
 
-        def fake_run_cmd(cmd, cwd, timeout):
+        def fake_run_cmd(cmd, cwd, timeout, **_k):
             calls.append(cmd)
             prop = next(c for c in cmd if c.startswith("--property="))
             return 0, ("inactive" if "ActiveState" in prop else "enabled"), ""

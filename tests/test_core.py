@@ -3,6 +3,7 @@
 
 import json
 import os
+import signal
 import sys
 import time
 import typing
@@ -12,6 +13,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import squawk
+from squawk import second_look
 
 from support import (
     _fd,
@@ -263,6 +265,43 @@ class TestOnlyLoopbackIsAnswered:
         assert not ok("") and not ok("0.0.0.0:8787") and not ok("10.0.0.5:8787")
 
 
+class TestAFileOfTheTarget:
+    """`open_regular`: what a scanned tree holds under a name is not always a file."""
+
+    @pytest.mark.parametrize("kind", ["pipe", "device", "folder", "gone"])
+    def test_one_that_never_ends_is_not_opened(self, tmp_path, kind):
+        path = tmp_path / "main.tf"
+        if kind == "pipe":
+            os.mkfifo(str(path))
+        elif kind == "device":
+            # Not /dev/zero: with the check gone, reading it took all of the machine's memory.
+            path.symlink_to("/dev/null")
+        elif kind == "folder":
+            path.mkdir()
+
+        def waited(*_a):
+            raise AssertionError("it waited for a writer")
+        before = signal.signal(signal.SIGALRM, waited)
+        signal.alarm(10)
+        try:
+            with pytest.raises(OSError):
+                squawk.core.open_regular(str(path))
+            assert squawk.core.tree_config_found("trivy", str(tmp_path), "config") == []
+            assert squawk.probes._read_text(str(path)) == ""
+            assert second_look.state_of(str(tmp_path), ["main.tf"])
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, before)
+
+    def test_a_file_and_a_link_to_one_are_read(self, tmp_path):
+        (tmp_path / "a").write_bytes(b"x\r\n")
+        (tmp_path / "b").symlink_to("a")
+        for name in "ab":
+            with squawk.core.open_regular(str(tmp_path / name)) as fh:
+                assert fh.read() == b"x\r\n"
+            assert squawk.probes._read_text(str(tmp_path / name)) == "x\n"
+
+
 class TestProfiles:
     """A run can be given a profile — timing, budgets and
     options per service or per target — that the run prints back and the
@@ -473,7 +512,7 @@ class TestProfiles:
             '[scanners.trivy]\nextra_args = ["--skip-dirs", ".git"]\n')
         seen = []
 
-        def fake_run(cmd, cwd, timeout):
+        def fake_run(cmd, cwd, timeout, **_k):
             seen.append((list(cmd), timeout))
             return 0, "{}", ""
         _patch_all(monkeypatch, "tool_path", lambda name: "/usr/bin/" + name)
@@ -510,7 +549,7 @@ class TestProfiles:
         (ev / "squawk.toml").write_text("[services.compliance]\nstage_timeout = 55\n")
         _patch_all(monkeypatch, "tool_path",
                    lambda name: "/bin/checkov" if name == "checkov" else None)
-        _patch_all(monkeypatch, "run_cmd", lambda cmd, cwd, timeout: (0, "{}", ""))
+        _patch_all(monkeypatch, "run_cmd", lambda cmd, cwd, timeout, **_k: (0, "{}", ""))
         repo = self._repo(tmp_path)
         out = squawk.execute_service(squawk.SERVICES["compliance"], repo, str(ev), repo)
         man = next(m for m in squawk.list_runs(str(ev)) if m["run_id"] == out["run_id"])

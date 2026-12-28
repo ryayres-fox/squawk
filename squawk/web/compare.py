@@ -1,10 +1,10 @@
 """`/compare`: what changed between two runs, and a target's trend."""
 
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from squawk.analysis import _run_incomplete, _run_score
 from squawk.core import SEVERITY_ORDER, mask_account
-from squawk.evidence import diff_runs, list_runs, load_findings, target_key
+from squawk.evidence import REPLAYED_SCANNERS, diff_runs, list_runs, load_findings, target_key
 from squawk.markup import E, empty_state, sev_pill
 from squawk.web.layout import _fmt_run_time, rescan_form
 from squawk.web.parts import _cmp_section, _detail_block, run_picker
@@ -82,6 +82,21 @@ def _coverage_by_tool(man: dict) -> dict:
             for row in man.get("ledger", [])}
 
 
+def _not_seen_rows(tool: str, info: dict, man: dict) -> List[Tuple[str, str]]:
+    """The findings from before that this run did not see and holds as open, by reason."""
+    why = man.get("_not_seen", {}).get(tool, {})
+    older = ("this run is from before Squawk sent a missing finding's request again"
+             if tool in REPLAYED_SCANNERS else
+             "a file in the target can hide findings, and this run is from before Squawk "
+             "scanned again without it")
+    by_reason: Dict[str, List[str]] = {}
+    for ident in info.get("not_seen", []):
+        by_reason.setdefault(why.get(ident) or older, []).append(ident)
+    return [(tool, "%d finding(s) not seen this time, still open (%s): %s"
+             % (len(idents), reason, ", ".join(idents)))
+            for reason, idents in sorted(by_reason.items())]
+
+
 def view_compare(root: str, run_id: Optional[str]) -> str:
     """What a rescan changed against the previous run of the same target:
     remediated (present before, gone now), new, and coverage that moved. A
@@ -136,6 +151,7 @@ def view_compare(root: str, run_id: Optional[str]) -> str:
         if info.get("not_read"):
             silent.append((tool, "%d finding(s) from before are in files it did not read "
                                  "in full this time" % len(info["not_read"])))
+        silent += _not_seen_rows(tool, info, man)
         for ident in info["removed"]:
             if (tool, ident) in old_by:
                 remediated.append(old_by[(tool, ident)])
@@ -219,9 +235,9 @@ def view_compare(root: str, run_id: Optional[str]) -> str:
                         "<td class='silent'>%s</td></tr>" % (E(t), E(r))
                         for t, r in silent)
         sections.append(
-            "<div class='card'><h3>Silent scanners</h3>"
-            "<p class='muted' style='font-size:.82rem'>These did not run in "
-            "both runs, so nothing they cover can be called remediated.</p>"
+            "<div class='card'><h3>Silent scanners, and findings not tested again</h3>"
+            "<p class='muted' style='font-size:.82rem'>Nothing listed here can be "
+            "called remediated.</p>"
             "<table><tbody>%s</tbody></table></div>" % srows)
     if not (remediated or added or cov_rows):
         sections.append(empty_state(

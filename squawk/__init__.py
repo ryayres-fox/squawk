@@ -17,8 +17,8 @@ Design commitments:
     a zero over an empty denominator is a gap, and every result shows what ran.
 
 The package is layered; each module imports only from the ones before it:
-proc, core, markup, relay, probes, ai_cases, scanners, stages, evidence, decisions,
-acceptances, analysis, engine, feeds, installer, baselines, engagements,
+proc, core, identities, markup, relay, probes, ai_cases, scanners, stages, evidence,
+decisions, acceptances, analysis, engine, feeds, installer, baselines, engagements,
 checklist, retention, report, runtime, sarif, web, service, cli, and api, the names code outside the
 package may rely on.
 `squawk.py` beside this package is the entry point, and `python3 -m squawk`
@@ -39,6 +39,7 @@ from squawk.engagements import *  # noqa: F403
 from squawk.engine import *  # noqa: F403
 from squawk.evidence import *  # noqa: F403
 from squawk.feeds import *  # noqa: F403
+from squawk.identities import *  # noqa: F403
 from squawk.installer import *  # noqa: F403
 from squawk.markup import *  # noqa: F403
 from squawk.probes import *  # noqa: F403

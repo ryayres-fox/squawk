@@ -816,6 +816,23 @@ class TestSkillAuditNamesWhatItPassedOver:
         assert status == "gap" and data["unread"] == ["SKILL.md", "shut/"]
         assert data["scanned"] == 0
 
+    def test_a_named_pipe_is_not_waited_on(self, tmp_path):
+        os.mkfifo(str(tmp_path / "SKILL.md"))
+        data, status, _d = self.run(tmp_path)
+        assert (status, data["scanned"], data["unread"]) == ("gap", 0, ["SKILL.md"])
+
+    def test_a_tracked_folder_is_audited_and_an_untracked_one_is_not(self, tmp_path):
+        for name in (".venv-tools", ".venv"):
+            (tmp_path / "a" / name).mkdir(parents=True)
+            (tmp_path / "a" / name / ".mcp.json").write_text(
+                json.dumps({"mcpServers": self.SHELL}))
+        token = squawk.core.TRACKED_DIRS.set(frozenset({"a/.venv-tools"}))
+        try:
+            data, _s, _d = self.run(tmp_path)
+        finally:
+            squawk.core.TRACKED_DIRS.reset(token)
+        assert data["scanned"] == 1
+
     def test_files_that_set_up_no_server_are_no_gap(self, tmp_path):
         (tmp_path / "plugin.json").write_text('{"name": "p", "mcpServers": "./.mcp.json"}')
         (tmp_path / "broken.json").write_text("{")

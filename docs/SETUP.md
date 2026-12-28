@@ -711,6 +711,8 @@ not use them:
 | `http_proxy`, `https_proxy`, `all_proxy` | Not used by a scan of a running target, because the proxy would get its logins and answer in its place. Scanners of files keep them, for their downloads |
 | The folder you started Squawk in | trivy, checkov, semgrep, dockle and Schemathesis run from the run's own folder. hadolint, syft and grype are given a file that hides nothing |
 | `~/.syft.yaml`, `~/.grype.yaml` | Not read |
+| The `.git` of the code you scan | gitleaks and semgrep run git, and a `.git/config` can name programs that git runs. They get a git directory that Squawk writes, with the repository's commits and none of its config, hooks, attributes or replaced objects |
+| The code you scan | gitleaks, bandit, semgrep, osv-scanner and `trivy config` obey a file or a comment there, so they run a second time without it. What it hid is reported and marked. The extra scan can take as long as the first. checkov never reads the one there |
 | `~/.checkov.yaml` | checkov reads this whatever it is told, so the stage line names the settings in it |
 | nuclei's `config.yaml` and `.nuclei-ignore` | Read, and the stage line says what they leave out |
 
@@ -747,8 +749,24 @@ repository, watched through a proxy on 2026-12-24:
 | `osv-vulnerabilities.storage.googleapis.com` | osv-scanner | its database |
 | `api.deps.dev` | osv-scanner | what a manifest's packages pull in, so it is sent their names |
 
+The code you scan can name hosts too, and three scans ask them (measured on
+2026-12-27):
+
+| Scan | What in the code names the host |
+|---|---|
+| `trivy config` | the source of a Terraform module, which trivy fetches with git |
+| `trivy fs` | a repository in a Maven `pom.xml`, for the packages it pulls in |
+| checkov | the repository of a dependency in a Helm chart |
+
+Squawk leaves this on, because the scan finds less without it: on one small
+`pom.xml` trivy found 8 vulnerabilities, and 9 with it. So the author of the code
+can learn that it was scanned, and from which address. The request goes out from
+your machine, so it can also reach a host inside your network. To scan code you do
+not trust, do it on a machine or a network where that does not matter.
+
 trivy also downloads its database when the one it has is old. A service that
-probes an app talks to that app. The cloud services call your provider's API.
+probes an app talks to that app. The API scan refuses a schema that names a file on
+your machine or a host other than the target. The cloud services call your provider's API.
 
 A profile can turn semgrep's reporting back on with `extra_args =
 ["--metrics=on"]`. A profile that adds `--config auto` stops semgrep with an

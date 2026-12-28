@@ -405,7 +405,7 @@ def _execute_until_stopped(service: Service, target: str, root: str, base: str,
             seen["run_dir"] = str(ev.get("run_dir", ""))
         on_progress(ev)
 
-    began = time.time()
+    began = time.monotonic()        # a clock that is set during a run gave -3734s
     try:
         outcome = execute_service(service, target, root, base, progress=_watch,
                                   profile=profile, session=session)
@@ -414,7 +414,7 @@ def _execute_until_stopped(service: Service, target: str, root: str, base: str,
         LOG.warning("CLI run stopped by Ctrl-C: %s", line)
         sys.stderr.write("\n%s\n" % line)
         return None
-    print("\nRun %s  ·  %s" % (outcome["run_id"], human_seconds(time.time() - began)))
+    print("\nRun %s  ·  %s" % (outcome["run_id"], human_seconds(time.monotonic() - began)))
     print("Evidence written to %s" % outcome["run_dir"])
     return outcome
 
@@ -595,7 +595,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             # the run page is not where a person sits while semgrep takes twenty minutes on a large
             # tree. It arrives just after the start line and before the wait, which is exactly when
             # it is wanted.
-            sys.stdout.write("\033[90m≤%s\033[0m " % human_seconds(ev["timeout"]))
+            sys.stdout.write("\033[90m%s≤%s\033[0m " % (
+                "and again " if ev.get("again") else "", human_seconds(ev["timeout"])))
             sys.stdout.flush()
             return
         if ev["phase"] == "start":

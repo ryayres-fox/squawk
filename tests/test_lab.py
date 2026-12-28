@@ -102,7 +102,8 @@ class TestLabTargets:
                     assert ident.endswith(":"), "a prefix, or it never matches: %s" % ident
                     domain, rule = ident.rstrip(":").split(":", 1)
                     assert rule in rules, (tool, ident)
-                    assert '"%s:%%s:%%s"' % domain in body, (tool, ident)
+                    assert ('cloud_identity("%s", ' % domain in body
+                            or '"%s:%%s:%%s"' % domain in body), (tool, ident)
 
     def test_the_lab_plants_every_name_the_validator_looks_for(self):
         """The validator and the Terraform are two descriptions of one lab.
@@ -667,7 +668,7 @@ class TestMotoLab:
                 pass
 
         srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
         def stop():
             srv.shutdown()
             srv.server_close()

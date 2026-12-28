@@ -1107,20 +1107,15 @@ class TestAsset:
         `pipeline-identity` it might carry could have been missed. So the state
         is `unknown` and the file is named unreadable (I8/I15) — not a silent
         `complete` that would read as 'it mints no token'."""
-        import builtins
-
         import squawk.stages as S
         wf = tmp_path / ".github" / "workflows"
         wf.mkdir(parents=True)
         (wf / "deploy.yml").write_text(
             "permissions:\n  id-token: write\n", encoding="utf-8")
-        real_open = builtins.open
 
-        def fake_open(path, *a, **k):
-            if str(path).endswith("deploy.yml"):
-                raise OSError("boom")
-            return real_open(path, *a, **k)
-        monkeypatch.setattr(S, "open", fake_open, raising=False)
+        def refused(_path):
+            raise OSError("boom")
+        monkeypatch.setattr(S, "open_regular", refused)
         inv = S.workflow_assets(str(tmp_path))
         assert ".github/workflows/deploy.yml" in {a.name for a in inv.assets}
         assert "pipeline-identity:.github/workflows/deploy.yml" not in {

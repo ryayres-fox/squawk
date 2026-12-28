@@ -4290,8 +4290,9 @@ def cloud_correlations(results: "List[StageResult]", run_dir: str) -> List[dict]
 def cloud_findings(records: List[dict]) -> List[Finding]:
     """Fired cloud combinations become Findings, so they inherit identity,
     evidence, history and ranking like anything else. Identity is the rule key
-    plus region and resource — no address, no timestamp, no session value, so
-    the same instance re-read tomorrow diffs to nothing (credential rule 6)."""
+    plus the resource, which starts with its region (`us-east-1/i-1`) — no
+    address, no timestamp, no session value, so the same instance re-read
+    tomorrow diffs to nothing (credential rule 6)."""
     out: List[Finding] = []
     for c in records:
         if c.get("state") != "fired":

@@ -9,6 +9,8 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from typing import ClassVar
 
+import pytest
+
 
 class TestBaselineParser:
     """`parse_baseline_text` reads the identity sets a scan-report issue
@@ -179,3 +181,83 @@ class TestBaselineParser:
         got = baseline_identity_set(str(root))
         assert set(got) == {"semgrep"}
         assert got["semgrep"] == set(self.SMALL["semgrep"])
+
+
+class FakeGitHub:
+    """`gh` as `sync_baselines` calls it: an issue's text, its comments in pages, and who
+    wrote each."""
+
+    def __init__(self, body, comments=(), title="Local scan report"):
+        self.body, self.comments, self.title, self.asked = body, list(comments), title, []
+
+    @staticmethod
+    def part(text, standing, login):
+        return {"body": text, "author_association": standing, "user": {"login": login}}
+
+    def __call__(self, cmd, cwd=None, timeout=0, **_k):
+        self.asked.append(cmd)
+        if cmd[1:3] == ["issue", "list"]:
+            return 0, json.dumps([{"number": 7, "title": self.title}]), ""
+        where = cmd[-1]
+        if "/comments" not in where:
+            return 0, json.dumps(self.body), ""
+        page = int(where.rpartition("page=")[2])
+        return 0, json.dumps(self.comments[(page - 1) * 100:page * 100]), ""
+
+
+class TestWhoMayDecide:
+    """On a public repository anybody can open an issue with the right title. A baseline in
+    it marked the user's findings as decided: the hash says a list is whole, not whose."""
+
+    def _sync(self, monkeypatch, tmp_path, github, repo="owner/name"):
+        import squawk.baselines as B
+        monkeypatch.setattr(B, "tool_path", lambda _t: "/bin/gh")
+        monkeypatch.setattr(B, "run_cmd", github)
+        ok, said, _cache = B.sync_baselines(str(tmp_path / "evidence"), repo)
+        return ok, said, B.baseline_identity_set(str(tmp_path / "evidence"))
+
+    @staticmethod
+    def _posted(tmp_path, ids):
+        tmp_path.mkdir(exist_ok=True)
+        return TestBaselineParser._posted(tmp_path, {"semgrep": ids})[1]
+
+    @pytest.mark.parametrize("standing", ["NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", None])
+    def test_a_strangers_issue_decides_nothing_and_is_named(self, monkeypatch, tmp_path, standing):
+        text = self._posted(tmp_path / "x", ["r:app.py:3"])
+        ok, said, ids = self._sync(monkeypatch, tmp_path,
+                                   FakeGitHub(FakeGitHub.part(text, standing, "stranger")))
+        assert (ok, ids) == (False, {}), said
+        assert "a baseline by stranger, who is no owner, member or collaborator" in said
+
+    @pytest.mark.parametrize("standing", ["OWNER", "MEMBER", "COLLABORATOR"])
+    def test_one_by_somebody_who_belongs_to_the_repository_counts(
+            self, monkeypatch, tmp_path, standing):
+        text = self._posted(tmp_path / "x", ["r:app.py:3"])
+        ok, said, ids = self._sync(monkeypatch, tmp_path,
+                                   FakeGitHub(FakeGitHub.part(text, standing, "me")))
+        assert ok and ids == {"semgrep": {"r:app.py:3"}}
+        assert said.startswith("owner/name issue ") and "left out" not in said
+
+    def test_a_strangers_comment_under_the_owners_issue_is_left_out(self, monkeypatch, tmp_path):
+        mine = self._posted(tmp_path / "x", ["r:app.py:3"])
+        theirs = self._posted(tmp_path / "y", ["r:app.py:3", "r:app.py:9"])
+        ok, said, ids = self._sync(monkeypatch, tmp_path, FakeGitHub(
+            FakeGitHub.part(mine, "OWNER", "me"),
+            [FakeGitHub.part("thanks!", "NONE", "a-reader"),
+             FakeGitHub.part(theirs, "NONE", "stranger")]))
+        assert ok and ids == {"semgrep": {"r:app.py:3"}}
+        assert "by stranger," in said and "a-reader" not in said
+
+    def test_a_baseline_after_the_first_hundred_comments_is_read(self, monkeypatch, tmp_path):
+        talk = [FakeGitHub.part("ok", "OWNER", "me")] * 100
+        text = self._posted(tmp_path / "x", ["r:app.py:3"])
+        ok, _said, ids = self._sync(monkeypatch, tmp_path, FakeGitHub(
+            FakeGitHub.part("see below", "OWNER", "me"),
+            [*talk, FakeGitHub.part(text, "OWNER", "me")]))
+        assert ok and ids == {"semgrep": {"r:app.py:3"}}
+
+    def test_a_repository_on_another_host_is_asked_there(self, monkeypatch, tmp_path):
+        github = FakeGitHub(FakeGitHub.part("", "OWNER", "me"))
+        self._sync(monkeypatch, tmp_path, github, "git.example/owner/name")
+        assert github.asked[1] == ["gh", "api", "--hostname", "git.example",
+                                   "repos/owner/name/issues/7"]

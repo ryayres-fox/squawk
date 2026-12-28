@@ -274,17 +274,27 @@ The correctness guarantees are the reason it exists:
   it never reads as a clean zero.
 - **A lived-in tree is noisy.** The contamination filter drops `.terraform`,
   `.terraform.nosync`, `.venv*` and `.local-scans` from every count and shows the
-  excluded total separately (the difference between a grype count of 12 and 1,270).
+  excluded total separately (the difference between a grype count of 12 and 1,270). The
+  stage line names the folders. One that git tracks files in is part of the target, so
+  it is counted.
 - **Stable identity.** A finding's identity carries no timestamp or absolute path,
-  so two identical runs diff to nothing and a real change stands out.
+  so two identical runs diff to nothing and a real change stands out. An API check is
+  named with its operation (`ST105:GET /me`) and a cloud resource with its region. Runs
+  from 0.18.0 and earlier named these two otherwise. They are read under the names used
+  now, and the files on disk stay as they were sealed.
 - **Silent is not resolved** (from iteration 2): a scanner that did not run in
   both runs is reported silent, not fixed. The same holds for a file it could not
-  parse, and for a run that stopped partway or was damaged since.
-- **The scanned code can speak for itself.** gitleaks, bandit, checkov, semgrep
-  and osv-scanner obey a config file in the tree they scan, and it can hide a
-  finding. The run names the file. A comment such as `# nosec` cannot hide one: the finding is
-  reported, marked with the comment. trivy is the exception, with no option for
-  it, so the run names the files whose `trivy:ignore` comments it obeyed.
+  parse, and for a run that stopped partway or was damaged since. The API scanner
+  sends new random requests on every run, so a finding it does not hit is tested by its
+  own saved request, and closes only when that passes.
+- **The scanned code cannot hide a finding.** gitleaks, bandit, semgrep and
+  osv-scanner obey a config file in the tree they scan, and `trivy config` obeys
+  comments. When there is one, the scanner runs a second time without it. A finding
+  only the second scan reports is in the run, marked as hidden by the target, and it
+  closes when it is fixed. A comment such as `# nosec` is handled in one scan: the
+  finding is reported, marked with the comment. checkov is never given the tree's
+  config file, because that file can make it load Python from the tree. git is never
+  given the tree's `.git/config`, because that file can name programs for git to run.
 
 ## The charter
 
@@ -498,14 +508,19 @@ each imports only from the ones above it:
 | Module | What it holds |
 |---|---|
 | `proc` | running other programs: the scanner subprocess, the children Squawk started and how they are stopped (containers too), and the environment each child gets |
+| `git_view` | how a scanner's git reads the scanned repository: through a git directory Squawk writes, without the repository's own config, hooks or attributes |
 | `core` | constants, logging, the finding model, the small helpers everything uses |
+| `identities` | how a finding is named, and what a finding an older run recorded is named today |
 | `markup` | the HTML building blocks the web UI and the report share: the two escapers, the severity colours, the icons; `static_text` reads the web UI's stylesheet and scripts, which are files in `squawk/static/` |
 | `relay` | a server on 127.0.0.1 between a scanner and its target, for a scanner that would follow a redirect somewhere else: a relay to one address, or a gate that connects to one host |
+| `api_guard` | the hook that keeps the API scanner to its target: no local file, no other host, and a count of what each operation answered |
 | `probes` | Squawk's own in-process probes: target recon, the skill audit, the host self-audit |
 | `ai_cases` | attack cases for an AI app: what a cases file may ask for, the relay that sends each one, and the reading of promptfoo's result |
 | `scanners` | reading each scanner's output: report shapes, coverage extractors, normalizers |
 | `stages` | how each scanner is invoked; the stage and service registries; the safety rails |
 | `evidence` | reading runs back from the evidence root; the remediation timeline (open, resolved, regressed); the per-run digest chain and what verifies it |
+| `replays` | whether an API finding a scan did not hit is fixed: its saved request is sent again |
+| `second_look` | a second scan without the settings the target carries, and what only one of the two reported |
 | `decisions` | triage decisions: an append-only ledger of who decided what, when and why, each line hashing the one before it |
 | `acceptances` | files a scanner never reads in full, accepted by a person until a date or until the file changes: a chained record |
 | `analysis` | the differential, correlation, the squawk codes, the run score, the estate row model, the verify verdict |

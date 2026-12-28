@@ -44,6 +44,7 @@ from squawk.core import (
     mask_account,
     mask_email,
     nmap_report,
+    open_regular,
     redact_identifiers,
     self_command,
     tool_path,
@@ -51,7 +52,7 @@ from squawk.core import (
     walk_tree,
 )
 from squawk.proc import aws_child_env, env, run_cmd
-from squawk.relay import CUT_STATUS, AnswerCut, ForwardRelay, read_whole
+from squawk.relay import CUT_STATUS, TURNED_AWAY, AnswerCut, ForwardRelay, read_whole
 
 # --------------------------------------------------------------------------- #
 # Target recon — the discovery step. Given a host, find the reachable web apps
@@ -682,8 +683,8 @@ def ai_garak_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
 
 def _read_text(path: str) -> str:
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            return fh.read()
+        with open_regular(path) as fh:
+            return fh.read().decode("utf-8", "replace").replace("\r\n", "\n")
     except OSError:
         return ""
 
@@ -803,7 +804,8 @@ def skill_audit(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
 
     for dirpath, dirs, files in walk_tree(root, refused):
         dirs[:] = [d for d in dirs
-                   if d not in (".git", "node_modules") and not is_contaminated(d)]
+                   if d not in (".git", "node_modules")
+                   and not is_contaminated(os.path.relpath(os.path.join(dirpath, d), root))]
         for fn in files:
             full = os.path.join(dirpath, fn)
             rel = os.path.relpath(full, root)
@@ -811,8 +813,8 @@ def skill_audit(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
             skill = low == "skill.md" or low.endswith(".skill.md")
             if not (skill or low.endswith(".json")):
                 continue
-            if not os.access(full, os.R_OK):
-                # A link that leads nowhere is not a file; the rest are.
+            if not os.path.isfile(full) or not os.access(full, os.R_OK):
+                # A link that leads nowhere is passed over. A named pipe is not.
                 if not os.path.islink(full):
                     unread.append(rel)
                 continue
@@ -1492,7 +1494,12 @@ def _aws_json(argv: List[str], timeout: int) -> Tuple[Optional[dict], str]:
         lines = (err or out or "call failed").strip().splitlines()
         text = lines[-1] if lines else "call failed"
         return None, redact_identifiers(text)[:240]
-    data = _report(out, dict)
+    if not out.strip():
+        return {}, ""                   # how the CLI answers when there is nothing to list
+    try:
+        data = json.loads(out)
+    except ValueError:
+        data = None
     if not isinstance(data, dict):
         return None, "unreadable response"
     return data, ""
@@ -5575,17 +5582,17 @@ def _authz_unanswered(code: Optional[int]) -> str:
         return "no answer"
     if 300 <= code < 400:
         return "HTTP %d, a redirect off the target, not followed" % code
-    return "HTTP %d" % code if code >= 500 else ""
+    return "HTTP %d" % code if code >= 500 or code in TURNED_AWAY else ""
 
 
 def _authz_replay(res: dict, seeded: Dict[str, dict], identities: List[Tuple[str, dict]],
-                  coll_url: str, working: Set[str]) -> Tuple[int, List[str], List[dict]]:
+                  coll_url: str, working: Set[str]) -> Tuple[List[str], List[str], List[dict]]:
     """Read each seeded object, and the list that holds them, as the other
-    identity. Returns how many reads were judged, why each other one was not,
-    and the findings. Seeing the other's object is a finding whatever else is
+    identity. Returns each read that was judged as `kind:path`, why each other
+    one was not, and the findings. Seeing the other's object is a finding whatever else is
     true. Not seeing it says something only when the owner can see it there, and
     the reader is one of `working`, the identities shown to read their own."""
-    tested = 0
+    judged: List[str] = []
     unjudged: List[str] = []
     findings: List[dict] = []
     for reader, hdrs in identities:
@@ -5602,7 +5609,7 @@ def _authz_replay(res: dict, seeded: Dict[str, dict], identities: List[Tuple[str
             if why:
                 unjudged.append(why)
                 continue
-            tested += 1
+            judged.append("cross-object-read:" + res["item"])
             if seen:
                 findings.append({"kind": "cross-object-read", "endpoint": "GET " + res["item"],
                                  "reader": reader, "owner": owner, "status": code})
@@ -5619,12 +5626,12 @@ def _authz_replay(res: dict, seeded: Dict[str, dict], identities: List[Tuple[str
         if why:
             unjudged.append(why)
             continue
-        tested += 1
+        judged.append("cross-object-list:" + res["collection"])
         if exposed:
             findings.append({"kind": "cross-object-list",
                              "endpoint": "GET " + res["collection"],
                              "reader": reader, "exposed": len(exposed), "status": code})
-    return tested, unjudged, findings
+    return judged, unjudged, findings
 
 
 def authz_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
@@ -5670,6 +5677,7 @@ def authz_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
     objects: List[dict] = []
     unjudged: List[str] = []
     refused: Set[str] = set()
+    judged_at: List[str] = []
     tested = 0
     cleanup: List[Tuple[str, dict]] = []
     seeded = [(res, _authz_seed(res, doc, identities, origin + res["collection"],
@@ -5679,13 +5687,15 @@ def authz_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
     for res, made in seeded:
         judged, why_not, found = _authz_replay(res, made, identities,
                                                origin + res["collection"], working)
-        tested += judged
+        tested += len(judged)
+        judged_at += [j for j in judged if j not in judged_at]
         unjudged += why_not
         findings += found
     left = len(objects) - sum(1 for url, hdrs in cleanup if _authz_req("DELETE", url, hdrs)[0]
                               in (200, 202, 204, 404, 410))
     out = json.dumps({"schema": schema_url, "resources": [r["item"] for r in resources],
                       "identities": [n for n, _ in identities], "configured": configured,
+                      "judged": judged_at,
                       "objects": objects, "tested": tested, "unanswered": unjudged,
                       "off_target": away, "not_tested": more,
                       "note": ("no cross-identity read was made: creating the test objects "
@@ -5799,12 +5809,19 @@ class _NotTested(Exception):
 
 class _NotRead(_NotTested):
     """A login check was given something to judge, and the app's answer did not
-    come or stopped partway. The run is a gap. `found` is what the check found
-    in the answers it could read."""
+    come, stopped partway or came from in front of it. The run is a gap. `found`
+    is what the check found in the answers it could read."""
 
     def __init__(self, why: str, found: Sequence[dict] = ()) -> None:
         super().__init__(why)
         self.found = list(found)
+
+
+def _webauth_away(status: Optional[int]) -> str:
+    """Why an answer says nothing about the app, or ""."""
+    if status is None:
+        return "did not answer"
+    return "answered HTTP %d" % status if status in TURNED_AWAY else ""
 
 
 def _webauth_opener():
@@ -5970,7 +5987,9 @@ def _flask_session_key_matches(cookie: str, secret, salt: bytes = b"cookie-sessi
 
 
 # -- the checks. Each takes (sessions, cfg) and returns a list of finding dicts.
-#    Add a test by writing a function and registering it in _WEBAUTH_CHECKS. ----
+#    with each place it judged, a finding or not: one from before is fixed only
+#    where the check looked. Add a test by writing a function and registering it
+#    in _WEBAUTH_CHECKS. ----
 
 def _check_session_cookie_flags(sessions, cfg):
     """Session cookies set at login that lack HttpOnly / Secure / SameSite. Read
@@ -5992,7 +6011,7 @@ def _check_session_cookie_flags(sessions, cfg):
                                       % (c.name, ", ".join(missing)),
                             "severity": "medium", "where": "login"})
         break  # one identity's login cookie is representative
-    return out
+    return out, ["login"]
 
 
 def _check_login_user_enumeration(sessions, cfg):
@@ -6006,8 +6025,9 @@ def _check_login_user_enumeration(sessions, cfg):
     # two answers were alike for a reason that had nothing to do with the name.
     s1, b1, cut1 = _webauth_submit(cfg, anyid[0], "squawk-wrong-x9")[2:]
     s2, b2, cut2 = _webauth_submit(cfg, "squawk-nouser-x9", "squawk-wrong-x9")[2:]
-    if s1 is None or s2 is None:
-        raise _NotRead("the login did not answer")
+    away = _webauth_away(s1) or _webauth_away(s2)
+    if away:
+        raise _NotRead("the login %s" % away)
     if s1 == s2 and (cut1 or cut2):
         raise _NotRead("the login's answer was %s" % (cut1 or cut2))
     b1, b2 = b1 or "", b2 or ""
@@ -6015,8 +6035,8 @@ def _check_login_user_enumeration(sessions, cfg):
         return [{"check": "login-user-enumeration",
                  "detail": "a known and an unknown username give different login "
                            "responses (status %s/%s, length %d/%d)" % (s1, s2, len(b1), len(b2)),
-                 "severity": "low", "where": "login"}]
-    return []
+                 "severity": "low", "where": "login"}], ["login"]
+    return [], ["login"]
 
 
 def _check_unauthenticated_access(sessions, cfg):
@@ -6030,7 +6050,7 @@ def _check_unauthenticated_access(sessions, cfg):
     authed = next(iter(sessions.values()), None)
     if not authed or not cfg["paths"]:
         raise _NotTested("no SQUAWK_WEBAUTH_PATHS set")
-    judged = 0
+    judged: List[str] = []
     unread: List[str] = []
     origin = cfg["base"] or cfg["login"]
     origin_host = _webauth_host(origin)
@@ -6043,13 +6063,14 @@ def _check_unauthenticated_access(sessions, cfg):
         a_status, a_body, a_cut = _webauth_send(authed["opener"], url)
         anon, _ = _webauth_opener()
         u_status, u_body, u_cut = _webauth_send(anon, url)
-        if a_status is None or u_status is None:
-            unread.append("%s did not answer" % path)
+        away = _webauth_away(a_status) or _webauth_away(u_status)
+        if away:
+            unread.append("%s %s" % (path, away))
             continue
         if a_status == u_status == 200 and (a_cut or u_cut):
             unread.append("%s was %s" % (path, a_cut or u_cut))
             continue
-        judged += a_status == 200
+        judged += [path] if a_status == 200 else []
         if a_status == 200 and u_status == 200 and abs(len(a_body) - len(u_body)) <= 16:
             out.append({"check": "unauthenticated-access",
                         "detail": "%s returns the same content with no session as "
@@ -6059,7 +6080,7 @@ def _check_unauthenticated_access(sessions, cfg):
         raise _NotRead(", ".join(unread), out)
     if not judged:
         raise _NotTested("no path in SQUAWK_WEBAUTH_PATHS answered 200 to the session")
-    return out
+    return out, judged
 
 
 def _check_header_trust_authz(sessions, cfg):
@@ -6070,7 +6091,7 @@ def _check_header_trust_authz(sessions, cfg):
     out = []
     if not cfg["paths"]:
         raise _NotTested("no SQUAWK_WEBAUTH_PATHS set")
-    denied = 0
+    denied: List[str] = []
     unread: List[str] = []
     origin = cfg["base"] or cfg["login"]
     origin_host = _webauth_host(origin)
@@ -6079,12 +6100,13 @@ def _check_header_trust_authz(sessions, cfg):
         if _webauth_host(url) != origin_host or not _web_url(url):
             continue
         base_status, _b, _cut = _webauth_send(_webauth_opener()[0], url)
-        if base_status is None:
-            unread.append("%s did not answer" % path)
+        away = _webauth_away(base_status)
+        if away:
+            unread.append("%s %s" % (path, away))
             continue
         if base_status not in (401, 403, 302, 303):      # only a DENIED baseline can be bypassed
             continue
-        denied += 1
+        denied.append(path)
         for header in _WEBAUTH_SPOOF_HEADERS:
             opener, _ = _webauth_opener()
             req = urllib.request.Request(
@@ -6096,6 +6118,8 @@ def _check_header_trust_authz(sessions, cfg):
             except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
                 unread.append("%s did not answer with %s" % (path, header))
                 continue
+            if status in TURNED_AWAY:
+                unread.append("%s %s with %s" % (path, _webauth_away(status), header))
             if status == 200:
                 out.append({"check": "header-trust-authz",
                             "detail": "%s is denied (HTTP %s) to an anonymous client but served "
@@ -6107,7 +6131,11 @@ def _check_header_trust_authz(sessions, cfg):
         raise _NotRead(", ".join(unread), out)
     if not denied:
         raise _NotTested("no path in SQUAWK_WEBAUTH_PATHS turned an anonymous client away")
-    return out
+    return out, denied
+
+
+#: How the finding names a key that came with the run and not from the short list.
+OPERATOR_KEY = "an operator-supplied candidate"
 
 
 def _check_weak_session_key(sessions, cfg):
@@ -6130,7 +6158,7 @@ def _check_weak_session_key(sessions, cfg):
             signed += 1
             for i, secret in enumerate(secrets_list):
                 if _flask_session_key_matches(val, secret):
-                    src = ("an operator-supplied candidate" if secret in operator
+                    src = (OPERATOR_KEY if secret in operator
                            else "a common default key (candidate %d of %d)"
                            % (i + 1, len(secrets_list)))
                     out.append({"check": "weak-session-key",
@@ -6138,13 +6166,13 @@ def _check_weak_session_key(sessions, cfg):
                                           "signing key is known, so a session (any user, any "
                                           "role) can be forged" % (c.name, src),
                                 "severity": "critical", "where": "login"})
-                    return out           # one confirmed forgeable cookie is the finding
+                    return out, ["login"]    # one confirmed forgeable cookie is the finding
         break                            # one identity's session is representative
     if not signed:
         raise _NotTested("the login set no Flask session cookie")
     if cfg.get("keys_unread"):
         raise _NotRead(cfg["keys_unread"])
-    return out
+    return out, ["login"]
 
 
 #: The check registry. Add a test by registering it here; `SQUAWK_WEBAUTH_CHECKS`
@@ -6233,19 +6261,20 @@ def webauth_probe(ctx: "RunContext") -> "Union[str, Tuple[str, str, str]]":
 
 
 def _webauth_run_checks(live: dict, cfg: dict) -> dict:
-    """Run the registered checks. What each found, and which ran, failed, had
-    nothing to judge, or could not read the app's answers (`unread`, which are
-    in `not_tested` too)."""
+    """Run the registered checks. What each found and where it looked (`judged`),
+    and which ran, failed, had nothing to judge, or could not read the app's
+    answers (`unread`, which are in `not_tested` too)."""
     findings: List[dict] = []
     ran: List[str] = []
     errors: List[str] = []
     unread: List[str] = []
     not_tested: Dict[str, str] = {}
+    judged: List[str] = []
     for check_name, fn in _WEBAUTH_CHECKS.items():
         if cfg["only"] and check_name not in cfg["only"]:
             continue
         try:
-            result = fn(live, cfg) or []
+            result, places = fn(live, cfg)
         except _NotTested as exc:
             not_tested[check_name] = str(exc)
             if isinstance(exc, _NotRead):
@@ -6258,7 +6287,10 @@ def _webauth_run_checks(live: dict, cfg: dict) -> dict:
             continue
         ran.append(check_name)
         findings.extend(result)
-    return {"checks": ran, "errors": errors, "not_tested": not_tested, "tested": len(ran),
+        judged += ["%s:%s" % (check_name, place) for place in places]
+    return {"checks": ran, "judged": judged,
+            "operator_keys": bool(cfg.get("operator_secrets")), "errors": errors,
+            "not_tested": not_tested, "tested": len(ran),
             "findings": findings, "unread": unread}
 
 
@@ -6292,6 +6324,7 @@ __all__ = [
     'NARROWED_MARKERS',
     'NEGATING_OPERATORS',
     'OPEN_AUTH',
+    'OPERATOR_KEY',
     'ORGANIZATION_REACH',
     'ORG_KEYS',
     'POLICY_BLOCK_SETTINGS',

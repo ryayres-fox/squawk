@@ -108,7 +108,7 @@ class TestPipxVenvsReportTheirRunningPython:
             "python_version": "Python 3.14.6",
             "main_package": {"package_version": "1.189.0"}}}}})
 
-        def fake(cmd, cwd, timeout):
+        def fake(cmd, cwd, timeout, **_k):
             if cmd[:3] == ["pipx", "list", "--json"]:
                 return 0, listing, ""
             if cmd[:2] == ["pipx", "environment"]:
@@ -126,7 +126,7 @@ class TestPipxVenvsReportTheirRunningPython:
         listing = json.dumps({"venvs": {"bandit": {"metadata": {
             "python_version": "Python 3.14.6", "main_package": {}}}}})
 
-        def fake(cmd, cwd, timeout):
+        def fake(cmd, cwd, timeout, **_k):
             if cmd[:3] == ["pipx", "list", "--json"]:
                 return 0, listing, ""
             return 1, "", "no"
@@ -410,9 +410,9 @@ class TestTheGeneratedUnitCanStart:
                     capture_output=True, text=True, timeout=10).stdout
                 return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
 
-            deadline = time.time() + 90
+            deadline = time.monotonic() + 90        # a VM's wall clock jumps after a pause
             props = shown()
-            while time.time() < deadline and props.get("ActiveState") != "failed":
+            while time.monotonic() < deadline and props.get("ActiveState") != "failed":
                 time.sleep(2)
                 props = shown()
             version = subprocess.run(["systemctl", "--version"], capture_output=True,
@@ -759,7 +759,7 @@ class TestEveryBuildSaysWhichCommit:
         root = str(tmp_path / "ev")
         _patch_all(monkeypatch, "tool_path", lambda name: "/usr/bin/" + name)
         monkeypatch.setattr(squawk.cli, "squawk_check", lambda _r, _m: [])
-        _patch_all(monkeypatch, "run_cmd", lambda cmd, cwd, timeout: (
+        _patch_all(monkeypatch, "run_cmd", lambda cmd, cwd, timeout, **_k: (
             0, json.dumps({"results": {"failed_checks": [], "passed_checks": [{"id": 1}]},
                            "summary": {"resource_count": 3},
                            "Results": [{"Target": "a.tf", "Misconfigurations": []}]}), ""))
@@ -767,7 +767,7 @@ class TestEveryBuildSaysWhichCommit:
         squawk.cli.main(args)
         time.sleep(1.1)                    # run ids are second-granular
 
-        def ctrl_c(cmd, cwd, timeout):
+        def ctrl_c(cmd, cwd, timeout, **_k):
             raise KeyboardInterrupt
         _patch_all(monkeypatch, "run_cmd", ctrl_c)
         assert squawk.cli.main(args) == 130, "a Ctrl-C ends the command with 130"
