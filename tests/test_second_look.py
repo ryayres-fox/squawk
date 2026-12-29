@@ -487,7 +487,9 @@ class TestHowEachScannerIsAsked:
         assert got.detail == {"hidden_by": "main.tf"}
 
 
-KEY = "AKIA" + "Z7QK4M2N8P5R3T6V"
+# A real key id has only A to Z and 2 to 7. gitleaks 8.30.1 passes over any other, and
+# 8.26.0 did not.
+KEY = "AKIA" + "Z7QK4M2N6P5R3T6V"
 TF = ('resource "aws_s3_bucket" "b" {\n  bucket = "x"\n}\n'
       'resource "aws_security_group" "g" {\n  ingress {\n    from_port = 22\n    to_port = 22\n'
       '    protocol = "tcp"\n    cidr_blocks = ["0.0.0.0/0"]\n  }\n}\n')

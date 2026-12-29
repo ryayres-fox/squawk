@@ -78,9 +78,13 @@ bash dev/smoke-test.sh
   HTTP route. A view that raises is a failure, because a page that failed must
   never look like a page with nothing on it.
 
-Three more checks run on a pull request, and need nothing from you unless one
+Four more checks run on a pull request, and need nothing from you unless one
 fails:
 
+- **The tests with the real scanners.** Tests that need a scanner skip where it is not
+  installed. This job installs every scanner with `install-tools.sh` and fails on any
+  skip. To get the same on a machine that has them all, set `SQUAWK_TEST_NO_SKIPS=1`.
+  It also runs weekly, because the scanners' rules change with no commit here.
 - **The tests on macOS**, on Python 3.11. To run the suite on a Mac yourself, add a
   second loopback address first: `sudo ifconfig lo0 alias 127.0.0.2 up`. It is gone
   after a restart.

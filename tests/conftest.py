@@ -66,6 +66,31 @@ os.environ["PATH"] = _fake_dir + os.pathsep + os.environ.get("PATH", "")
 os.environ["AWS_EC2_METADATA_DISABLED"] = "true"
 
 
+def _may_not_skip(report, why):
+    """With SQUAWK_TEST_NO_SKIPS=1, for a machine that has every scanner, a skipped
+    test has failed: the scanner it needs is gone, and the suite would still be green.
+    Before 3.11 Python has no `tomllib`, so that one skip stands."""
+    if (report.outcome != "skipped" or hasattr(report, "wasxfail")
+            or os.environ.get("SQUAWK_TEST_NO_SKIPS") != "1"
+            or (sys.version_info < (3, 11) and "'tomllib'" in why)):
+        return
+    report.outcome = "failed"
+    report.longrepr = "skipped, and SQUAWK_TEST_NO_SKIPS allows none: %s" % why
+
+
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_runtest_makereport(item, call):
+    report = (yield).get_result()
+    _may_not_skip(report, str(call.excinfo.value) if call.excinfo else "")
+
+
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_make_collect_report(collector):
+    """The same for a file that skips itself as a whole."""
+    report = (yield).get_result()
+    _may_not_skip(report, str(report.longrepr))
+
+
 @pytest.fixture(autouse=True)
 def _fresh_db_ages():
     """Each test reads vulnerability-database ages fresh. The app keeps its
