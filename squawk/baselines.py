@@ -2,12 +2,13 @@
 
 import json
 import os
+import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from squawk.core import BASE_TITLE, fingerprint, tool_path
 from squawk.evidence import NAMES_SCHEMA, load_identities
-from squawk.identities import RENAMED_SCANNERS
+from squawk.identities import RENAMED_AT
 from squawk.proc import env, run_cmd
 
 # --------------------------------------------------------------------------- #
@@ -52,12 +53,25 @@ def _posted_under_old_names(scanner: str, entry: dict) -> dict:
     """The entry, or an unusable one when its identities are names no finding has any
     more. A posted set names no run, so it cannot be brought up to date as a run can.
     Left as it was it would match nothing, and say nothing."""
-    if (scanner not in RENAMED_SCANNERS or entry.get("status") != "ok"
-            or entry.get("names", 1) >= NAMES_SCHEMA):
+    since = RENAMED_AT.get(scanner, 0)
+    if entry.get("status") != "ok" or entry.get("names", 1) >= since:
+        return entry
+    if since == 3 and not any(_is_an_old_name(scanner, i) for i in entry.get("ids") or []):
         return entry
     return dict(entry, status="unusable",
-                reason="posted before 0.19.0, which changed how this scanner's findings "
-                       "are named: generate this baseline again and post it")
+                reason="posted before %s, which changed how this scanner's findings "
+                       "are named: generate this baseline again and post it"
+                       % ("0.20.0" if since == 3 else "0.19.0"))
+
+
+def _is_an_old_name(scanner: str, identity: str) -> bool:
+    """Whether 0.20.0 names this finding in another way. What gitleaks finds in git is
+    still named by its commit, and a CVE in trivy by package and version. trivy's secrets
+    were named by the line, and its configuration checks by no more than rule and file."""
+    if scanner == "gitleaks":
+        return not re.match(r"[0-9a-f]{40}:", identity)
+    return scanner != "trivy" or identity.count(":") == 1 or bool(
+        re.match(r"[a-z][^:]*:.+:\d+$", identity))
 
 
 def parse_baseline_text(text: str) -> Dict[str, dict]:

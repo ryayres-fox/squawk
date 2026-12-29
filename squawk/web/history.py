@@ -53,6 +53,9 @@ def _diff_cell(info: dict) -> str:
     if info.get("not_seen"):
         parts.append("<span class='silent'>%d not seen, still open</span>"
                      % len(info["not_seen"]))
+    for kind, words in (("unchecked", "no longer checked"), ("renamed", "renamed")):
+        if info.get(kind):
+            parts.append("<span class='silent'>%d %s</span>" % (len(info[kind]), words))
     if not parts:
         parts.append("<span class='muted'>no change (%d)</span>" % info["unchanged"])
     return " · ".join(parts)
@@ -107,8 +110,10 @@ def _history_runs(root: str, engagement: Optional[str] = None,
         timeline_html = (
             "<div style='display:flex;gap:.4rem;flex-wrap:wrap;margin:.2rem 0 .5rem'>"
             "<span class='dchip'>%d open</span><span class='dchip'>%d resolved</span>"
-            "%s</div>%s"
+            "%s%s</div>%s"
             % (counts.get("open", 0), counts.get("resolved", 0),
+               "".join("<span class='dchip'>%d %s</span>" % (counts[k], words) for k, words in (
+                   ("unchecked", "no longer checked"), ("renamed", "renamed")) if counts.get(k)),
                "<span class='dchip regress'>%d regressed</span>" % counts["regressed"]
                if counts.get("regressed") else "",
                ("<details><summary class='muted' style='cursor:pointer;font-size:.8rem'>"

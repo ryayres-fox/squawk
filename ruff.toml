@@ -15,7 +15,7 @@ select = ["E", "F", "I", "UP", "B", "S", "RUF"]
 # suites beside it. Named here so both trees sort it the same way: in the
 # public tree `squawk` is first-party and this file would otherwise read as
 # third-party, which no single import order satisfies in both configs.
-known-local-folder = ["workflow_shapes", "support"]
+known-local-folder = ["workflow_shapes", "support", "test_git_view"]
 
 [lint.per-file-ignores]
 # S105/S106: fixtures name tokens that are not secrets. S101: assert is the

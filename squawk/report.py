@@ -37,11 +37,22 @@ from squawk.core import (
     running_as_root,
     tool_path,
 )
+from squawk.decisions import OTHER_VALUE
 from squawk.engagements import engagement_for, load_engagements
-from squawk.evidence import NAMES_SCHEMA, list_runs, load_findings, load_verify, names_shown
+from squawk.evidence import (
+    NAMES_SCHEMA,
+    SETTINGS_ACCEPTED,
+    changed_values,
+    list_runs,
+    load_findings,
+    load_verify,
+    names_shown,
+    not_answered,
+)
 from squawk.feeds import EPSS_HOT, cve_of, exploitability, load_feeds
 from squawk.markup import E, script_json
 from squawk.proc import run_cmd
+from squawk.settings import Settings, narrowed
 from squawk.stages import DISPOSITION_SERVICE
 
 __all__ = [
@@ -750,8 +761,8 @@ REMEDIATION_BASIS = (
 #: The states a finding can be in, open ones first. `decided` and `fixed`
 #: close it; the rest are counted against its due date.
 TRACKING_STATES = ("overdue", "open", "in progress", "risk accepted",
-                   "false positive", "fixed late", "fixed")
-_CLOSED = ("risk accepted", "false positive", "fixed late", "fixed")
+                   "false positive", "no longer checked", "fixed late", "fixed")
+_CLOSED = ("risk accepted", "false positive", "no longer checked", "fixed late", "fixed")
 
 
 def today_utc() -> str:
@@ -819,6 +830,11 @@ def load_dispositions(runs: List[dict]
             for target in d["targets"]:
                 for ident in _decided_names(d, str(target), man, runs):
                     out[(str(target), ident)] = dict(d, run=rid)
+    for target in {t for t, _ident in out}:
+        changed = changed_values(os.path.dirname(str(runs[0]["_dir"])), target)
+        for (t, ident), d in out.items():
+            if t == target and changed(ident, d["run"]):
+                out[(t, ident)] = dict(d, state=OTHER_VALUE)
     return out, unreadable
 
 
@@ -903,6 +919,9 @@ def remediation_state(severity: str, kev: bool, first_seen: str,
         on = _day(str(d.get("recorded_at") or ""))
         return fixed(on, "recorded fixed by %s on %s, with the retest evidence%s%s"
                      % (by, on.isoformat() if on else "?", ticket, held))
+    if state == "no longer checked":
+        return dict(out, status=state, decision="its scan looks for less, accepted by %s: %s "
+                    "(run %s)" % (by, " ".join(str(d.get("reason") or "").split()), d["run"]))
     if state == "false positive":
         return dict(out, status="false positive", decision="by %s: %s%s" % (
             by, " ".join(str(d.get("reason") or "").split()), held))
@@ -914,6 +933,9 @@ def remediation_state(severity: str, kev: bool, first_seen: str,
                     by, until, ticket, " ".join(str(d.get("reason") or "").split()),
                     " ".join(str(d.get("compensating_controls") or "").split()), held)))
         return against_due("open", "risk acceptance by %s expired on %s" % (by, until))
+    if state == OTHER_VALUE:
+        return against_due("open", "what %s decided (run %s) was about another value of this "
+                                   "secret" % (by, d["run"]))
     if state == "in progress":
         return against_due("in progress", "in progress, %s%s" % (by, ticket))
     return against_due("open", "")
@@ -937,7 +959,8 @@ def _sla_summary(items: List[dict], policy: Dict[str, Tuple[int, str]], today: s
                      "next_due": min(waiting) if waiting else "", "total": len(mine),
                      "open": count["open"] + count["in progress"],
                      "overdue": count["overdue"],
-                     "decided": count["risk accepted"] + count["false positive"],
+                     "decided": (count["risk accepted"] + count["false positive"]
+                                 + count["no longer checked"]),
                      "fixed": count["fixed"] + count["fixed late"]})
     shown = [("critical", "Critical"), ("high", "High"), ("medium", "Medium"),
              ("low", "Low"), ("kev", "Known exploited")]
@@ -981,35 +1004,78 @@ def _ran_rows(runs: List[dict], clean) -> Tuple[List[List[str]], List[dict]]:
     return not_covered, ran
 
 
-def _answers_for(man: dict, f: dict) -> bool:
+def _answers_for(man: dict, f: dict, seen_in: dict) -> bool:
     """Whether a finding missing from this run was fixed: its scanner ran, read the file
-    it was in, and tested its request again if it is one that must. The report counted
-    any later run, so one whose scanner had failed closed what the scanner had found."""
+    it was in, looked for as much as in `seen_in`, and tested its request again if it is
+    one that must. The report counted any later run, so one whose scanner had failed closed
+    what the scanner had found."""
     tool = str(f.get("scanner") or "")
     return (tool in man.get("_ok_tools", ()) and tool not in man.get("_untested", ())
-            and str(f.get("path") or "") not in man.get("_unread", {}).get(tool, ()))
+            and str(f.get("path") or "") not in man.get("_unread", {}).get(tool, ())
+            and not _left_out(man, f, seen_in)[0])
+
+
+def _seen_under(f: dict, seen_in: dict) -> Dict[str, Settings]:
+    """The settings a finding was last reported under, by stage."""
+    tool, ident = str(f.get("scanner") or ""), str(f.get("identity") or "")
+    return (seen_in.get("_seen_with", {}).get((tool, ident))
+            or seen_in.get("_settings", {}).get(tool, {}))
+
+
+def _left_out(man: dict, f: dict, seen_in: dict) -> Tuple[str, bool]:
+    """Why this run did not look for a finding that `seen_in` holds, and whether that was
+    accepted."""
+    return not_answered([_seen_under(f, seen_in)], man, str(f.get("scanner") or ""),
+                        str(f.get("identity") or ""))
+
+
+def _acceptance(man: dict, f: dict, seen_in: dict) -> dict:
+    """Who accepted that this run looks for less, for the stage that would have reported
+    the finding. Another scanner's change can be accepted in the same run."""
+    stages = narrowed(_seen_under(f, seen_in),
+                      man.get("_settings", {}).get(str(f.get("scanner") or ""), {}),
+                      str(f.get("identity") or ""))
+    return next(r["ran"][SETTINGS_ACCEPTED] for r in man["ledger"]
+                if "%s %s" % (r.get("tool"), r.get("mode")) in stages)
+
+
+def _last_holders(f: dict, runs: List[dict]) -> Dict[Tuple[str, str], dict]:
+    """{(service, target): the last of these runs that holds a finding}."""
+    seen = {str(r) for r in f["runs"]}
+    return {(str(m.get("service")), str(m.get("target") or "")): m
+            for m in runs if str(m.get("run_id")) in seen}      # oldest first: the last wins
+
+
+def _decision_on(f: dict, runs: List[dict], decided: Dict[Tuple[str, str], dict],
+                 pairs: List[Tuple[str, str]]) -> Optional[dict]:
+    """What a person decided that covers a finding: that its scan looks for less, when no
+    later run looks for it, or the newest decision about it."""
+    dropped = []
+    for key, holder in _last_holders(f, runs).items():
+        later = [m for m in runs if (str(m.get("service")), str(m.get("target") or "")) == key
+                 and str(m.get("run_id")) > str(holder.get("run_id"))]
+        if not later or not _left_out(later[-1], f, holder)[1]:
+            return decision_for(decided, pairs)
+        dropped.append(dict(_acceptance(later[-1], f, holder), state="no longer checked",
+                            run=later[-1].get("run_id")))
+    return dropped[0] if dropped else decision_for(decided, pairs)
 
 
 def _rescan_of(f: dict, runs: List[dict]) -> Optional[str]:
     """Retesting is re-running the service. "" while no later run of a service that saw
     the finding shows it fixed; else the run after which no run reported it. None when
-    the newest run holds it and could not test it, so a person's word counts."""
-    if (f.get("detail") or {}).get("not_seen"):
-        return None
-    seen = {str(r) for r in f["runs"]}
-    last: Dict[Tuple[str, str], str] = {}
-    for m in runs:                          # oldest first, so the last one wins
-        if str(m.get("run_id")) in seen:
-            last[(str(m.get("service")), str(m.get("target") or ""))] = str(m.get("run_id"))
+    the last run to hold it could not look for it, so a person's word counts."""
+    waiting = None if (f.get("detail") or {}).get("not_seen") else ""
     gone = []
-    for key, rid in last.items():
+    for key, holder in _last_holders(f, runs).items():
         after = [str(m.get("run_id")) for m in runs
                  if (str(m.get("service")), str(m.get("target") or "")) == key
-                 and str(m.get("run_id")) > rid and _answers_for(m, f)]
+                 and str(m.get("run_id")) > str(holder.get("run_id"))
+                 and _answers_for(m, f, holder)]
         if not after:
-            return ""
+            return waiting
         gone.append(min(after))
-    return max(gone) if gone else ""
+    return max(gone) if gone else waiting
 
 
 def share_model(root: str, session: str,
@@ -1052,7 +1118,7 @@ def share_model(root: str, session: str,
         keys[fid] = {"targets": targets, "identities": [raw]}
         return dict(remediation_state(
             str(f.get("severity") or "unknown").lower(), kev, first, policy, when,
-            decision_for(decided, pairs), rescan), finding_id=fid)
+            _decision_on(f, runs, decided, pairs), rescan), finding_id=fid)
 
     by_sev: Dict[str, int] = {}
     for f in found:

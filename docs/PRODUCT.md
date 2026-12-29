@@ -110,6 +110,11 @@ time verify runs; a run removed without one breaks the chain. Only the parts
 retention can trim (`raw/`, `history.json`) ever read as pruned; a record
 claiming `findings.json` was trimmed is not a record of a trim.
 
+A trim of a run made before 0.20.0 also writes down what its findings are called
+today, because only the removed reports can tell. Those names go in the run's
+`pruned.json`, and their hash goes in the chained record. `verify` reports the run
+as altered when the two disagree.
+
 **It does not prove:** who wrote it. There are no signatures, no keys and no
 external timestamping. Anyone who can write the whole evidence root can rebuild
 a consistent chain — and, more cheaply, can append a well-formed retention

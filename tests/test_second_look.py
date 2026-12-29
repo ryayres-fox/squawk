@@ -1,5 +1,6 @@
 """A file in the scanned tree cannot make a finding disappear, or read as fixed."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -101,7 +102,11 @@ def tree(tmp_path, monkeypatch):
     return Tree()
 
 
-A, B = "A:app.py:1", "B:app.py:2"
+def named(rule, text):
+    return "%s:app.py:%s" % (rule, hashlib.sha256(text.encode()).hexdigest()[:12])
+
+
+A, B = named("A", "bug:A"), named("B", "bug:B")
 
 
 class TestAFileInTheTarget:
@@ -205,7 +210,7 @@ class TestTheTerminal:
 
 
 class TestARuleOfTheTargetsOwn:
-    OWN = "MINE:app.py:1"
+    OWN = named("MINE", "own:MINE")
 
     @pytest.fixture
     def found(self, tree):
@@ -369,7 +374,7 @@ class TestARunFromBefore:
         tree.before_this_version()
         tree.drop(".bandit")
         for _ in range(2):
-            assert tree.scan()["MINE:app.py:1"]["not_seen"] == second_look.RULE_NOT_KNOWN
+            assert tree.scan()[named("MINE", "own:MINE")]["not_seen"] == second_look.RULE_NOT_KNOWN
 
     def test_a_scanner_that_cannot_get_rules_is_not_doubted(self, tree):
         tree.put("app.py", "bug:A\n")

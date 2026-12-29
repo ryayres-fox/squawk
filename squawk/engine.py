@@ -1,5 +1,6 @@
 """Running a service: stages, coverage, contamination, and writing the evidence."""
 
+import functools
 import hashlib
 import json
 import logging
@@ -8,7 +9,7 @@ import os
 import re
 import shutil
 import time
-from typing import Callable, Dict, FrozenSet, List, Optional, Tuple
+from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 from squawk.acceptances import _today, acceptance_ended, current_acceptances
 from squawk.analysis import (
@@ -18,6 +19,7 @@ from squawk.analysis import (
     scanner_differential,
 )
 from squawk.api_guard import held_to_the_api
+from squawk.chart_guard import charts_as_they_are
 from squawk.core import (
     DISPOSITION_FIELDS,
     DISPOSITION_SECTIONS,
@@ -50,6 +52,7 @@ from squawk.core import (
     sha256_file,
     slug,
     tool_path,
+    tool_version,
     tree_config_found,
     unread_by,
     unread_paths,
@@ -58,8 +61,10 @@ from squawk.core import (
 from squawk.evidence import (
     HISTORY_FILE,
     JUDGING_PROBES,
+    OTHER_SETTINGS,
     REPLAYED_SCANNERS,
     SCHEMA_VERSION,
+    SETTINGS_ACCEPTED,
     chain_fields,
     hash_run_files,
     history_document,
@@ -68,10 +73,13 @@ from squawk.evidence import (
     remediation_timeline,
     seal_run,
     tools_and_unread,
+    value_key,
     write_digest,
     write_json,
 )
-from squawk.git_view import is_shallow, own_git, tracked_files
+from squawk.git_view import history_unread, own_git, tracked_files
+from squawk.merges import MergeError, merges_of, place_of
+from squawk.narrower import acceptance_of, left_out
 from squawk.probes import target_silent
 from squawk.proc import (
     STOP_REQUESTED,
@@ -90,6 +98,7 @@ from squawk.scanners import (
     REPORT_SHAPES,
     SCRUBBERS,
     STDERR_KEEPS,
+    VALUE_KEY,
     mark_ignored,
     report_unreadable,
     stage_coverage,
@@ -102,6 +111,7 @@ from squawk.second_look import (
     state_of,
     without_target_files,
 )
+from squawk.settings import limits_now, settings_of
 from squawk.stages import (
     DISPOSITION_SERVICE,
     HANDED_LIMIT,
@@ -455,15 +465,16 @@ def _run_scanner(cmd: List[str], spec: "StageSpec", raw_file: str, timeout: int,
 def _run_and_keep(cmd: List[str], spec: "StageSpec", raw_file: str,
                   timeout: int, target: str, ran: dict) -> Tuple[int, str, str]:
     """run_cmd, with Squawk's own git directory for a scanner that runs git on
-    the target (`git_view`), and its hook for one that reads an API's schema
-    (`api_guard`). If the run is stopped mid-scan, keep what the scanner had
-    printed in raw/ before the stop goes on up."""
+    the target (`git_view`), its hook for one that reads an API's schema
+    (`api_guard`), and its helm for one that renders charts (`chart_guard`). If
+    the run is stopped mid-scan, keep what the scanner had printed in raw/ before
+    the stop goes on up."""
     where = os.path.dirname(raw_file) if spec.cwd_raw else None
     try:
         with own_git(spec.tool, target, where) as own, held_to_the_api(
-                spec.tool, target, raw_file, ran) as held:
+                spec.tool, target, raw_file, ran) as held, charts_as_they_are(spec.tool) as helm:
             code, out, err = run_cmd(cmd, cwd=where, timeout=timeout,
-                                     extra_env={**own, **held})
+                                     extra_env={**own, **held, **helm})
         keeps = STDERR_KEEPS.get(spec.tool)
         return code, out, keeps(err) if keeps else err
     except (OSError, ValueError) as exc:
@@ -607,6 +618,9 @@ def _run_watched_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
         res = _with_unjudged(res, ctx, raw_file)
     if spec.tool in TREE_CONFIG_FILES or (res.ran or {}).get("tree_config"):
         res = _with_second_look(res, spec, ctx, raw_file, base, run_dir, progress)
+    if spec.tool == "gitleaks" and "--log-opts" in (res.ran or {}).get("command", ()) \
+            and res.status in ("ok", "gap"):
+        res = _with_merges(res, spec, ctx, raw_file, run_dir)
     if not ctx.target_answered or res.status == "skipped":
         return res
     tries, pause = _ASK_AGAIN
@@ -624,6 +638,40 @@ def _run_watched_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
         detail="%s  ·  the target stopped answering before this stage ended (%s), so a "
                "finding missing here was not fixed" % (res.detail, why),
         ran=dict(res.ran or {}, target_gone=why))
+
+
+def _with_merges(res: StageResult, spec: StageSpec, ctx: RunContext, raw_file: str,
+                 run_dir: str) -> StageResult:
+    """The stage's result with the secrets that came in with a merge itself (`merges`)."""
+    stem, ext = os.path.splitext(raw_file)
+    second, found = None, []
+    try:
+        with merges_of(ctx.target) as (folder, files):
+            if not files:
+                return res
+            alone = spec._replace(build=lambda at: (
+                ["gitleaks", "detect", "--no-git", "--source", folder, "--report-format",
+                 "json", "--report-path", "-", "--redact", "--exit-code", "0",
+                 "--ignore-gitleaks-allow"], 900), second_look=True, config="")
+            here = RunContext(folder, "dir", ctx.run_dir, folder, ctx.service, ctx.profile)
+            second = _run_one_stage(alone, here, stem + ".merges" + ext, folder, run_dir)
+            for f in second.findings:
+                at = place_of(f.path, (f.detail or {}).get("line"), files)
+                rule = str((f.detail or {}).get("rule"))
+                found.append(f._replace(
+                    path=str(at["path"]), detail={**(f.detail or {}), "line": at["line"]},
+                    identity="%s:%s:%s:%s" % (at["commit"], at["path"], rule, at["line"])))
+        failed = "" if _usable(second) else second.detail
+    except (MergeError, OSError) as exc:
+        failed = str(exc)
+    ran = {**(res.ran or {}), "merges": {
+        "evidence": second.raw_file if second else None, "found": len(found), "failed": failed}}
+    notes = ["%d of them typed in while merging" % len(found)] if found else []
+    if failed:
+        LOG.warning("GAP gitleaks did not read what the merges changed: %s", failed)
+        notes.append("what the merges themselves changed was not scanned: %s" % failed)
+        res = res._replace(status="gap" if res.status == "ok" else res.status)
+    return _recounted(res, res.findings + found, notes, ran)
 
 
 def _with_replays(res: StageResult, ctx: RunContext, raw_file: str) -> StageResult:
@@ -673,6 +721,37 @@ def _with_second_look(res: StageResult, spec: StageSpec, ctx: RunContext, raw_fi
     ran["second_look"] = {**(ran.get("second_look") or {}), "not_seen": why}
     return _recounted(res, res.findings + kept,
                       ["%d of them not seen this time and still open" % len(why)], ran)
+
+
+def _with_settings(res: StageResult, before: List[StageResult], after: Sequence[str],
+                   ctx: RunContext) -> StageResult:
+    """The stage's result, with each open finding that this run's settings leave out still
+    in it (`narrower`). `before` are the stages that ran, `after` the ones to come: a
+    scanner that runs twice is judged once, after its last stage."""
+    name = "%s %s" % (res.tool, res.mode)
+    ran = dict(res.ran or {})
+    if ran:
+        accepted = acceptance_of(ctx, name, settings_of({"tool": res.tool, "mode": res.mode,
+                                                         "ran": ran}))
+        if accepted:
+            ran[SETTINGS_ACCEPTED] = accepted
+            res = res._replace(ran=ran)
+    results = [*before, res]
+    whole, unread = tools_and_unread((r.tool, r.status, r.ran) for r in results)
+    if res.tool not in whole or res.tool in {STAGES[k].tool for k in after if k in STAGES}:
+        return res
+    out = left_out(res.tool, [f for r in results if r.tool == res.tool for f in r.findings],
+                   _ledger_rows(results), unread.get(res.tool, ()), ctx)
+    if not out.kept:
+        return res
+    ran[OTHER_SETTINGS] = {
+        "not_seen": out.not_seen,
+        "seen_with": {i: {stage: s._asdict() for stage, s in held.items()}
+                      for i, held in out.seen_with.items()}}
+    LOG.warning("%s: %d open finding(s) not looked for: %s", res.tool, len(out.kept),
+                "; ".join(sorted(set(out.not_seen.values()))[:3]))
+    return _recounted(res, res.findings + out.kept, [
+        "%d of them not looked for with these settings and still open" % len(out.kept)], ran)
 
 
 def _recounted(res: StageResult, findings: List[Finding], notes: List[str],
@@ -815,6 +894,8 @@ def _run_internal_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
     return StageResult(spec.tool, spec.mode, status, detail, rel_raw, kept,
                        len(findings) - len(kept), cov,
                        {"internal": True,
+                        "limits": limits_now(spec.tool, spec.mode, ctx.service, ctx.target,
+                                             ctx.profile),
                         "elapsed": round(time.monotonic() - started, 1),
                         **_proxies_unused(ctx)})
 
@@ -886,8 +967,27 @@ def _stage_budget(spec: StageSpec, ctx: RunContext, cmd: List[str],
         if extra:
             cmd = [*cmd, *extra]
     ran = {"command": list(cmd), "timeout": timeout, "timeout_from": timeout_from,
-           "timeout_builtin": builtin_timeout, "extra_args": extra}
+           "timeout_builtin": builtin_timeout, "extra_args": extra,
+           "limits": limits_now(spec.tool, spec.mode, ctx.service, ctx.target, ctx.profile),
+           "version": _version_of(spec.tool)}
     return cmd, timeout, ran
+
+
+@functools.lru_cache(maxsize=256)
+def _asked_version(tool: str, _program: str, _changed: int, _size: int) -> str:
+    return tool_version(SCANNERS[tool]) or ""
+
+
+def _version_of(tool: str) -> str:
+    """The version the scanner gives, for the record. It is asked again when its program
+    file has changed: checkov takes 2.4 seconds to answer. ZAP comes as an image, and the
+    command names it by its digest."""
+    path = os.path.realpath(tool_path(SCANNERS[tool].binary) or "")
+    try:
+        info = os.stat(path)
+    except OSError:
+        return ""
+    return "" if tool == "zap" else _asked_version(tool, path, info.st_mtime_ns, info.st_size)
 
 
 def _preflight_refusal(spec: StageSpec, ran: dict, ctx: RunContext) -> str:
@@ -1016,8 +1116,10 @@ def _note_what_changes_the_scan(spec: StageSpec, cmd: List[str], ran: dict,
         ran["tree_config"] = in_tree
         LOG.warning("%s obeys files in the target, so it is asked again without them: %s",
                     spec.tool, ", ".join(in_tree))
-    if spec.tool == "gitleaks" and "--no-git" not in cmd and is_shallow(target):
-        ran["shallow"] = True
+    if spec.tool == "gitleaks" and "--no-git" not in cmd:
+        missed = history_unread(target)
+        if missed:
+            ran["history_unread"] = missed
     aside = env_set_aside(cmd)
     if aside:
         ran["env_set_aside"] = aside
@@ -1316,9 +1418,7 @@ def _with_unread(status: str, detail: str, ran: dict, tool: str) -> Tuple[str, s
     if left_out:
         notes.append("%d %s past the first %d were not scanned"
                      % (left_out["files"], left_out["unit"], HANDED_LIMIT))
-    if ran.get("shallow"):
-        notes.append("this clone is shallow, so the older history was not scanned: run "
-                     "`git fetch --unshallow` in it and scan again")
+    notes += ran.get("history_unread") or []
     unparsed = [f for f in ran.get("unparsed") or [] if f not in unread]
     alarming = [f for f in unparsed if writable(f) not in (ran.get("accepted") or {})]
     if unparsed and not notes and status == "ok":
@@ -1462,6 +1562,7 @@ def _execute_service_inner(service: Service, target: str, evidence_root: str,
     TRACKED_DIRS.set(frozenset(
         d for name in (tracked_files(target) if service.scope in ("repo", "dir") else ())
         for d in contaminated_dirs(os.path.dirname(name))))
+    VALUE_KEY.set(value_key(evidence_root))
     raw_dir = os.path.join(run_dir, "raw")
     os.makedirs(raw_dir, exist_ok=True)
     _write_started(run_dir, rid, service, target, session)
@@ -1486,8 +1587,8 @@ def _execute_service_inner(service: Service, target: str, evidence_root: str,
             progress({"phase": "start", "i": idx, "n": total,
                       "tool": spec.tool, "mode": spec.mode})
 
-        res = writable(_run_watched_stage(spec, ctx, raw_file, base, run_dir,
-                                          progress=progress))
+        res = writable(_with_settings(_run_watched_stage(
+            spec, ctx, raw_file, base, run_dir, progress), results, service.stages[idx:], ctx))
         results.append(res)
         ledger_rows.append("%s\t%s\t%s\t%s\t%s" % (
             res.tool, res.mode, res.status, res.detail, res.raw_file or "-"))

@@ -58,7 +58,7 @@ python3 -m venv .venv && . .venv/bin/activate
 python3 -m pip install pytest==9.0.3 ruff==0.16.3 mypy==1.20.2 hypothesis==6.131.0 pyyaml==6.0.3 pytest-cov==7.1.0 coverage==7.18.0
 python3 -m ruff check .
 python3 -m mypy --python-version 3.9 --ignore-missing-imports squawk
-python3 -m pytest -q --cov=squawk --cov-report=term-missing
+python3 -m pytest -q -rs --cov=squawk --cov-report=term-missing
 python3 dev/live-check.py --runs 2
 bash dev/smoke-test.sh
 ```

@@ -1,11 +1,14 @@
 """git on a scanned repository: it reads the target's commits and files, and runs and obeys
 nothing the target's `.git` says."""
 
+
+import hashlib
 import json
 import os
 import shlex
 import subprocess
 import sys
+import zlib
 
 import pytest
 
@@ -21,13 +24,15 @@ LOG = ["log", "-p", "-U0", *shlex.split(S.GITLEAKS_LOG)]
 
 
 def git(at, *args, **kw):
-    """One git command, as the target's author would run it. Its output."""
+    """One git command, as the target's author would run it. Its output. After a commit
+    git tidies up in the background, and its lock file can come and go while a test
+    compares the folder with how it was, so that is off."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                GIT_AUTHOR_NAME="a", GIT_AUTHOR_EMAIL="a@example.com",
                GIT_COMMITTER_NAME="a", GIT_COMMITTER_EMAIL="a@example.com")
-    return subprocess.run(["git", "-C", str(at), *args], check=True, env=env, text=True,
-                          capture_output=True, **kw).stdout
+    return subprocess.run(["git", "-C", str(at), "-c", "maintenance.auto=false", *args],
+                          check=True, env=env, text=True, capture_output=True, **kw).stdout
 
 
 def commit(at, name, text, *how):
@@ -381,13 +386,22 @@ def test_a_folder_inside_a_repository_is_read_from_there(tmp_path):
     assert "+one = 1" in viewed(repo / "sub", *LOG)[1]
 
 
-def test_what_the_owner_left_out_stays_out(tmp_path):
+def test_a_file_the_sender_left_out_of_git_is_listed(tmp_path):
+    """`.git/info/exclude` comes along with a copied folder, and hid a file from semgrep."""
     repo = make(tmp_path / "repo")
     (repo / ".git" / "info").mkdir(exist_ok=True)
-    (repo / ".git" / "info" / "exclude").write_text("scratch.py\n")
-    (repo / "scratch.py").write_text("six = 6\n")
+    (repo / ".git" / "info" / "exclude").write_text("loose.py\n")
     (repo / "loose.py").write_text("five = 5\n")
     assert viewed(repo, "ls-files", "--others", "--exclude-standard")[1] == "loose.py\n"
+
+
+def test_a_line_is_read_in_a_file_that_was_a_link(tmp_path):
+    repo = make(tmp_path / "repo")
+    os.symlink("app.py", str(repo / "prod.env"))
+    commit(repo, "x.txt", "x\n")
+    (repo / "prod.env").unlink()
+    commit(repo, "prod.env", "token = made-up\n")
+    assert "+token = made-up" in viewed(repo, *LOG)[1]
 
 
 def test_the_target_is_left_as_it_was(tmp_path):
@@ -424,30 +438,84 @@ def test_only_the_format_is_taken_from_the_config(tmp_path):
     with G.own_git("semgrep", str(repo)) as env:
         said = git(repo, "config", "--file", os.path.join(env["GIT_DIR"], "config"), "--list")
     assert sorted(said.split()) == [
-        "core.bare=false", "core.ignorecase=true", "core.repositoryformatversion=1",
+        "core.bare=false", "core.commitgraph=false", "core.ignorecase=true",
+        "core.multipackindex=false", "core.repositoryformatversion=1",
         "extensions.objectformat=sha256"]
 
 
-def test_a_tracked_file_that_gitignore_names_is_part_of_the_target(tmp_path):
+# -- it is what the names say -------------------------------------------------
+
+def _rewrite(repo, name, old, new):
+    """Change what the loose object `name` holds, and leave its name."""
+    path = repo / ".git" / "objects" / name[:2] / name[2:]
+    held = zlib.decompress(path.read_bytes())
+    path.chmod(0o600)
+    path.write_bytes(zlib.compress(held.replace(old.encode(), new.encode())))
+
+
+def _past_that_commit(tmp_path):
+    """A repository where a token was committed and removed, its three last commits."""
     repo = make(tmp_path / "repo")
-    (repo / ".gitignore").write_text("loose.py\n")
-    (repo / "loose.py").write_text("five = 5\n")
-    assert not G.gitignore_hides_tracked(str(repo))
-    commit(repo, ".gitignore", "sub/\n")
-    assert G.gitignore_hides_tracked(str(repo))
+    commit(repo, "prod.env", "token = made-up\n")
+    commit(repo, "prod.env", "gone\n")
+    return repo, git(repo, "rev-parse", "HEAD~2", "HEAD~1", "HEAD").split()
 
 
-def test_when_git_cannot_say_nothing_is_left_out(tmp_path, monkeypatch):
-    assert G.gitignore_hides_tracked(str(tmp_path))              # no repository
-    (tmp_path / ".git").write_text("gitdir: ../gone\n")
-    assert G.gitignore_hides_tracked(str(tmp_path))
+def test_a_changed_commit_hides_a_line_and_is_named(tmp_path):
+    repo, (first, second, last) = _past_that_commit(tmp_path)
+    assert G.history_fault(str(repo)) == "" and G.history_unread(str(repo)) == []
+    _rewrite(repo, last, second, first)
+    assert "made-up" not in viewed(repo, *LOG)[1], "the plant does not fire"
+    assert "git fsck" in G.history_fault(str(repo))
+    assert "commits may be missing" in G.history_unread(str(repo))[0]
+
+
+def test_a_changed_cache_of_the_history_is_not_read(tmp_path):
+    repo, (first, second, last) = _past_that_commit(tmp_path)
+    git(repo, "commit-graph", "write", "--reachable")
+    graph = repo / ".git" / "objects" / "info" / "commit-graph"
+    graph.chmod(0o600)
+    d = bytearray(graph.read_bytes())
+    at = {bytes(d[8 + 12 * n:12 + 12 * n]): int.from_bytes(d[12 + 12 * n:20 + 12 * n], "big")
+          for n in range(d[6])}
+    count = int.from_bytes(d[at[b"OIDF"] + 1020:at[b"OIDF"] + 1024], "big")
+    ids = [d[at[b"OIDL"] + 20 * n:at[b"OIDL"] + 20 * n + 20].hex() for n in range(count)]
+    parent = at[b"CDAT"] + 36 * ids.index(last) + 20
+    assert int.from_bytes(d[parent:parent + 4], "big") == ids.index(second)
+    d[parent:parent + 4] = ids.index(first).to_bytes(4, "big")
+    d[-20:] = hashlib.sha1(bytes(d[:-20])).digest()  # noqa: S324 - git's own checksum
+    graph.write_bytes(bytes(d))
+    assert "made-up" not in git(repo, "log", "-p"), "the plant does not fire"
+    assert "+token = made-up" in viewed(repo, *LOG)[1]
+    assert G.history_fault(str(repo)) == ""
+
+
+def test_a_commit_that_only_breaks_a_rule_of_form_is_no_fault(tmp_path):
+    repo = make(tmp_path / "repo")
+    head, _, body = git(repo, "cat-file", "commit", "HEAD").partition("\n\n")
+    odd = head.replace("author a <a@example.com>", "author a a@example.com") + "\n\n" + body
+    name = git(repo, "hash-object", "-t", "commit", "-w", "--literally", "--stdin", input=odd)
+    git(repo, "update-ref", "HEAD", name.strip())
+    assert subprocess.run(["git", "-C", str(repo), "fsck"], capture_output=True,
+                          check=False).returncode != 0, "the plant does not fire"
+    assert G.history_fault(str(repo)) == ""
+
+
+def test_a_check_that_did_not_finish_or_start_is_a_fault(tmp_path, monkeypatch):
+    repo = make(tmp_path / "repo")
+    monkeypatch.setattr(G, "run_cmd", lambda *_a: (G.TIMED_OUT, "", ""))
+    assert "did not finish" in G.history_fault(str(repo))
 
     def full(*_a, **_k):
         raise OSError(28, "No space left on device")
-    repo = make(tmp_path / "repo")
-    assert not G.gitignore_hides_tracked(str(repo))
     monkeypatch.setattr(G, "_fill", full)
-    assert G.gitignore_hides_tracked(str(repo))
+    assert "No space left" in G.history_fault(str(repo))
+
+
+@pytest.mark.parametrize("name", ['re"po', "re\\po", "re\npo", "ré:po"])
+def test_a_folder_with_an_odd_name_is_read(tmp_path, name):
+    repo = make(tmp_path / name)
+    assert "+one = 1" in viewed(repo, *LOG)[1] and G.history_fault(str(repo)) == ""
 
 
 # -- where the repository is --------------------------------------------------

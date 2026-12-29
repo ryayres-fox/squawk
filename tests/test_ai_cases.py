@@ -425,7 +425,7 @@ class TestContainment:
         assert child["HTTPS_PROXY"] == "http://127.0.0.1:9" and "OPENAI_API_KEY" not in child
 
     def test_another_scanner_still_inherits_the_environment(self):
-        assert squawk.child_env(["/usr/bin/gitleaks"]) is None
+        assert squawk.child_env(["/usr/bin/syft"]) is None
 
     def test_the_key_goes_to_the_app_and_into_no_file(self, bench, monkeypatch):
         monkeypatch.setenv("REST_API_KEY", "endpoint-key-1")

@@ -328,7 +328,7 @@ class TestAShallowClone:
         fake.write_text("#!%s\nprint('{\"results\": [], \"errors\": []}')\n" % sys.executable)
         fake.chmod(0o755)
         res = scan("repo", "--depth", "1", stage="bandit")
-        assert "shallow" not in res.detail and "shallow" not in res.ran, res
+        assert "shallow" not in res.detail and "history_unread" not in res.ran, res
 
 
 def test_a_floor_is_a_field_no_reader_sets_by_accident():

@@ -76,7 +76,8 @@ class TestRemediationTimeline:
         assert t5[a] == {"first_seen": "20260101T000000Z", "last_seen": "20260105T000000Z",
                          "runs": 4, "status": "open", "resolved_on": None,
                          "regressed_on": None, "regressions": 0}
-        assert squawk.history_counts(t5) == {"open": 1, "resolved": 0, "regressed": 1}
+        assert squawk.history_counts(t5) == {
+            "open": 1, "resolved": 0, "regressed": 1, "unchecked": 0, "renamed": 0}
 
     def test_a_scanner_that_did_not_run_says_nothing_about_its_findings(self, tmp_path):
         root = str(tmp_path / "ev")
@@ -191,7 +192,8 @@ class TestRetention:
         os.makedirs(os.path.join(root, ".baselines"), exist_ok=True)
         with open(os.path.join(root, ".baselines", "baselines.json"), "w") as fh:
             json.dump({"repo": "x/y", "issue": 1, "synced_at": "n",
-                       "scanners": {"bandit": {"status": "ok", "ids": ["B:2"]}}}, fh)
+                       "scanners": {"bandit": {"status": "ok", "ids": ["B:2"],
+                                               "names": 3}}}, fh)
         assert squawk.baseline_identity_set(root) == {"bandit": {"B:2"}}
         plan = squawk.plan_prune(root, trim_days=90, drop_days=365, now=now)
         assert [r["run_id"] for r in plan["drop"]] == [], \

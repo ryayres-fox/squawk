@@ -16,7 +16,7 @@ import squawk
 import squawk.engine as E
 from squawk import evidence, installer, probes, proc, scanners
 
-from support import _serve
+from support import _f, _serve, _write_run
 
 STATS = '{"templates":"9","requests":"%d","total":"9","errors":"%d","matched":"0"}'
 
@@ -38,6 +38,47 @@ if mode == "cut" and web:
 print('%s', file=sys.stderr)
 sys.exit(2 if mode == "exit2" and web else 0)
 """ % (sys.executable, STATS % (9, 0))
+
+
+class TestAFindingInARunWithAGap:
+    """It is there, whatever the rest of the scan did. What is missing there says nothing."""
+
+    @pytest.fixture
+    def state(self, tmp_path):
+        """The timeline after runs of bandit: (status, identities) each."""
+        def walk(*runs):
+            for n, (status, idents) in enumerate(runs):
+                rid = "2026010%dT000000Z" % (n + 1)
+                _write_run(str(tmp_path), rid, [_f("bandit", i, "high") for i in idents])
+                path = tmp_path / rid / "manifest.json"
+                man = json.loads(path.read_text())
+                man["ledger"][0].update(tool="bandit", status=status)
+                path.write_text(json.dumps(dict(man, schema_version=squawk.SCHEMA_VERSION)))
+                if status != "ok":                  # such a stage is not in this file
+                    (tmp_path / rid / "identities.json").write_text("{}")
+            newest = evidence.list_runs(str(tmp_path))[0]
+            return {i: (h["status"], h["first_seen"][7], h["last_seen"][7], h["runs"])
+                    for (_t, i), h in evidence.remediation_timeline(
+                        str(tmp_path), newest).items()}
+        return walk
+
+    @pytest.mark.parametrize("status", ["gap", "error"])
+    def test_one_that_was_fixed_is_back(self, state, status):
+        assert state(("ok", ["A", "B"]), ("ok", []), (status, ["A"])) == {
+            "A": ("regressed", "1", "3", 2), "B": ("resolved", "1", "1", 1)}
+
+    def test_one_that_is_missing_stays_as_it_was(self, state):
+        assert state(("ok", ["A"]), ("gap", ["B"])) == {
+            "A": ("open", "1", "1", 1), "B": ("open", "2", "2", 1)}
+
+    def test_the_next_full_scan_can_close_it(self, state):
+        assert state(("gap", ["A"]), ("ok", [])) == {"A": ("resolved", "1", "1", 1)}
+
+    def test_the_short_history_agrees(self, state, tmp_path):
+        state(("gap", ["A"]), ("ok", ["A"]))
+        [h] = evidence.finding_history(
+            str(tmp_path), evidence.list_runs(str(tmp_path))[0]).values()
+        assert (h["first"][7], h["last"][7], h["runs"]) == ("1", "2", 2)
 
 
 class TestAScanCutShort:
@@ -580,9 +621,11 @@ class TestACommentCannotHideAFinding:
 
     def test_a_secret_is_marked_without_its_line_being_kept(self, tmp_path):
         (tmp_path / "f").write_text("k = 'THE-SECRET'  # gitleaks:allow\n")
-        found = squawk.Finding("gitleaks", "f:generic:1", "high", "secret: generic", "f")
+        found = squawk.Finding("gitleaks", "generic:f:value", "high", "secret: generic", "f",
+                               {"line": 1})
         got = scanners.mark_ignored("gitleaks", [found], str(tmp_path))[0]
-        assert got.detail == {"suppressed": "gitleaks:allow"} and "THE-SECRET" not in str(got)
+        assert got.detail == {"line": 1, "suppressed": "gitleaks:allow"}
+        assert "THE-SECRET" not in str(got)
 
     def test_a_file_that_is_gone_marks_nothing(self, tmp_path):
         found = squawk.Finding("gitleaks", "gone:generic:1", "high", "s", "gone")
@@ -635,6 +678,24 @@ class TestOurCredentialsStayWithUs:
 
     def test_nor_can_the_aws_cli(self):
         assert not set(self.OURS) & set(proc.child_env(["aws", "sts"]))
+
+    @pytest.mark.parametrize("cmd, handed", [
+        (["checkov", "-d", "."], False), (["gitleaks", "git"], False),
+        (["/opt/bin/semgrep", "scan"], False), (["trivy", "config", "."], False),
+        (["trivy", "fs", "."], False), (["osv-scanner", "scan"], False),
+        (["trivy", "image", "x"], True), (["grype", "x"], True), (["aws", "sts"], True),
+        (["gh", "issue"], True), ([], True)])
+    def test_a_scanner_of_files_is_handed_no_cloud_or_github_login(self, monkeypatch, cmd,
+                                                                   handed):
+        """An image scan may need a registry's."""
+        logins = {"AWS_SECRET_ACCESS_KEY", "AWS_PROFILE", "GH_TOKEN", "GITHUB_TOKEN",
+                  "GOOGLE_APPLICATION_CREDENTIALS", "AZURE_CLIENT_SECRET"}
+        for name in logins:
+            monkeypatch.setenv(name, "a-login")
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        child = proc.child_env(cmd)
+        assert logins & set(child) == (logins if handed else set())
+        assert child["GITHUB_ACTIONS"] == "true"
 
     def test_nor_can_the_installer(self, capsys):
         installer._run_script([sys.executable, "-c", self.SHOW], dict(os.environ))

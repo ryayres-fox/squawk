@@ -23,6 +23,72 @@ Where a decision looks arbitrary, one of four documents says why:
 [`CORRELATION-DESIGN.md`](docs/CORRELATION-DESIGN.md) for how findings are
 joined across layers.
 
+## 0.20.0 — 2026-12-28
+
+### Before you upgrade
+
+- **Many findings have a new identity**: those of semgrep and bandit, trivy's secrets and
+  configuration checks, and what gitleaks finds outside git. The old one held a line
+  number, or for a configuration check no more than the rule and the file. Older runs are
+  read under the new names, and no file of an older run is changed. Dates, deadlines and
+  decisions carry over where the older run kept the flagged text. That is so for bandit,
+  for trivy and for a semgrep finding on one line.
+- **Upgrade before you prune.** Squawk reads the new names from the scanner reports that
+  `prune` removes. This version writes the names down first. An older version does not, so
+  decisions on the runs it trims have to be made again.
+- **Some older decisions have to be made again**: on a semgrep finding that covers several
+  lines or is about a credential, and on a gitleaks finding outside git. The run kept no
+  text for these. Their dates carry over if the next run has the same rule on the same
+  line. One that cannot be matched is listed as renamed, never as fixed.
+- **Findings may open again or appear.** An older run closed a finding when a changed
+  setting hid it. The scanners also read more than they did: see "Fixed".
+- **A Helm chart that lacks a dependency now makes checkov's stage a gap.** checkov had
+  helm download it into the folder you scan. To have such a chart read, run
+  `helm dependency build` on it yourself, in code you trust.
+- **A baseline on GitHub has to be posted again** if it holds a renamed finding. Squawk
+  says which. GitHub code scanning closes and reopens these alerts once.
+- 0.19.0 leaves out a run made by this version, and its `verify` calls that run altered.
+  Use one version on an evidence folder.
+
+### Fixed
+
+- **A scan writes nothing in the folder it reads.** For a Helm chart, checkov had helm
+  write `Chart.lock` and `charts/` there.
+- **A repository can no longer hide its history.** A changed `commit-graph` file took a
+  commit out of what gitleaks reads, and the secret in it read as fixed. That file is not
+  used any more. Each scan has git check the history, and a changed commit makes the
+  stage a gap.
+- **A secret typed in while merging is found**, and so is one in a file that replaced a
+  link. gitleaks read neither.
+- **A line in `.gitignore` no longer hides a file.** semgrep and osv-scanner left out an
+  untracked file that it names, and what they had found there read as fixed.
+- **checkov reads folders whose name starts with a dot.** It left them out and did not
+  say so.
+- **A changed setting no longer reads as a fix.** Limited to critical findings, trivy
+  "fixed" ten that were high. Cut to 10 ports, nmap "fixed" an open one. A deleted semgrep
+  rule "fixed" what it had found. Such a finding now stays open and names the setting, and
+  Compare lists what changed.
+- **A moved line no longer reads as a fix.** One comment above a finding closed it, opened
+  a new one and restarted its deadline.
+- **An API that answers 404 or 410 no longer closes a finding.** Started again without its
+  test data, an API "fixed" the crashes it still had.
+- **A decision no longer covers something else.** A risk accepted for one command covered
+  whatever stood on that line later. One accepted for an open security group covered the
+  next one in the same file. One on an example password covered the real password put in
+  its place: a decision on a secret is asked for again when the value changes.
+- **`prune` keeps what decisions and deadlines need** from a run it trims.
+- A finding that was fixed and came back in a run with a gap was still "fixed" in the
+  history. The run's own list showed it.
+- A scanner that reported a named pipe in the scanned folder made the run wait for ever.
+- A scanner that only reads files no longer gets the AWS, Azure, Google and GitHub logins
+  in your environment.
+
+### Added
+
+- `squawk accept-settings`: accept that a scan looks for less, with a role and a reason.
+  What it left out reads as "no longer checked", and never as fixed.
+- Each run records the version of every scanner, and Compare shows when one changed.
+
 ## 0.19.0 — 2026-12-27
 
 ### Before you upgrade

@@ -6,19 +6,36 @@ operation it failed on, so one more failing operation closed the finding and ope
 another. A cloud resource was named without its region, so a function in one region and
 its namesake in another were one finding, with one decision.
 
-The rules for both live here, once: for the normalizers that write an identity, and for
-the reader that brings an older run's names up to date.
+A third kind held a line number. One comment above a finding closed it and opened another,
+and a risk accepted for one command covered whatever stood on that line later. bandit,
+semgrep, trivy's secrets and gitleaks outside git are named by the text they flagged.
+
+trivy's misconfigurations had the rule and the file alone. Two open security groups in one
+file were one finding, and a risk accepted for the first covered the second. They are named
+by the resource and the text as well.
+
+The rules live here, once: for the normalizers that write an identity, and for the reader
+that brings an older run's names up to date.
 
 A sealed run is never rewritten. `findings_today` works from what the run recorded,
 so an old name becomes exactly the names its own findings would have now.
 """
 
-from typing import Dict, List, Tuple
+import hashlib
+import re
+from typing import Dict, Iterable, List, NamedTuple, Optional, Tuple
 
-#: The scanners whose identities were named otherwise in a run before schema 2.
-RENAMED_SCANNERS = frozenset({
-    "schemathesis", "awscli", "cloudedge", "cloudstore", "cloudfront", "cloudanalyzer",
-    "cloudcontain", "clouddata"})
+#: The scanners named by a line number in a run before schema 3.
+LINE_NAMED = frozenset({"bandit", "semgrep", "gitleaks", "trivy"})
+#: {scanner: the schema of the first run that has the names in use today}.
+RENAMED_AT: Dict[str, int] = {
+    **dict.fromkeys(("schemathesis", "awscli", "cloudedge", "cloudstore", "cloudfront",
+                     "cloudanalyzer", "cloudcontain", "clouddata"), 2),
+    **dict.fromkeys(LINE_NAMED, 3)}
+RENAMED_SCANNERS = frozenset(RENAMED_AT)
+#: How many lines of a flagged statement its name depends on. Some rules flag a whole
+#: block, and an edit deep in one should not rename the finding.
+NAMED_LINES = 10
 
 #: How a Security Hub resource says "the account", with no resource in it.
 _THE_ACCOUNT = "AWS::::Account:"
@@ -97,16 +114,69 @@ def findings_today(finding: dict) -> List[dict]:
     """What a finding recorded before schema 2 is named today: itself, or several."""
     if finding.get("scanner") == "schemathesis":
         return _by_operation(finding)
-    if finding.get("scanner") in RENAMED_SCANNERS:
+    if RENAMED_AT.get(str(finding.get("scanner"))) == 2:
         return [_with_region(finding)]
     return [finding]
 
 
+class Flagged(NamedTuple):
+    """One place a scanner flagged. `text` is what it is named by, or None when nobody
+    kept it, and `old` is the name it had before schema 3. `value` is the whole text where
+    a name may not depend on all of it, because a credential is in it."""
+    rule: str
+    path: str
+    line: str
+    text: Optional[str]
+    old: str
+    value: Optional[str] = None
+
+
+def before_the_secret(text: str) -> str:
+    """What of a line holding a credential its name may depend on: the words before the
+    first quote, `=` or `:`. A hash of `password = "summer"` can be guessed, and a name
+    goes into a report. A line with no such mark may be the secret alone, and base64 can
+    end in `=`, so of those nothing is used."""
+    first = text.strip().split("\n", 1)[0].strip()
+    found = re.search(r"""["'`=:]""", first)
+    if not found or not first[found.start():].strip("="):
+        return ""
+    return first[:found.start()]
+
+
+def names_of(flagged: Iterable[Flagged]) -> List[str]:
+    """The identity of each: rule, file and 12 characters of a hash of its text. The
+    second of two alike in one file ends in `:2`, by their order in the file. "" where the
+    text is not known."""
+    places = list(flagged)
+    out = [""] * len(places)
+    seen: Dict[str, int] = {}
+
+    def line_of(n: int) -> int:
+        return int(places[n].line) if places[n].line.isdigit() else 0
+    for n in sorted(range(len(places)), key=line_of):
+        rule, path, text = places[n].rule, places[n].path, places[n].text
+        if text is None:
+            continue
+        words = " ".join(text.split())
+        tail = hashlib.sha256(words.encode("utf-8", "replace")).hexdigest()[:12] \
+            if words else "value"
+        name = "%s:%s:%s" % (rule, path, tail)
+        seen[name] = seen.get(name, 0) + 1
+        out[n] = name if seen[name] == 1 else "%s:%d" % (name, seen[name])
+    return out
+
+
 __all__ = [
+    'LINE_NAMED',
+    'NAMED_LINES',
+    'RENAMED_AT',
     'RENAMED_SCANNERS',
+    'Flagged',
+    'before_the_secret',
     'cloud_identity',
     'control_identity',
     'findings_today',
+    'names_of',
     'operation_identity',
     'operation_place',
 ]

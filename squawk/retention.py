@@ -52,8 +52,12 @@ from squawk.evidence import (
     list_runs,
     load_findings,
     load_identities,
+    names_sha256,
+    names_to_keep,
     record_prune,
+    remediation_timeline,
     target_key,
+    write_json,
 )
 
 # `PRUNE_RECORD` and `TRIM_PARTS` are defined in `squawk.evidence`, beside the
@@ -102,9 +106,10 @@ def protections(root: str) -> Dict[str, List[Tuple[str, str]]]:
     What a dependency protects against differs, and treating them the same
     protects too much. Dropping a run removes its identities, so a decision
     pointing at it dangles and a baselined finding loses its evidence: those
-    block `drop`. Trimming only removes the scanner's own output and a
-    superseded timeline, which neither of those depends on, so they do not
-    block `trim`. The newest run of a target blocks both, because it is the
+    block `drop`. Trimming removes the scanner's own output and a superseded
+    timeline. What a decision needs from that output, the name an older run's
+    finding has today, is written down first (`_trim`), so they do not block
+    `trim`. The newest run of a target blocks both, because it is the
     current answer for that target and its raw output is the one you would go
     back to.
 
@@ -134,6 +139,11 @@ def protections(root: str) -> Dict[str, List[Tuple[str, str]]]:
                 if newest[target_key(man)] is not man:
                     add(man["run_id"], LAST_ANSWER, "drop")
 
+    for man in newest.values():
+        for entry in remediation_timeline(root, man).values():
+            if entry["status"] == "unchecked":
+                add(entry["last_seen"], LAST_SEEN, "drop")
+
     for ev in load_decisions(root):
         rid = str(ev.get("run_id", ""))
         if rid:
@@ -158,6 +168,8 @@ def protections(root: str) -> Dict[str, List[Tuple[str, str]]]:
 
 #: Why a run past the drop age is kept: what is open is read from it.
 LAST_ANSWER = "the last run in which a scanner answered for its target"
+#: And: no newer run holds the finding, and nobody fixed it.
+LAST_SEEN = "the last run to see a finding that is no longer checked"
 #: And: a deadline is counted from it.
 FIRST_REPORT = "the first run to report a finding that a later run still holds"
 
@@ -166,8 +178,10 @@ def _reported(man: dict) -> Set[Tuple[str, ...]]:
     """What this run reported, keyed the two ways a first-seen date is looked up:
     by target for a deadline, by target, service and scanner for the timeline."""
     target = str(man.get("target") or "")
-    out: Set[Tuple[str, ...]] = {(target, str(f.get("identity") or ""))
-                                 for f in load_findings(man["_dir"])}
+    out: Set[Tuple[str, ...]] = set()
+    for f in load_findings(man["_dir"]):
+        ident = str(f.get("identity") or "")
+        out |= {(target, ident), (target_key(man), str(f.get("scanner")), ident)}
     ok = man.get("_ok_tools", set())
     for tool, idents in load_identities(man["_dir"]).items():
         if tool in ok:
@@ -237,55 +251,69 @@ def plan_prune(root: str, trim_days: int = DEFAULT_TRIM_DAYS,
             "total": sum(r["bytes"] for r in trim + drop + keep)}
 
 
+def _trim(root: str, row: dict, stamp: str, by: str, days: int
+          ) -> Tuple[List[str], List[Tuple[str, OSError]]]:
+    """Trim one run: (what went, [(what could not be done, why)]). Nothing goes before two
+    records are on disk.
+
+    `pruned.json` in the run says what the run's findings are called today, where only the
+    removed reports can tell (`names_to_keep`). The chained retention file at the root says
+    which parts go and the hash of those names. `verify` reads that one to tell a pruned
+    file from a missing one, because a record inside the run is exactly the file a forger
+    would write. If a removal then fails, it names parts that are still there, which verify
+    checks as normal files. An over-claim costs nothing; the reverse would."""
+    present = [p for p in TRIM_PARTS if os.path.exists(os.path.join(row["dir"], p))]
+    if not present:
+        return [], []
+    names = names_to_keep(row["dir"])
+    # A separate file, not a field added to the manifest: run files are written once, and
+    # the record of a prune is an addition, not an edit.
+    record = {"schema": 1, "at": stamp, "by": by, "removed": [], "names": names,
+              "reason": "retention: older than %d days" % days}
+    path = os.path.join(row["dir"], PRUNE_RECORD)
+    doing = PRUNE_RECORD
+    removed: List[str] = []
+    errors: List[Tuple[str, OSError]] = []
+    try:
+        if names:
+            write_json(path, record)
+        doing = "retention record"
+        if root:
+            record_prune(root, "trim", row["run_id"], row.get("target", ""),
+                         parts=present, by=by, names=names_sha256(names))
+    except OSError as exc:
+        return [], [(doing, exc)]
+    for part in present:
+        there = os.path.join(row["dir"], part)
+        try:
+            shutil.rmtree(there) if os.path.isdir(there) else os.remove(there)
+            removed.append(part)
+        except OSError as exc:
+            errors.append((part, exc))
+    if removed:
+        try:
+            write_json(path, {**record, "removed": removed})
+        except OSError as exc:
+            errors.append((PRUNE_RECORD, exc))
+    return removed, errors
+
+
 def apply_prune(plan: dict, by: str = "") -> dict:
     """Carry out a plan. Returns what actually happened, which is not assumed to
     match what was planned: a directory can vanish between the two."""
-    import json
-    trimmed, dropped, failed = [], [], []
+    trimmed: List[dict] = []
+    dropped: List[dict] = []
+    failed: List[Dict[str, str]] = []
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     root = plan.get("root") or ""
     for row in plan.get("trim", []):
-        present = [p for p in TRIM_PARTS if os.path.exists(os.path.join(row["dir"], p))]
-        if not present:
-            continue
-        # The record goes first, into the chained retention file at the root,
-        # not only into the run: `verify` reads that record to tell a pruned
-        # file from a missing one, and a record inside the run directory is
-        # exactly the file a forger would write. If the removal then fails, the
-        # record names parts that are still there, which verify checks as
-        # normal files — an over-claim costs nothing; the reverse would.
-        try:
-            if root:
-                record_prune(root, "trim", row["run_id"], row.get("target", ""),
-                             parts=present, by=by)
-        except OSError as exc:
-            failed.append({"run_id": row["run_id"], "part": "retention record",
-                           "error": str(exc)})
-            continue
-        removed = []
-        for part in present:
-            path = os.path.join(row["dir"], part)
-            try:
-                shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
-                removed.append(part)
-            except OSError as exc:
-                failed.append({"run_id": row["run_id"], "part": part, "error": str(exc)})
-        if not removed:
-            continue
-        # A separate file, not a field added to the manifest: run files are
-        # written once, and the record of a prune is an addition, not an edit.
-        record = {"schema": 1, "at": stamp, "by": by, "removed": removed,
-                  "reason": "retention: older than %d days" % plan.get("trim_days", 0)}
-        try:
-            with open(os.path.join(row["dir"], PRUNE_RECORD), "w",
-                      encoding="utf-8") as fh:
-                json.dump(record, fh, indent=2)
-        except OSError as exc:
-            failed.append({"run_id": row["run_id"], "part": PRUNE_RECORD,
-                           "error": str(exc)})
-        LOG.info("PRUNE trim run=%s removed=%s bytes=%d",
-                 row["run_id"], ",".join(removed), row["reclaim"])
-        trimmed.append({**row, "removed": removed})
+        removed, errors = _trim(root, row, stamp, by, plan.get("trim_days", 0))
+        failed.extend({"run_id": row["run_id"], "part": part, "error": str(exc)}
+                      for part, exc in errors)
+        if removed:
+            LOG.info("PRUNE trim run=%s removed=%s bytes=%d",
+                     row["run_id"], ",".join(removed), row["reclaim"])
+            trimmed.append({**row, "removed": removed})
     for row in plan.get("drop", []):
         # The record is written BEFORE the directory goes, and carries the
         # run's digest hash. Removing a run is allowed; removing it without a
@@ -338,6 +366,7 @@ __all__ = [
     'DEFAULT_TRIM_DAYS',
     'FIRST_REPORT',
     'LAST_ANSWER',
+    'LAST_SEEN',
     'apply_prune',
     'human_bytes',
     'plan_prune',

@@ -52,6 +52,7 @@ from squawk.evidence import (
     verify_retention,
     verify_runs,
 )
+from squawk.narrower import verify_accepted_settings
 from squawk.probes import (
     ANALYZER_KINDS,
     eni_owner,
@@ -4754,7 +4755,7 @@ def _verify_ledgers(root: str, last: dict, accept_lost: str
     not be, which is kept and shown by every verify after."""
     checks = {"ledger": verify_ledger, "retention": verify_retention,
               "checklist": verify_checklist, "watchlist": verify_watchlist,
-              "accepted": verify_acceptances}
+              "accepted": verify_acceptances, "settings": verify_accepted_settings}
     losses = [x for x in last.get("losses") or [] if isinstance(x, dict)]
     out = {}
     for key, words in _CHAINS:
@@ -4804,7 +4805,8 @@ def verify_root(root: str, progress: Optional[Callable[[dict], None]] = None,
 #: each is called in the verdict.
 _CHAINS = (("ledger", "the decisions ledger"), ("retention", "the retention record"),
            ("checklist", "the checklist ledger"), ("watchlist", "the watchlist"),
-           ("accepted", "the record of accepted files"))
+           ("accepted", "the record of accepted files"),
+           ("settings", "the record of accepted settings"))
 
 
 def _verify_verdict(report: dict) -> Tuple[str, int, str]:

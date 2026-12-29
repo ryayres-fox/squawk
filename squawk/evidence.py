@@ -4,8 +4,21 @@ import contextlib
 import functools
 import json
 import os
+import tempfile
 import time
-from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    FrozenSet,
+    Iterable,
+    List,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 from squawk.core import (
     FEEDS_DIRNAME,
@@ -13,10 +26,13 @@ from squawk.core import (
     LOG,
     append_chained,
     as_text,
+    line_sha256,
     sha256_file,
     walk_chain,
 )
-from squawk.identities import RENAMED_SCANNERS, findings_today
+from squawk.identities import LINE_NAMED, RENAMED_AT, RENAMED_SCANNERS, findings_today
+from squawk.scanners import EVIDENCE_WITHHELD, VALUE_TAG, names_in
+from squawk.settings import Held, Settings, narrowed, run_settings, why_narrowed
 
 # --------------------------------------------------------------------------- #
 # Evidence reading — the run directory is the source of truth. Nothing here
@@ -111,6 +127,8 @@ REPLAYED_SCANNERS = frozenset({"schemathesis"})
 #: Squawk's own probes that log in. Each says which findings it could have made
 #: again (`replays.keep_unjudged`).
 JUDGING_PROBES = frozenset({"authz", "webauth"})
+#: These say for each missing finding whether it was fixed, whatever they were run with.
+DECIDE_ALONE = REPLAYED_SCANNERS | JUDGING_PROBES
 
 
 def _tested_again(rows: Iterable[dict]) -> Tuple[FrozenSet[str], Dict[str, Dict[str, str]]]:
@@ -130,9 +148,49 @@ def _tested_again(rows: Iterable[dict]) -> Tuple[FrozenSet[str], Dict[str, Dict[
             tested = ran.get("second_look", None if ran.get("tree_config") else {})
         if not isinstance(tested, dict):
             untested.add(row["tool"])
-        elif tested.get("not_seen"):
-            not_seen.setdefault(row["tool"], {}).update(tested["not_seen"])
+        for said in (tested, ran.get(OTHER_SETTINGS)):
+            if isinstance(said, dict) and said.get("not_seen"):
+                not_seen.setdefault(row["tool"], {}).update(said["not_seen"])
     return frozenset(untested), not_seen
+
+
+#: In a row of the ledger: the open findings a scan with other settings did not report,
+#: why, and the settings each was seen with.
+OTHER_SETTINGS = "other_settings"
+#: In a row: who accepted that this scan looks for less than one before it did.
+SETTINGS_ACCEPTED = "settings_accepted"
+
+
+def _seen_with(rows: Iterable[dict]) -> Dict[Tuple[str, str], Held]:
+    """{(scanner, identity): the settings it was last seen with}, for the findings a run
+    holds and did not see. Without it, a finding whose own run was pruned could be closed
+    by any scan."""
+    out: Dict[Tuple[str, str], Held] = {}
+    for row in rows:
+        said = (row.get("ran") or {}).get(OTHER_SETTINGS) or {}
+        for ident, held in (said.get("seen_with") or {}).items():
+            out[(row["tool"], ident)] = {
+                name: Settings(tuple(s["args"]), s["limits"], s["files"], tuple(s["own"]))
+                for name, s in held.items()}
+    return out
+
+
+def not_answered(was: Iterable[Held], run: dict, tool: str, ident: str) -> Tuple[str, bool]:
+    """Why `run`, which does not hold a finding, says nothing about it: every scan that saw
+    it had settings this one does not match. With whether a person accepted the change.
+    `was` comes newest first. ("", False) when the run would have reported it."""
+    if tool in DECIDE_ALONE:
+        return "", False
+    now = run.get("_settings", {}).get(tool, {})
+    first: Optional[Tuple[str, bool]] = None
+    for held in was:
+        stages = narrowed(held, now, ident)
+        if not stages:
+            return "", False
+        if first is None:
+            first = (why_narrowed(held, now, ident),
+                     all(s in run["_accepted"] for s in stages))
+    return first or ("", False)
 
 
 def _paths_found(run_dir: str) -> Dict[Tuple[str, str], str]:
@@ -201,6 +259,11 @@ def list_runs(evidence_root: str) -> List[dict]:
             (row["tool"], row.get("status", ""), row.get("ran"))
             for row in ([] if man.get("aborted") else man.get("ledger", [])))
         man["_untested"], man["_not_seen"] = _tested_again(man.get("ledger", []))
+        man["_settings"] = run_settings(man)
+        man["_seen_with"] = _seen_with(man.get("ledger", []))
+        man["_accepted"] = frozenset(
+            "%s %s" % (row.get("tool"), row.get("mode")) for row in man.get("ledger", [])
+            if (row.get("ran") or {}).get(SETTINGS_ACCEPTED))
         runs.append(man)
     runs.sort(key=lambda m: m.get("run_id", ""), reverse=True)
     return runs
@@ -244,27 +307,247 @@ def _recorded(run_dir: str, name: str, empty: Any) -> Any:
         return empty
 
 
-def _has_old_names(run_dir: str) -> bool:
-    """Whether this run was written before NAMES_SCHEMA, when some identities were
-    named otherwise. A run whose manifest cannot be read is taken as it stands."""
+def _schema_of(run_dir: str) -> int:
+    """The schema a run was written with, which says how it names things. A run whose
+    manifest cannot be read is taken as it stands."""
     man = _recorded(run_dir, MANIFEST_FILE, None)
     version = man.get("schema_version", 1) if isinstance(man, dict) else NAMES_SCHEMA
-    return isinstance(version, int) and version < NAMES_SCHEMA
+    return version if isinstance(version, int) else NAMES_SCHEMA
+
+
+class _Place(NamedTuple):
+    """Where a finding was: all that a name with a line number in it says."""
+    tool: str
+    rule: str
+    path: str
+    line: str
+
+
+def _named_by_line(f: dict) -> Optional[_Place]:
+    """What the name of an older run's finding says, if it holds a line number, or is a
+    trivy misconfiguration's, which had no more than the rule and the file."""
+    tool, ident, path = (str(f.get(k) or "") for k in ("scanner", "identity", "path"))
+    head, _, line = ident.rpartition(":")
+    rule = str((f.get("detail") or {}).get("rule") or "")
+    if tool == "trivy" and rule and ident == "%s:%s" % (rule, path):
+        return _Place(tool, rule, path, "")
+    if tool not in LINE_NAMED or not line.isdigit():
+        return None
+    if tool == "gitleaks":                  # in git the commit comes first
+        return _Place(tool, head[len(path) + 1:], path, line) if head.startswith(path + ":") \
+            else None
+    if tool == "trivy" and not str(f.get("title") or "").startswith("secret: "):
+        return None
+    return _Place(tool, head[:-len(path) - 1], path, line)
+
+
+def _in_reports(run_dir: str, tool: str, found: List[dict]) -> Dict[str, List[str]]:
+    """{a name with a line number: what its findings are named today}, from the reports an
+    older run kept. "" where the run did not keep the text."""
+    man = _recorded(run_dir, MANIFEST_FILE, {})
+    kept = {(str(f.get("path")), str((f.get("detail") or {}).get("line"))):
+            str((f.get("detail") or {}).get("evidence") or "") for f in found
+            if (f.get("detail") or {}).get("evidence") != EVIDENCE_WITHHELD}
+
+    def read(rel: str, first: int, last: int) -> Optional[str]:
+        """The one line the finding kept, which is cut at 400 characters."""
+        text = kept.get((rel, str(first)), "") if tool == "semgrep" and first == last else ""
+        return text if 0 < len(text) < 400 else None
+    out: Dict[str, List[str]] = {}
+    for row in man.get("ledger") or []:
+        ran = row.get("ran") or {}
+        for name in (row.get("evidence"), (ran.get("second_look") or {}).get("evidence")):
+            if row.get("tool") != tool or not name:
+                continue
+            try:
+                with open(os.path.join(run_dir, str(name)), encoding="utf-8") as fh:
+                    raw = fh.read()
+            except (OSError, ValueError):
+                continue
+            for place, ident in names_in(tool, raw, str(man.get("target") or ""), read):
+                names = out.setdefault(place.old, [])
+                if ident not in names:
+                    names.append(ident)
+    return out
+
+
+class _LineNames(NamedTuple):
+    """The names with a line number in an older run: what each is today, and the places of
+    those the run did not keep the text of."""
+    today: Dict[Tuple[str, str], List[str]]
+    unknown: Dict[Tuple[str, str], _Place]
+
+
+@functools.lru_cache(maxsize=4096)
+def _line_names(run_dir: str, _written: int) -> _LineNames:
+    """Kept, since a sealed run does not change and reading its reports takes time."""
+    out = _LineNames({}, {})
+    if _schema_of(run_dir) >= RENAMED_AT["bandit"]:
+        return out
+    placed = [(f, p) for f in _recorded(run_dir, "findings.json", [])
+              for p in [_named_by_line(f)] if p is not None]
+    kept = {(tool, ident): today for tool, ident, today in _kept_names(run_dir)}
+    for tool in sorted({p.tool for _f, p in placed}):
+        names = _in_reports(run_dir, tool, [f for f, p in placed if p.tool == tool])
+        for f, place in placed:
+            ident = str(f["identity"])
+            if place.tool != tool:
+                continue
+            if names.get(ident) and all(names[ident]):
+                out.today[(tool, ident)] = names[ident]
+            elif (tool, ident) in kept:
+                out.today[(tool, ident)] = kept[(tool, ident)]
+            else:
+                out.unknown[(tool, ident)] = place
+    return out
+
+
+def _line_names_of(run_dir: str) -> _LineNames:
+    return _line_names(run_dir, _written(run_dir))
+
+
+def _kept_names(run_dir: str) -> List[Tuple[str, str, List[str]]]:
+    """The names a trim wrote down (`names_to_keep`), for a run whose reports are gone."""
+    try:
+        return [(str(tool), str(ident), [str(n) for n in today]) for tool, ident, today
+                in _recorded(run_dir, PRUNE_RECORD, {}).get("names") or []]
+    except (AttributeError, TypeError, ValueError):     # nothing Squawk wrote
+        return []
+
+
+def names_to_keep(run_dir: str) -> List[Tuple[str, str, List[str]]]:
+    """(scanner, identity as recorded, the identities it has today) for what an older run
+    can only say through its reports. A trim removes those, so it writes this down first.
+    Without it, a decision on the finding would end and its first day would be lost."""
+    return [(tool, ident, today) for (tool, ident), today
+            in sorted(_line_names_of(run_dir).today.items())]
+
+
+def names_sha256(names: List[Tuple[str, str, List[str]]]) -> str:
+    """What the retention record holds of `names_to_keep`, or "" for none."""
+    return line_sha256(json.dumps(names)) if names else ""
+
+
+def _written(run_dir: str) -> int:
+    try:
+        return os.stat(os.path.join(run_dir, MANIFEST_FILE)).st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _places_in(run_dir: str) -> Dict[_Place, str]:
+    """{where a finding was: its identity} for one run."""
+    out: Dict[_Place, str] = {}
+    old, older = _line_names_of(run_dir), _schema_of(run_dir) < NAMES_SCHEMA
+    for f in _recorded(run_dir, "findings.json", []):
+        name, detail = (str(f.get("scanner")), str(f.get("identity"))), f.get("detail") or {}
+        if name[0] not in LINE_NAMED:
+            continue
+        place = (_named_by_line(f) if older else None) or _Place(
+            name[0], str(detail.get("rule")), str(f.get("path")), str(detail.get("line")))
+        today = old.today.get(name, [name[1]])[0]
+        out.setdefault(place, today)
+        if name[0] == "trivy":              # an older name of a misconfiguration had no line
+            out.setdefault(place._replace(line=""), today)
+    return out
+
+
+@functools.lru_cache(maxsize=8)
+def _matched(runs: Tuple[Tuple[str, int], ...]) -> Dict[str, Dict[Tuple[str, str], str]]:
+    """{run directory: {(scanner, a name with a line number): its name today}} for what no
+    run kept the text of, when the next run of the target has the same rule on the same
+    line. That is what the old name could tell, and no more."""
+    out: Dict[str, Dict[Tuple[str, str], str]] = {}
+    later: Dict[str, Dict[str, Dict[_Place, str]]] = {}
+    for run_dir, _at in sorted(runs, reverse=True):
+        unknown = _line_names_of(run_dir).unknown
+        man = _recorded(run_dir, MANIFEST_FILE, {})
+        ahead = later.setdefault(target_key(man), {})
+        out[run_dir] = {name: ahead[name[0]][place] for name, place in unknown.items()
+                        if place in ahead.get(name[0], {})}
+        here = _places_in(run_dir)
+        here.update((place, out[run_dir][name]) for name, place in unknown.items()
+                    if name in out[run_dir])
+        for tool in tools_and_unread((r["tool"], r.get("status", ""), r.get("ran"))
+                                     for r in man.get("ledger") or [])[0] & LINE_NAMED:
+            ahead[tool] = {p: i for p, i in here.items() if p.tool == tool}
+    return out
+
+
+def _matched_in(run_dir: str) -> Dict[Tuple[str, str], str]:
+    """`_matched` for one run."""
+    if not _line_names_of(run_dir).unknown:
+        return {}
+    root = os.path.dirname(os.path.abspath(run_dir))
+    key = tuple((os.path.join(root, name), _written(os.path.join(root, name)))
+                for name, _path in sorted(_manifest_paths(root)))
+    return _matched(key).get(os.path.abspath(run_dir), {})
 
 
 def names_today(run_dir: str) -> Dict[Tuple[str, str], List[str]]:
     """{(scanner, identity as recorded): the identities it has today} for what an older
-    run found under a name that has changed. Empty for a run that needs none."""
-    old = [f for f in _recorded(run_dir, "findings.json", [])
-           if f.get("scanner") in RENAMED_SCANNERS]
-    if not old or not _has_old_names(run_dir):
-        return {}
-    out: Dict[Tuple[str, str], List[str]] = {}
-    for f in old:
+    run found under a name that has changed. Empty for a run that needs none. A decision
+    is read through this, so a name whose text nobody kept is not here."""
+    schema = _schema_of(run_dir)
+    out: Dict[Tuple[str, str], List[str]] = dict(_line_names_of(run_dir).today)
+    for f in _recorded(run_dir, "findings.json", []):
+        if schema >= 2 or RENAMED_AT.get(str(f.get("scanner"))) != 2:
+            continue
         names = out.setdefault((str(f.get("scanner")), str(f.get("identity"))), [])
         names.extend(str(n.get("identity")) for n in findings_today(f)
                      if n.get("identity") not in names)
     return out
+
+
+_KEY_BYTES = 32
+
+
+def value_key(root: str) -> bytes:
+    """The secret this evidence folder marks a credential's value with (`scanners.VALUE_TAG`),
+    made on first use. Without the file every value reads as changed, and each decision on a
+    credential is asked for again."""
+    path = os.path.join(root, "decisions", "value.key")
+    with contextlib.suppress(FileNotFoundError), open(path, "rb") as fh:
+        held = fh.read()
+        if len(held) == _KEY_BYTES:
+            return held
+        os.unlink(path)                     # a machine that stopped left part of one
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd, part = tempfile.mkstemp(prefix="value.key.", dir=os.path.dirname(path))     # 0600
+    with os.fdopen(fd, "wb") as out:
+        out.write(os.urandom(_KEY_BYTES))
+        out.flush()
+        os.fsync(out.fileno())
+    try:
+        os.link(part, path)
+        os.unlink(part)
+    except FileExistsError:                 # another run was first, and its key is used
+        os.unlink(part)
+    except OSError:                         # a file system with no hard links
+        os.replace(part, path)
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+@functools.lru_cache(maxsize=4096)
+def _value_tags(run_dir: str, _written: int) -> Dict[str, str]:
+    return {str(f.get("identity")): str(f["detail"][VALUE_TAG])
+            for f in _recorded(run_dir, "findings.json", [])
+            if (f.get("detail") or {}).get(VALUE_TAG)}
+
+
+def changed_values(root: str, target: str) -> Callable[[str, str], bool]:
+    """(identity, run id) -> whether the credential found there in that run, or in the last
+    one before it, has another value in the newest run that holds it. False where one of the
+    two did not record it."""
+    tags = [(str(m["run_id"]), _value_tags(m["_dir"], _written(m["_dir"])))
+            for m in list_runs(root) if m.get("target") == target]
+
+    def changed(identity: str, run_id: str) -> bool:
+        held = [(rid, tag[identity]) for rid, tag in tags if identity in tag]
+        then = next((tag for rid, tag in held if rid <= run_id), "")
+        return bool(then) and held[0][1] != then
+    return changed
 
 
 def names_shown(run_dir: str, identity: str) -> List[str]:
@@ -273,17 +556,18 @@ def names_shown(run_dir: str, identity: str) -> List[str]:
     the last place found under it, so of two regions it showed one."""
     for f in reversed(_recorded(run_dir, "findings.json", [])):
         if f.get("identity") == identity:
-            return [str(n.get("identity")) for n in
-                    (findings_today(f) if _has_old_names(run_dir) else [f])]
+            by_text = _line_names_of(run_dir).today.get((str(f.get("scanner")), identity))
+            return by_text or [str(n.get("identity")) for n in
+                               (findings_today(f) if _schema_of(run_dir) < 2 else [f])]
     return []
 
 
 def load_identities(run_dir: str) -> Dict[str, List[str]]:
     """{scanner: identities} a run recorded, under the names they have today."""
     ids: Dict[str, List[str]] = _recorded(run_dir, "identities.json", {})
-    if not RENAMED_SCANNERS.intersection(ids):
+    if not RENAMED_SCANNERS.intersection(ids) or _schema_of(run_dir) >= NAMES_SCHEMA:
         return ids
-    today = names_today(run_dir)
+    today = {**names_today(run_dir), **{k: [n] for k, n in _matched_in(run_dir).items()}}
     if not today:
         return ids
     return {tool: sorted({n for i in held for n in today.get((tool, i), [i])})
@@ -295,10 +579,28 @@ def load_findings(run_dir: str) -> List[dict]:
     export reads a run through here or `load_identities`, so an older run is brought up
     to date in one place and its files stay as they were sealed."""
     found: List[dict] = _recorded(run_dir, "findings.json", [])
-    if (not any(f.get("scanner") in RENAMED_SCANNERS for f in found)
-            or not _has_old_names(run_dir)):
+    schema = _schema_of(run_dir)
+    if schema >= NAMES_SCHEMA or not any(f.get("scanner") in RENAMED_SCANNERS for f in found):
         return found
-    return [n for f in found for n in findings_today(f)]
+    by_text, matched = _line_names_of(run_dir).today, _matched_in(run_dir)
+    given: Dict[Tuple[str, str], int] = {}
+    out: List[dict] = []
+    for f in found:
+        name = (str(f.get("scanner")), str(f.get("identity")))
+        names = by_text.get(name) or ([matched[name]] if name in matched else [])
+        if names:                           # two on one line had one name, and now have two
+            n = given[name] = given.get(name, -1) + 1
+            out.append(dict(f, identity=names[min(n, len(names) - 1)]))
+        else:
+            out.extend(findings_today(f) if schema < 2 else [f])
+    return out
+
+
+def _not_matched(older: dict, newer: dict, tool: str, ident: str) -> bool:
+    """Whether a finding of `older` has a name with a line number that no newer name can be
+    tied to. Its absence from `newer` then says nothing."""
+    return (newer.get("schema_version", 1) >= RENAMED_AT.get(tool, 0) == 3
+            and (tool, ident) in _line_names_of(older["_dir"]).unknown)
 
 
 def target_key(man: dict) -> str:
@@ -313,9 +615,12 @@ def diff_runs(older: dict, newer: dict) -> Dict[str, dict]:
     reported as silent, never as resolved — otherwise a one-tool run would read
     as everything else being fixed. A finding in a file the newer run did not
     read in full is under `not_read`, and is not removed. One the newer run did not
-    see and could not show fixed is under `not_seen`, and is not removed either."""
+    see and could not show fixed is under `not_seen`, and is not removed either. Nor is
+    one under `unchecked`: a person accepted that the scan no longer looks for it. One
+    under `renamed` had a line number in its name, and nothing ties it to a name of today."""
     old_ids = load_identities(older["_dir"])
     new_ids = load_identities(newer["_dir"])
+    seen_with = older.get("_seen_with", {})
     old_ok = older.get("_ok_tools", set())
     new_ok = newer.get("_ok_tools", set())
     out: Dict[str, dict] = {}
@@ -330,9 +635,20 @@ def diff_runs(older: dict, newer: dict) -> Dict[str, dict]:
             not_seen = set(newer.get("_not_seen", {}).get(tool, ()))
             if tool in newer.get("_untested", ()):
                 not_seen |= o - n
+            then = older.get("_settings", {}).get(tool, {})
+            other = {i: accepted for i, (why, accepted) in (
+                (i, not_answered([seen_with.get((tool, i), then)], newer, tool, i))
+                for i in o - n - held - not_seen) if why}
+            unchecked = {i for i, accepted in other.items() if accepted}
+            renamed = {i for i in o - n - held - not_seen - set(other)
+                       if _not_matched(older, newer, tool, i)}
+            not_seen |= set(other) - unchecked
             out[tool] = {"silent": False, "added": sorted(n - o - not_seen),
-                         "removed": sorted(o - n - held - not_seen),
+                         "removed": sorted(o - n - held - not_seen - unchecked - renamed),
                          "unchanged": len((o & n) - not_seen)}
+            for kind, idents in (("unchecked", unchecked), ("renamed", renamed)):
+                if idents:
+                    out[tool][kind] = sorted(idents)
             if not_seen:
                 out[tool]["not_seen"] = sorted(not_seen)
             if held:
@@ -385,8 +701,8 @@ def finding_history(root: str, man: dict) -> Dict[str, dict]:
     hist: Dict[str, dict] = {}
     for run in same:
         rid = run["run_id"]
-        for tool, ids in load_identities(run["_dir"]).items():
-            for ident in set(ids).difference(run["_not_seen"].get(tool, ())):
+        for tool, ids in _found_by(run).items():
+            for ident in ids.difference(run["_not_seen"].get(tool, ())):
                 h = hist.setdefault(ident, {"first": rid, "last": rid, "runs": 0})
                 h["last"] = rid
                 h["runs"] += 1
@@ -394,7 +710,16 @@ def finding_history(root: str, man: dict) -> Dict[str, dict]:
 
 
 HISTORY_FILE = "history.json"
-REMEDIATION_STATES = ("open", "resolved", "regressed")
+#: `unchecked`: no scan looks for it any more, and a person accepted that. It is not open,
+#: and it was not fixed. `renamed`: its name held a line number, and nothing the run kept
+#: ties it to a name of today. If it is still there, it is open under another name.
+REMEDIATION_STATES = ("open", "resolved", "regressed", "unchecked", "renamed")
+
+
+def sightings(root: str, man: dict) -> Dict[Tuple[str, str], List[Held]]:
+    """{(scanner, identity): the settings of each scan that saw it, newest first}, from the
+    runs of this target up to `man`."""
+    return _walk(root, man)[1]
 
 
 def remediation_timeline(root: str, man: dict) -> Dict[Tuple[str, str], dict]:
@@ -402,66 +727,118 @@ def remediation_timeline(root: str, man: dict) -> Dict[Tuple[str, str], dict]:
     regressed_on, regressions}} for every finding this target has ever
     recorded, as of the run `man`, walking its comparable runs in order.
 
-    The rule that keeps it honest: only a run in which a scanner ran OK can say
-    anything about that scanner's findings. Present in such a run is open (or
-    regressed, if it had been resolved); absent from such a run after having
-    been seen is resolved, dated to that run. A run where the scanner was a
-    gap, an error or skipped changes nothing, so a disabled scanner never reads
-    as a fix. Nor does a file the scanner did not read in full, nor a request the
-    API scanner did not happen to send: such a finding is open, and
-    `not_seen_in` names the newest run that missed it. Reconstructed from the
+    The rule that keeps it honest: a finding in a run is open (or regressed, if it
+    had been resolved), and only a run in which its scanner ran OK can say that it
+    is gone. Absent from such a run after having been seen is resolved, dated to
+    that run. What a scanner did not report in a run where it was a gap, an error
+    or skipped changes nothing, so a disabled scanner never reads as a fix. Nor does a
+    file the scanner did not read in full, nor a request the API scanner did not happen to
+    send: such a finding is open, and `not_seen_in` names the newest run that missed it. A
+    scan with other settings than every scan that saw the finding is one of those
+    (`settings`). When a person accepted
+    the change, the finding is `unchecked`: not open, and not fixed. Reconstructed from the
     immutable run evidence rather than kept in a mutable ledger, so it cannot
     drift from what was recorded."""
+    return _walk(root, man)[0]
+
+
+def _found_by(run: dict) -> Dict[str, Set[str]]:
+    """{scanner: what it reported in this run}, for each that answered, and for each that
+    found something and then stopped or could not read a file. A finding is there whatever
+    the rest of its scan did."""
+    ids = load_identities(run["_dir"])
+    out = {tool: set(ids.get(tool, [])) for tool in run["_ok_tools"]}
+    for f in load_findings(run["_dir"]):
+        if f.get("scanner") not in run["_ok_tools"]:
+            out.setdefault(str(f.get("scanner")), set()).add(str(f.get("identity")))
+    return out
+
+
+def _walk(root: str, man: dict) -> Tuple[Dict[Tuple[str, str], dict],
+                                         Dict[Tuple[str, str], List[Held]]]:
+    """`remediation_timeline` and `sightings`, from one pass over the runs."""
     key = target_key(man)
     same = sorted((m for m in list_runs(root)
                    if target_key(m) == key and m["run_id"] <= man["run_id"]),
                   key=lambda m: m["run_id"])
     state: Dict[Tuple[str, str], dict] = {}
-    dirs = {m["run_id"]: m["_dir"] for m in same}
+    by_id = {m["run_id"]: m for m in same}
 
     @functools.lru_cache(maxsize=None)
     def paths(rid: str) -> Dict[Tuple[str, str], str]:
-        return _paths_found(dirs[rid])
+        return _paths_found(by_id[rid]["_dir"])
 
+    sights: Dict[Tuple[str, str], List[Held]] = {}
     for run in same:
         rid = run["run_id"]
-        ids = load_identities(run["_dir"])
-        for tool in sorted(run.get("_ok_tools", set())):
-            present = set(ids.get(tool, []))
+        for tool, present in sorted(_found_by(run).items()):
             not_seen = run["_not_seen"].get(tool, {})
+            held = run["_settings"].get(tool, {})
             for ident in sorted(present):
-                h = state.get((tool, ident))
-                if h is None:
-                    state[(tool, ident)] = {
-                        "first_seen": rid, "last_seen": rid, "runs": 1,
-                        "status": "open", "resolved_on": None,
-                        "regressed_on": None, "regressions": 0}
-                    if ident in not_seen:            # the run that saw it is gone
-                        state[(tool, ident)]["not_seen_in"] = rid
-                    continue
-                if ident in not_seen:
-                    h["not_seen_in"] = rid
-                    continue
-                h.pop("not_seen_in", None)
-                h["runs"] += 1
-                h["last_seen"] = rid
-                if h["status"] == "resolved":
-                    h["status"] = "regressed"
-                    h["regressed_on"] = rid
-                    h["regressions"] += 1
+                name = (tool, ident)
+                state[name] = _present(state.get(name), rid, ident in not_seen)
+                seen = sights.setdefault(name, [])
+                if ident not in not_seen:       # each once, the newest first
+                    seen[:] = [held, *(s for s in seen if s != held)]
+                elif not seen and name in run["_seen_with"]:
+                    seen.append(run["_seen_with"][name])
+            if tool not in run["_ok_tools"]:        # what it did not report says nothing
+                continue
             unread = run.get("_unread", {}).get(tool, frozenset())
             for (t, ident), h in state.items():
                 if t != tool or ident in present or h["status"] == "resolved":
                     continue
                 if unread and paths(h["last_seen"]).get((t, ident), "") in unread:
                     continue
-                if tool in run["_untested"]:
-                    h["not_seen_in"] = rid
-                    continue
-                h.pop("not_seen_in", None)
-                h["status"] = "resolved"
-                h["resolved_on"] = rid
-    return state
+                _absent(h, run, tool, ident, sights[(t, ident)])
+                if h["status"] == "resolved" and _not_matched(
+                        by_id[h["last_seen"]], run, tool, ident):
+                    h.update(status="renamed", resolved_on=None)
+    return state, sights
+
+
+def _present(h: Optional[dict], rid: str, not_seen: bool) -> dict:
+    """A finding's entry after a run that holds it, seen or `not_seen`."""
+    if h is None:
+        h = {"first_seen": rid, "last_seen": rid, "runs": 1, "status": "open",
+             "resolved_on": None, "regressed_on": None, "regressions": 0}
+        if not_seen:                        # the run that saw it is gone
+            h["not_seen_in"] = rid
+        return h
+    if h["status"] == "unchecked":
+        h["status"] = "open"
+        h.pop("unchecked_in", None)
+    if not_seen:
+        h["not_seen_in"] = rid
+        return h
+    h.pop("not_seen_in", None)
+    h["runs"] += 1
+    h["last_seen"] = rid
+    if h["status"] == "resolved":
+        h["status"] = "regressed"
+        h["regressed_on"] = rid
+        h["regressions"] += 1
+    return h
+
+
+def _absent(h: dict, run: dict, tool: str, ident: str, seen: List[Held]) -> None:
+    """A finding's entry after a run that does not hold it. It is fixed if that run would
+    have reported it."""
+    rid = run["run_id"]
+    why, accepted = not_answered(seen, run, tool, ident)
+    if why and accepted:
+        h.pop("not_seen_in", None)
+        h.update(status="unchecked", unchecked_in=h.get("unchecked_in") or rid)
+        return
+    if h["status"] == "unchecked":
+        h["status"] = "open"
+        h.pop("unchecked_in", None)
+    if why or tool in run["_untested"]:
+        h["not_seen_in"] = rid
+        return
+    h.pop("not_seen_in", None)
+    h["status"] = "resolved"
+    h["resolved_on"] = rid
 
 
 def history_counts(entries: Dict[Tuple[str, str], dict]) -> Dict[str, int]:
@@ -501,8 +878,8 @@ def history_entries(root: str, man: dict) -> Tuple[Dict[Tuple[str, str], dict], 
     for e in doc["entries"]:
         if isinstance(e, dict):
             out[(str(e.get("scanner", "")), str(e.get("identity", "")))] = e
-    old = {k for k in out if k[0] in RENAMED_SCANNERS}
-    if not old or doc.get("schema_version", 1) >= NAMES_SCHEMA:
+    old = {k for k in out if RENAMED_AT.get(k[0], 0) > doc.get("schema_version", 1)}
+    if not old:
         return out, True
     # Written under names that have changed. Two old names can hold the same finding,
     # so their dates cannot be carried over one by one: they are worked out again. An
@@ -511,7 +888,8 @@ def history_entries(root: str, man: dict) -> Tuple[Dict[Tuple[str, str], dict], 
     kept = {k: e for k, e in out.items()
             if k not in old or e.get("last_seen") not in here}
     fresh = remediation_timeline(root, man)
-    kept.update((k, e) for k, e in fresh.items() if k[0] in RENAMED_SCANNERS)
+    kept.update((k, e) for k, e in fresh.items()
+                if RENAMED_AT.get(k[0], 0) > doc.get("schema_version", 1))
     return kept, False
 
 
@@ -534,8 +912,10 @@ def history_entries(root: str, man: dict) -> Tuple[Dict[Tuple[str, str], dict], 
 # region. The files did not change shape. The number tells a reader which names a run was
 # written with, and keeps a Squawk that knows only the old ones from calling every such
 # finding fixed and new.
-SCHEMA_VERSION = 2
-NAMES_SCHEMA = 2
+# 3 (2026-12-28): bandit, semgrep, gitleaks outside git and trivy's secrets are named by the
+# text they flagged and not by its line. A run also holds the settings of each scanner.
+SCHEMA_VERSION = 3
+NAMES_SCHEMA = 3
 MANIFEST_FILE = "manifest.json"
 DIGEST_FILE = "digest.json"
 PRUNE_RECORD = "pruned.json"
@@ -655,19 +1035,28 @@ def trimmed_parts(root: str) -> Dict[str, List[str]]:
     return out
 
 
+def _trimmed_names(root: str) -> Dict[str, str]:
+    """{run_id: the hash of the names its last trim wrote down}."""
+    return {r["run_id"]: str(r.get("names_sha256") or "")
+            for r in retention_records(root) if r.get("kind") == "trim"}
+
+
 def record_prune(root: str, kind: str, run_id: str, target: str,
                  parts: Optional[List[str]] = None, digest_sha256: str = "",
-                 by: str = "") -> dict:
+                 by: str = "", names: str = "") -> dict:
     """Record one retention act before it happens. `kind` is `trim` (with the
-    parts) or `drop` (with the run's digest hash). Append-only and chained,
-    the same discipline as the decisions ledger, so a record cannot be edited
-    or removed later without the next line disagreeing."""
+    parts, and the hash of the names it wrote down) or `drop` (with the run's
+    digest hash). Append-only and chained, the same discipline as the decisions
+    ledger, so a record cannot be edited or removed later without the next line
+    disagreeing."""
     if kind not in ("trim", "drop"):
         raise ValueError("kind must be trim or drop, not %r" % kind)
     rec = {"v": RETENTION_VERSION, "kind": kind, "run_id": run_id, "target": target,
            "at": time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), "by": by}
     if kind == "trim":
         rec["parts"] = [p for p in (parts or []) if p in TRIM_PARTS]
+        if names:
+            rec["names_sha256"] = names
     else:
         rec["digest_sha256"] = digest_sha256
     return append_chained(os.path.join(root, DROPPED_FILE), rec)
@@ -883,6 +1272,9 @@ def verify_run(root: str, run_id: str, dropped: Dict[str, dict],
     for rel in run_file_names(run_dir):
         if rel not in files and rel not in LATER_FILES:
             out["extra"].append(rel)
+    if out["pruned"] and names_sha256(_kept_names(run_dir)) != _trimmed_names(root).get(
+            run_id, ""):
+        out["altered"].append(PRUNE_RECORD)     # it says what the run's findings are
 
     # The chain. The strong link is the previous run's digest hash; a run copied
     # in later with an older id is only noted here. `_written_into_the_past`
@@ -1226,6 +1618,7 @@ def record_aborted_runs(root: str, reason: str,
 
 
 __all__ = [
+    'DECIDE_ALONE',
     'DIGEST_FILE',
     'DROPPED_FILE',
     'HISTORY_FILE',
@@ -1233,16 +1626,19 @@ __all__ = [
     'LATER_FILES',
     'MANIFEST_FILE',
     'NAMES_SCHEMA',
+    'OTHER_SETTINGS',
     'PRUNE_RECORD',
     'REMEDIATION_STATES',
     'REPLAYED_SCANNERS',
     'RETENTION_VERSION',
     'SCHEMA_VERSION',
+    'SETTINGS_ACCEPTED',
     'STARTED_FILE',
     'TRIM_PARTS',
     'VERIFY_FILE',
     'VERIFY_STATES',
     'chain_fields',
+    'changed_values',
     'count_runs',
     'diff_runs',
     'digest_sha256',
@@ -1260,8 +1656,11 @@ __all__ = [
     'load_history',
     'load_identities',
     'load_verify',
+    'names_sha256',
     'names_shown',
+    'names_to_keep',
     'names_today',
+    'not_answered',
     'previous_run',
     'record_aborted_run',
     'record_aborted_runs',
@@ -1273,11 +1672,13 @@ __all__ = [
     'save_verify',
     'schema_problem',
     'seal_run',
+    'sightings',
     'target_key',
     'tools_all_ok',
     'tools_and_unread',
     'trimmed_parts',
     'unreadable_runs',
+    'value_key',
     'verify_retention',
     'verify_run',
     'verify_runs',

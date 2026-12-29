@@ -85,12 +85,15 @@ class TestADeadlineSurvivesAPrune:
         assert _pruned(tmp_path) == {other, own, newest}
         assert _timeline(tmp_path, newest) == own
 
-    def test_the_timeline_counts_from_a_run_where_the_scanner_finished(self, tmp_path):
+    def test_the_timeline_counts_from_the_run_that_saw_it_though_it_had_a_gap(self, tmp_path):
+        """As the deadline does. Another service saw it first, and that changes nothing."""
+        _run(tmp_path, 550, ["X"], service="customs")
         broken = _run(tmp_path, 500, ["X"], status="gap")
-        own = _run(tmp_path, 400, ["X"])
+        _run(tmp_path, 400, ["X"])
         newest = _run(tmp_path, 10, ["X"])
-        assert _pruned(tmp_path) == {broken, own, newest}
-        assert _timeline(tmp_path, newest) == own
+        assert _timeline(tmp_path, newest) == broken
+        assert broken in _pruned(tmp_path)
+        assert _timeline(tmp_path, newest) == broken
 
     def test_a_finding_of_another_target_keeps_nothing(self, tmp_path):
         _run(tmp_path, 400, ["X"])

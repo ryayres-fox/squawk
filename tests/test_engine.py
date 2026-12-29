@@ -1101,7 +1101,9 @@ class TestTheBudgetStep:
     def test_without_a_profile_the_builder_budget_and_command_stand(self, tmp_path):
         cmd, timeout, ran = E._stage_budget(_spec(), _ctx(tmp_path), ["bandit"], 60)
         assert (cmd, timeout) == (["bandit"], 60)
-        assert ran == {"command": ["bandit"], "timeout": 60,
+        version = ran.pop("version")
+        assert version == (squawk.tool_version(squawk.SCANNERS["bandit"]) or "")
+        assert ran == {"command": ["bandit"], "timeout": 60, "limits": {},
                        "timeout_from": "built-in", "timeout_builtin": 60,
                        "extra_args": []}
 
