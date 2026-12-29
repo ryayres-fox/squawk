@@ -178,9 +178,11 @@ class TestAFileTheScannerDidNotReadInFull:
         assert result.ran.get("unparsed", []) == named
         assert result.status == ("gap" if named else "ok")
 
-    def test_nor_is_a_combination_of_it_and_another_finding(self, scan, tree):
+    def test_nor_is_a_combination_of_it_and_another_finding(self, scan, tree, monkeypatch):
         """The join has no scanner of its own to fall short, so it was `ok` over
         half of what it joins."""
+        # This machine's trivy and grype databases, old or missing, get lines of their own.
+        monkeypatch.setattr(squawk.analysis, "_db_age_gaps", list)
         assert evidence.tools_all_ok([("bandit", "ok"), ("correlation", "ok")]) == {
             "bandit", "correlation"}
         assert evidence.tools_all_ok([("bandit", "gap"), ("semgrep", "ok"),

@@ -13,6 +13,10 @@ on:
   # run, which is worse than not having them, because the checkmark is absent
   # rather than red.
   pull_request:
+  # Weekly as well: semgrep's rules, the vulnerability databases and what the pipx
+  # scanners depend on all change with no commit here.
+  schedule:
+    - cron: "41 5 * * 1"
   # The release runs these jobs on the tag before it builds anything.
   workflow_call:
 
@@ -102,6 +106,29 @@ jobs:
           python -m compileall -q .
           python -c "import squawk; print('import ok', squawk.__version__)"
           python -m pytest -q -rs
+
+  scanners:
+    # The job above has no scanner, so each test that needs a real one skips there.
+    # Here they are installed the way a user installs them, and a skip is a failure.
+    name: tests with the real scanners
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with: { python-version: "3.11" }
+      - run: pip install "pytest==${PYTEST_VERSION}" "hypothesis==${HYPOTHESIS_VERSION}" "pyyaml==${PYYAML_VERSION}"
+      - name: Install the scanners
+        run: ./install-tools.sh
+      # Two tests print a report with Chromium and read it back. Ubuntu refuses the
+      # sandbox Chromium needs until told, and Squawk never runs it without one.
+      - name: Let Chromium use its sandbox, and add a PDF reader
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get install -y -q poppler-utils
+      - run: pytest -q -rs
+        env: { SQUAWK_TEST_NO_SKIPS: "1" }
 
   macos:
     # The README names macOS as a system Squawk runs on, and process groups,
