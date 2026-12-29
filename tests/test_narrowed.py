@@ -86,7 +86,7 @@ class TestTheCallersVariables:
          ("GRYPE_DB_CACHE_DIR", "GRYPE_REGISTRY_CA_CERT")),
         ("syft", ("SYFT_EXCLUDE", "SYFT_DEFAULT_CATALOGERS"), ("SYFT_REGISTRY_AUTH_TOKEN",)),
         ("semgrep", ("SEMGREP_BASELINE_COMMIT", "SEMGREP_RULES"), ("SEMGREP_APP_TOKEN",)),
-        ("zizmor", ("ZIZMOR_CONFIG",), ("GH_TOKEN",)),
+        ("zizmor", ("ZIZMOR_CONFIG",), ("GH_HOST",)),
         ("schemathesis", ("SCHEMATHESIS_HOOKS",), ("HYPOTHESIS_PROFILE",)),
         ("nmap", ("NMAPDIR",), ("NMAP_PRIVILEGED",)),
         ("nuclei", ("NUCLEI_CONFIG_DIR", "PDCP_API_KEY", "ENABLE_CLOUD_UPLOAD"),

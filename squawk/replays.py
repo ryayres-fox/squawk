@@ -12,6 +12,9 @@ looked at here:
 - its request passes: it is fixed;
 - the API turned the request away, with a rate limit, a redirect or a gateway's 503: that
   counts as nothing, because the code with the bug never ran;
+- the API says that what the request asks for is not there (404), and it was there when the
+  finding was recorded: that counts as nothing too. An API started again without its test data
+  closed a crash it still had (2026-12-28);
 - anything else: it stays open in this run, marked `not_seen` with the reason.
 
 A failure that depends on what else the scan was doing passes on its own, fixed or not:
@@ -66,6 +69,8 @@ _JUDGED = "Replaying "
 #: are to a login. `replay` calls each of them fixed (4.36.3, 2026-12-27). It looks for 401
 #: and 403 itself.
 _NOT_THE_API = TURNED_AWAY.union(range(300, 400))
+#: Answers that say there is nothing to run the code on.
+_NOT_THERE = frozenset({404, 410})
 
 #: The options a profile can give the scanner that a replay needs to log in as it did.
 _LOGIN_FLAGS = ("-H", "--header", "-a", "--auth", "--auth-wfc", "--auth-wfc-user")
@@ -193,7 +198,7 @@ def _run_requests(man: dict, tool: str) -> Dict[str, List[str]]:
 def open_before(root: str, me: dict, tool: str) -> Dict[str, _Open]:
     """{identity: _Open} for what was open on this target when this run began."""
     open_now = {i: int(h["runs"]) for (t, i), h in remediation_timeline(root, me).items()
-                if t == tool and h["status"] != "resolved"}
+                if t == tool and h["status"] not in ("resolved", "renamed")}
     out: Dict[str, _Open] = {}
     for man in list_runs(root):                            # newest first
         if not set(open_now) - set(out):
@@ -229,6 +234,10 @@ def _untested(request: str, answers: Dict[str, Dict[int, int]]) -> str:
             return NOT_RECORDED
         was = (step.get("response") or {}).get("status_code")
         away = sorted(now.intersection(_NOT_THE_API) - {was})
+        gone = sorted(now.intersection(_NOT_THERE) - {was})
+        if gone:
+            return ("the API answered HTTP %d: what the request asks for is not there now, so "
+                    "nothing was tested" % gone[0])
         if away:
             return ("the API answered HTTP %d in place of running it, so nothing was tested"
                     % away[0])

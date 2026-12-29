@@ -21,10 +21,11 @@ class TestPackageShape:
     acyclic and matches the README, every module re-exports all it defines, and
     the version is stated once."""
 
-    ORDER = ("proc", "git_view", "core", "identities", "markup", "relay", "api_guard",
-             "probes", "ai_cases",
-             "scanners", "stages", "evidence", "replays", "second_look", "decisions", "acceptances",
-             "analysis", "engine", "feeds", "installer", "baselines", "engagements", "checklist",
+    ORDER = ("proc", "git_view", "merges", "chart_guard", "core", "identities", "markup",
+             "relay", "api_guard", "probes", "ai_cases",
+             "scanners", "stages", "settings", "evidence", "replays", "second_look",
+             "decisions", "acceptances", "narrower", "analysis", "engine", "feeds",
+             "installer", "baselines", "engagements", "checklist",
              "retention", "report", "runtime", "sarif",
              "web.layout", "web.parts", "web.overview", "web.scan", "web.job", "web.findings",
              "web.assets", "web.history", "web.compare", "web.priority", "web.intel",
@@ -916,7 +917,7 @@ class TestFunctionLength:
         "web.assets.view_assets": 164,
         "web.checklist.view_checklist": 106,
         "web.cloud.view_cloud": 110,
-        "web.compare.view_compare": 162,
+        "web.compare.view_compare": 138,
         "web.estate.view_estate": 171,
         "web.findings.view_findings": 318,
         "web.history._history_runs": 92,

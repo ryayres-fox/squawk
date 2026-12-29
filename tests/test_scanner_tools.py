@@ -5,6 +5,8 @@ schemathesis, semgrep and the rest.
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 import types
@@ -1102,7 +1104,7 @@ class TestDockle:
         env = squawk.proc.child_env(["/usr/local/bin/dockle", "x"])
         assert "DOCKLE_IGNORES" not in env and "DOCKLE_OUTPUT_FILE" not in env
         assert env["DOCKLE_HOST"] == "unix:///var/run/docker.sock", "how to reach docker stays"
-        assert squawk.proc.child_env(["bandit", "-r", "x"]) is None, "others inherit"
+        assert squawk.proc.child_env(["syft", "x"]) is None, "others inherit"
 
     def test_the_engine_runs_it_from_the_raw_directory_and_records_what_it_set_aside(
             self, tmp_path, monkeypatch):
@@ -1168,12 +1170,42 @@ class TestDockle:
         assert squawk.SERVICES["cargo"].stages[-1] == "dockle"
 
 
-class TestOsvScannerReadsWhatGitTracks:
-    @pytest.mark.parametrize("hides", [True, False])
-    def test_gitignore_counts_only_when_it_hides_nothing_tracked(self, monkeypatch, hides):
-        monkeypatch.setattr(squawk.stages, "gitignore_hides_tracked", lambda _target: hides)
-        cmd, _timeout = squawk.stages.stage_osv_scanner(squawk.RunContext("/t", "repo", "/r", "/t"))
-        assert ("--no-ignore" in cmd) == hides and cmd[-1] == "/t"
+class TestAFileGitIgnoresIsRead:
+    """Taking a file out of git and naming it in `.gitignore` took its findings away, and
+    the next run called them fixed. The file was still there."""
+
+    @pytest.fixture
+    def folder(self, tmp_path):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (repo / "run.py").write_text("import subprocess, sys\n"
+                                     "subprocess.call(sys.argv[1], shell=True)\n")
+        (repo / "requirements.txt").write_text("jinja2==2.10\n")
+        (repo / ".gitignore").write_text("run.py\nrequirements.txt\n")
+        return repo
+
+    def _run(self, tool, folder, tmp_path):
+        (tmp_path / "raw").mkdir()
+        raw = str(tmp_path / "raw" / (tool + ".json"))
+        ctx = squawk.RunContext(str(folder), "repo", raw, str(folder))
+        return squawk.engine._run_one_stage(squawk.STAGES[tool], ctx, raw, str(folder),
+                                            str(tmp_path))
+
+    @pytest.mark.skipif(not shutil.which("semgrep"), reason="needs semgrep")
+    def test_by_semgrep(self, folder, tmp_path):
+        res = self._run("semgrep", folder, tmp_path)
+        assert "run.py" in {f.path for f in res.findings}, res.detail
+
+    @pytest.mark.skipif(not shutil.which("osv-scanner"), reason="needs osv-scanner")
+    def test_by_osv_scanner(self, folder, tmp_path):
+        res = self._run("osv-scanner", folder, tmp_path)
+        assert "requirements.txt" in {f.path for f in res.findings}, res.detail
+
+    def test_the_options_that_do_it(self):
+        ctx = squawk.RunContext("/t", "repo", "/r/x", "/t")
+        assert "--no-ignore" in squawk.stages.stage_osv_scanner(ctx)[0]
+        assert "--no-git-ignore" in squawk.stages.stage_semgrep(ctx)[0]
 
 
 class TestOsvScanner:
@@ -1330,12 +1362,12 @@ class TestGitleaksIdentityIsPortable:
         f = str(tmp_path / "app" / "settings.py")
         raw = json.dumps([self._row(f, f + ":github-pat:1")])
         [found] = squawk.scanners.norm_gitleaks(raw, str(tmp_path))
-        assert found.identity == os.path.join("app", "settings.py") + ":github-pat:1"
+        assert found.identity == "github-pat:%s:line1" % os.path.join("app", "settings.py")
         assert found.path == os.path.join("app", "settings.py")
 
     def test_a_git_fingerprint_is_left_as_it_was(self):
         fp = "33b9be7be0e98fef26836482b972ee7e883c99e3:app/settings.py:github-pat:4"
-        raw = json.dumps([self._row("app/settings.py", fp)])
+        raw = json.dumps([dict(self._row("app/settings.py", fp), Commit=fp[:40])])
         [found] = squawk.scanners.norm_gitleaks(raw, "/somewhere")
         assert found.identity == fp, "existing git-mode identities do not move"
 
@@ -1442,11 +1474,11 @@ class TestSemgrepOwnRules:
         ctx = squawk.RunContext("/t", "repo", str(tmp_path / "run"), "/t")
         assert squawk.STAGES["semgrep"].build(ctx)[0] == [
             "semgrep", "--config", "p/default", "--json", "--verbose",
-            "--max-target-bytes=0", "--disable-nosem", "/t"]
+            "--max-target-bytes=0", "--no-git-ignore", "--disable-nosem", "/t"]
         ctx.profile = self._profile(tmp_path / "ev", '[scanners.semgrep]\nrules = ["%s"]\n' % d)
         assert squawk.STAGES["semgrep"].build(ctx)[0] == [
             "semgrep", "--config", "p/default", "--config", "own-rules", "--json", "--verbose",
-            "--max-target-bytes=0", "--disable-nosem", "/t"]
+            "--max-target-bytes=0", "--no-git-ignore", "--disable-nosem", "/t"]
         assert squawk.STAGES["semgrep"].cwd_raw is True
         assert not (tmp_path / "run").exists(), "the builder wrote nothing"
 
@@ -1927,7 +1959,7 @@ class TestNoScannerReportsOnTheScan:
         for name in list(os.environ):
             if name.startswith(squawk.proc._OWN_SECRETS):
                 monkeypatch.delenv(name)
-        assert squawk.proc.child_env(["bandit", "-r", "."]) is None
+        assert squawk.proc.child_env(["syft", "."]) is None
 
     def test_semgrep_can_run_with_its_reporting_off(self):
         """`--config auto` stops with an error when it is off, and `--metrics`

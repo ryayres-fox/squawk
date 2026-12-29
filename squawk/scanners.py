@@ -1,10 +1,12 @@
 """Reading each scanner's output: report shapes, coverage extractors, and the normalizers."""
 
+import contextvars
 import hashlib
+import hmac
 import json
 import os
 import re
-from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
 from squawk.core import (
@@ -18,10 +20,15 @@ from squawk.core import (
     as_text,
     nmap_report,
     norm_severity,
+    open_regular,
 )
 from squawk.identities import (
+    NAMED_LINES,
+    Flagged,
+    before_the_secret,
     cloud_identity,
     control_identity,
+    names_of,
     operation_identity,
     operation_place,
 )
@@ -226,9 +233,14 @@ def _checkov_could_read(kind: object, path: object) -> bool:
         return True
 
 
+#: How checkov logs a chart that helm did not render. Its report has nothing about one.
+_CHECKOV_NO_CHART = re.compile(r"Failed processing helm chart .*? at dir: (.+?)\. Working dir: ")
+
+
 def _cov_checkov(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     total = None
-    broken: List[object] = []
+    broken: List[object] = [os.path.join(chart, "Chart.yaml")
+                            for chart in _CHECKOV_NO_CHART.findall(stderr or "")]
     for block in _checkov_blocks(raw):
         listed = _obj(block.get("results")).get("parsing_errors")
         broken += [p for p in (listed if isinstance(listed, list) else [])
@@ -1613,26 +1625,34 @@ def stage_coverage(tool: str, raw: str, stdout: str = "",
         return NO_COVERAGE
 
 
-def norm_gitleaks(raw: str, base: str) -> List[Finding]:
-    """gitleaks's findings, keyed by its own Fingerprint.
+def _fingerprint(f: dict, base: str) -> str:
+    """gitleaks's own name for a finding.
 
     In git mode the Fingerprint is `commit:file:rule:line` with the file
     relative to the repository. With `--no-git` it is `file:rule:line` with
     the file as gitleaks was handed it, which is absolute: the same tree
     scanned from two directories gave two identities, and every finding read
-    as new. That prefix is rewritten to the path relative to the target, and
-    nothing else about the Fingerprint changes (found 2026-10-23)."""
+    as new. That prefix is rewritten to the path relative to the target
+    (found 2026-10-23)."""
+    file_ = str(f.get("File") or "")
+    rel, fp = _rel(file_, base), str(f.get("Fingerprint") or "")
+    if fp and os.path.isabs(file_) and fp.startswith(file_ + ":"):
+        fp = rel + fp[len(file_):]
+    return fp or "%s:%s:%s" % (f.get("RuleID") or f.get("Rule") or "secret", rel,
+                               f.get("StartLine", ""))
+
+
+def norm_gitleaks(raw: str, base: str) -> List[Finding]:
+    """gitleaks's findings: in git by its own Fingerprint, outside git by the text beside
+    the secret (`_flagged_gitleaks`)."""
     out: List[Finding] = []
+    names = _names("gitleaks", raw, base)
     for f in _rows(_report(raw, list)):
-        rule = f.get("RuleID") or f.get("Rule") or "secret"
-        file_ = str(f.get("File") or "")
-        rel = _rel(file_, base)
-        fp = str(f.get("Fingerprint") or "")
-        if fp and os.path.isabs(file_) and fp.startswith(file_ + ":"):
-            fp = rel + fp[len(file_):]
-        fp = fp or "%s:%s:%s" % (rule, rel, f.get("StartLine", ""))
-        out.append(Finding("gitleaks", fp, "high",
-                           "secret: %s" % rule, rel))
+        rule = str(f.get("RuleID") or f.get("Rule") or "secret")
+        ident, tag = _Named(_fingerprint(f, base), {}) if f.get("Commit") else next(names)
+        out.append(Finding("gitleaks", ident, "high", "secret: %s" % rule,
+                           _rel(str(f.get("File") or ""), base),
+                           {"rule": rule, "line": f.get("StartLine", ""), **tag}))
     return out
 
 
@@ -1728,6 +1748,12 @@ def _real_evidence(s: Optional[str]) -> str:
     return "" if s.lower() in _REDACTED_EVIDENCE else s
 
 
+def _lines_of(data: bytes) -> List[str]:
+    """The lines of a file, split where Python splits a text file it reads."""
+    text = data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+    return text.split("\n")
+
+
 def _source_line(base: Optional[str], rel: str, line, context: int = 0) -> str:
     """The offending source line from the scanned file, read at scan time while
     the target is on disk, so a finding can show the code that triggered it even
@@ -1741,9 +1767,8 @@ def _source_line(base: Optional[str], rel: str, line, context: int = 0) -> str:
     if n < 1 or not rel:
         return ""
     try:
-        with open(os.path.join(base or "", rel), encoding="utf-8",
-                  errors="replace") as fh:
-            lines = fh.readlines()
+        with open_regular(os.path.join(base or "", rel)) as fh:
+            lines = [text + "\n" for text in _lines_of(fh.read())]
     except (OSError, ValueError):
         return ""
     if n > len(lines):
@@ -1785,8 +1810,7 @@ def mark_ignored(tool: str, findings: List[Finding], base: str) -> List[Finding]
     out, files = [], {}
     for f in findings:
         detail = f.detail or {}
-        # gitleaks keeps the line only at the end of its fingerprint.
-        line = str(detail.get("line") or f.identity.rsplit(":", 1)[-1])
+        line = str(detail.get("line") or "")
         if f.path not in files:
             files[f.path] = _ignore_lines(os.path.join(base or "", f.path), how.words)
         at = int(line) if line.isdigit() else 0
@@ -1800,8 +1824,9 @@ def mark_ignored(tool: str, findings: List[Finding], base: str) -> List[Finding]
 def _ignore_lines(path: str, words: str) -> Dict[int, str]:
     """{line number: the comment's words} for the lines of a file that match."""
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            hits = ((n, re.search(words, text)) for n, text in enumerate(fh, 1))
+        with open_regular(path) as fh:
+            hits = ((n, re.search(words, text.decode("utf-8", "replace")))
+                    for n, text in enumerate(fh, 1))
             return {n: hit.group(0) for n, hit in hits if hit}
     except (OSError, ValueError):
         return {}
@@ -1818,15 +1843,186 @@ def _title(s: Optional[str], limit: int = 120) -> str:
     return (cut or s[:limit]).rstrip() + "…"
 
 
+#: Reads lines `first` to `last` of a scanned file, or None when it cannot.
+Reader = Callable[[str, int, int], Optional[str]]
+
+
+def _reads(base: Optional[str]) -> Reader:
+    """A `Reader` of the files under `base`. A finding's file is read once."""
+    held: Dict[str, List[str]] = {}
+
+    def read(rel: str, first: int, last: int) -> Optional[str]:
+        if rel not in held:
+            try:
+                with open_regular(os.path.join(base or "", rel)) as fh:
+                    held[rel] = _lines_of(fh.read())
+            except (OSError, ValueError):
+                held[rel] = []
+        lines = held[rel]
+        return "\n".join(lines[first - 1:last]) if 0 < first <= last <= len(lines) else None
+    return read
+
+
+def _statement(rel: str, first: Any, last: Any, read: Reader) -> Optional[str]:
+    """The text a finding is named by: what was flagged, up to `NAMED_LINES` lines."""
+    if not isinstance(first, int) or not isinstance(last, int):
+        return None
+    return read(rel, first, min(max(first, last), first + NAMED_LINES - 1))
+
+
+def _named_by(text: Optional[str], secret: bool) -> Optional[str]:
+    return before_the_secret(text) if secret and text is not None else text
+
+
+def _flagged_semgrep(raw: str, base: str, read: Reader) -> List[Flagged]:
+    out = []
+    for r in _rows(_report(raw, dict).get("results")):
+        check, extra = str(r.get("check_id", "rule")), r.get("extra") or {}
+        rel = _rel(r.get("path", ""), base)
+        line = (r.get("start") or {}).get("line", "")
+        text = _statement(rel, line, (r.get("end") or {}).get("line", line), read)
+        secret = is_credential_rule(check, _title(extra.get("message") or check))
+        out.append(Flagged(check, rel, str(line), _named_by(text, secret),
+                           "%s:%s:%s" % (check, rel, line), text if secret else None))
+    return out
+
+
+#: A line of the code bandit prints: its number, then the line.
+_NUMBERED = re.compile(r"^(\d+) ?(.*)$", re.MULTILINE)
+
+
+def _flagged_bandit(raw: str, base: str, read: Reader) -> List[Flagged]:
+    """bandit prints the lines around a finding, which in an older run is all that is left
+    of them. Of a long statement it prints a part, and then the file is read."""
+    out = []
+    for r in _rows(_report(raw, dict).get("results")):
+        test, line = str(r.get("test_id", "B000")), r.get("line_number", "")
+        rel = _rel(r.get("filename", ""), base)
+        lines = [n for n in r.get("line_range") or [line] if isinstance(n, int)]
+        code = {int(n): text for n, text in _NUMBERED.findall(str(r.get("code") or ""))}
+
+        def printed(_rel: str, first: int, last: int,
+                    code: Dict[int, str] = code) -> Optional[str]:
+            wanted = range(first, last + 1)
+            return "\n".join(code[n] for n in wanted) if set(wanted) <= set(code) else None
+        first, last = (min(lines), max(lines)) if lines else (None, None)
+        text = _statement(rel, first, last, printed)
+        if text is None:
+            text = _statement(rel, first, last, read)
+        secret = is_credential_rule(test, r.get("issue_text") or "")
+        out.append(Flagged(test, rel, str(line), _named_by(text, secret),
+                           "%s:%s:%s" % (test, rel, line), text if secret else None))
+    return out
+
+
+def _flagged_gitleaks(raw: str, base: str, read: Reader) -> List[Flagged]:
+    """What gitleaks found outside git. In git its fingerprint holds the commit, and a
+    commit does not move."""
+    out = []
+    for f in _rows(_report(raw, list)):
+        if f.get("Commit"):
+            continue
+        rule = str(f.get("RuleID") or f.get("Rule") or "secret")
+        rel, line = _rel(str(f.get("File") or ""), base), f.get("StartLine", "")
+        text = _statement(rel, line, line, read)
+        out.append(Flagged(rule, rel, str(line), _named_by(text, True), _fingerprint(f, base),
+                           _whole_secret(rel, f, read)))
+    return out
+
+
+def _whole_secret(rel: str, found: dict, read: Reader) -> Optional[str]:
+    """Every line of a secret. The first line of a private key is the same in each."""
+    first, last = found.get("StartLine"), found.get("EndLine")
+    if not isinstance(first, int) or not isinstance(last, int):
+        return None
+    return read(rel, first, max(first, last))
+
+
+#: What a misconfiguration is named by when trivy points at no line and no resource.
+_WHOLE_FILE = "the whole file"
+
+
+def _cause(found: dict) -> str:
+    """What trivy says a misconfiguration is in: the resource and the lines of it. A comment
+    that would silence trivy reads as in the copy without them (`second_look`)."""
+    cause = _obj(found.get("CauseMetadata"))
+    lines = [str(row.get("Content") or "") for row in _rows(_obj(cause.get("Code")).get("Lines"))
+             if row.get("IsCause")]
+    text = "\n".join([str(cause.get("Resource") or ""), *lines[:NAMED_LINES]]).strip()
+    return re.sub(r"(trivy|tfsec):ignore:", r"\1-ignore-", text) or _WHOLE_FILE
+
+
+def _flagged_trivy(raw: str, base: str, read: Reader) -> List[Flagged]:
+    """trivy's misconfigurations, and its secrets by the line it prints with the secret
+    starred out, in the order `_trivy_findings` has them."""
+    out = []
+    for res in _rows(_report(raw, dict).get("Results")):
+        rel = _rel(res.get("Target", ""), base)
+        for m in _rows(res.get("Misconfigurations")):
+            rule = str(m.get("ID", "MISC"))
+            line = _obj(m.get("CauseMetadata")).get("StartLine", "")
+            out.append(Flagged(rule, rel, str(line), _cause(m), "%s:%s" % (rule, rel)))
+        for s in _rows(res.get("Secrets")):
+            rule, line = str(s.get("RuleID", "secret")), s.get("StartLine", "")
+            text = s.get("Match")
+            out.append(Flagged(rule, rel, str(line), before_the_secret(text)
+                               if isinstance(text, str) else None,
+                               "%s:%s:%s" % (rule, rel, line), _whole_secret(rel, s, read)))
+    return out
+
+
+_FLAGGED: Dict[str, Callable[[str, str, Reader], List[Flagged]]] = {
+    "semgrep": _flagged_semgrep, "bandit": _flagged_bandit, "gitleaks": _flagged_gitleaks,
+    "trivy": _flagged_trivy}
+
+
+def names_in(tool: str, raw: str, base: str, read: Optional[Reader] = None
+             ) -> List[Tuple[Flagged, str]]:
+    """Each place a report flags, in its order, with its identity: "" where the text it
+    is named by is not known. An older run's `base` is only a name, and `read` gives what
+    the run kept."""
+    flagged = _FLAGGED[tool](raw, base, read or _reads(base))
+    names = names_of(flagged)
+    return [(place, names[n]) for n, place in enumerate(flagged)]
+
+
+class _Named(NamedTuple):
+    """The identity of a new finding, and what its detail holds to know its value by."""
+    identity: str
+    tag: Dict[str, str]
+
+
+#: The key of this evidence folder, for the run in this thread (`evidence.value_key`).
+VALUE_KEY: "contextvars.ContextVar[bytes]" = contextvars.ContextVar("squawk_value_key", default=b"")
+#: Where a finding's detail holds the mark of the secret it was about.
+VALUE_TAG = "value_tag"
+
+
+def _names(tool: str, raw: str, base: str) -> Iterator[_Named]:
+    """The identities of a new scan's findings, in the report's order. A file that is gone
+    or cannot be read leaves the line number, as a name of last resort.
+
+    The name of a secret says nothing of its value, so a password put in place of an example
+    has the example's name. Its tag is another one. It is made with a key that stays in the
+    evidence folder, because a plain hash of a weak password can be guessed."""
+    key = VALUE_KEY.get()
+    for place, name in names_in(tool, raw, base):
+        tag = hmac.new(key, " ".join(place.value.split()).encode("utf-8", "replace"),
+                       hashlib.sha256).hexdigest()[:16] if key and place.value else ""
+        yield _Named(name or "%s:%s:line%s" % (place.rule, place.path, place.line),
+                     {VALUE_TAG: tag} if tag else {})
+
+
 def norm_semgrep(raw: str, base: str) -> List[Finding]:
     out: List[Finding] = []
     data = _report(raw, dict)
+    names = _names("semgrep", raw, base)
     for r in _rows(data.get("results")):
         check = r.get("check_id", "rule")
         rel = _rel(r.get("path", ""), base)
         line = (r.get("start") or {}).get("line", "")
         sev = norm_severity((r.get("extra") or {}).get("severity"))
-        ident = "%s:%s:%s" % (check, rel, line)
+        ident, tag = next(names)
         msg = _title((r.get("extra") or {}).get("message") or check)
         extra = r.get("extra") or {}
         # Semgrep redacts the matched line when unauthenticated. Rather than send
@@ -1844,19 +2040,20 @@ def norm_semgrep(raw: str, base: str) -> List[Finding]:
                             "remediation": extra.get("fix") or "",
                             "reference": (extra.get("metadata") or {}).get("source", ""),
                             "rule": check, "line": line,
-                            "evidence": ev}))
+                            "evidence": ev, **tag}))
     return out
 
 
 def norm_bandit(raw: str, base: str) -> List[Finding]:
     out: List[Finding] = []
     data = _report(raw, dict)
+    names = _names("bandit", raw, base)
     for r in _rows(data.get("results")):
         test = r.get("test_id", "B000")
         rel = _rel(r.get("filename", ""), base)
         line = r.get("line_number", "")
         sev = norm_severity(r.get("issue_severity"))
-        ident = "%s:%s:%s" % (test, rel, line)
+        ident, tag = next(names)
         cwe = r.get("issue_cwe") or {}
         msg = message_for(r.get("issue_text"), test)
         out.append(Finding("bandit", ident, sev,
@@ -1867,7 +2064,7 @@ def norm_bandit(raw: str, base: str) -> List[Finding]:
                             "reference": r.get("more_info") or "",
                             "cwe": str(cwe.get("id") or ""),
                             "confidence": r.get("issue_confidence") or "",
-                            "rule": test, "line": line}))
+                            "rule": test, "line": line, **tag}))
     return out
 
 
@@ -2254,6 +2451,7 @@ def _trivy_fix(v: dict) -> str:
 
 def _trivy_findings(raw: str, base: str) -> List[Finding]:
     out: List[Finding] = []
+    names = _names("trivy", raw, base)
     data = _report(raw, dict)
     for res in _rows(data.get("Results")):
         target = res.get("Target", "")
@@ -2275,19 +2473,20 @@ def _trivy_findings(raw: str, base: str) -> List[Finding]:
         for m in _rows(res.get("Misconfigurations")):
             mid = m.get("ID", "MISC")
             sev = norm_severity(m.get("Severity"))
-            ident = "%s:%s" % (mid, _rel(target, base))
-            out.append(Finding("trivy", ident, sev,
+            out.append(Finding("trivy", next(names).identity, sev,
                                _title(m.get("Title") or mid), _rel(target, base),
                                {"description": str(m.get("Message") or m.get("Description")
                                                    or ""),
                                 "remediation": str(m.get("Resolution") or ""),
                                 "reference": str(m.get("PrimaryURL") or ""),
-                                "rule": str(mid)}))
+                                "rule": str(mid),
+                                "line": _obj(m.get("CauseMetadata")).get("StartLine", "")}))
         for s in _rows(res.get("Secrets")):
-            rid = s.get("RuleID", "secret")
-            ident = "%s:%s:%s" % (rid, _rel(target, base), s.get("StartLine", ""))
+            rid = str(s.get("RuleID", "secret"))
+            ident, tag = next(names)
             out.append(Finding("trivy", ident, "high",
-                               "secret: %s" % rid, _rel(target, base)))
+                               "secret: %s" % rid, _rel(target, base),
+                               {"rule": rid, "line": s.get("StartLine", ""), **tag}))
     return out
 
 
@@ -2929,14 +3128,18 @@ __all__ = [
     'SCRUBBERS',
     'STDERR_KEEPS',
     'TARGET_COVERAGE',
+    'VALUE_KEY',
+    'VALUE_TAG',
     'ZAP_EVIDENCE_KEPT',
     'IgnoreComment',
+    'Reader',
     'evidence_for',
     'function_count',
     'image_name',
     'is_credential_rule',
     'mark_ignored',
     'message_for',
+    'names_in',
     'norm_ai_cases',
     'norm_ai_garak',
     'norm_asff',

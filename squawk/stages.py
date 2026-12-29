@@ -27,7 +27,7 @@ from squawk.core import (
     tool_path,
     walk_tree,
 )
-from squawk.git_view import gitignore_hides_tracked, repository_of
+from squawk.git_view import repository_of
 from squawk.probes import (
     LOCATION_LIMIT,
     _http_probe,
@@ -56,8 +56,10 @@ from squawk.scanners import IGNORE_COMMENTS
 # none. A `.gitattributes` line, `*.env -diff`, makes git print "Binary files
 # differ" in place of the lines, and the secret in them was not found (8.30.1,
 # 2026-12-27). `--text` prints them. `--no-textconv` is for your own git config,
-# which can have a program rewrite the lines for reading.
-GITLEAKS_LOG = "--full-history --all --diff-filter=tuxdb --text --no-textconv"
+# which can have a program rewrite the lines for reading. `t` is out of its list of what to
+# leave out: a link that became a file is a change of type, and the file's lines were
+# not read (2026-12-28). What a merge itself changed is not in this output: see `merges`.
+GITLEAKS_LOG = "--full-history --all --diff-filter=uxdb --text --no-textconv"
 
 
 def stage_gitleaks(ctx: RunContext) -> Tuple[List[str], int]:
@@ -134,7 +136,10 @@ def stage_semgrep(ctx: RunContext) -> Tuple[List[str], int]:
     # --max-target-bytes=0: over 1 MB it reads no file, so a comment long enough
     # took 4 findings away. With no limit it reads the file, or names it as one it
     # did not finish (1.189.0, 2026-12-27).
-    return [*cmd, "--json", "--verbose", "--max-target-bytes=0",
+    # --no-git-ignore: it leaves out a file git does not track and a `.gitignore`
+    # names. Taking a file out of git took its findings away, though the file was
+    # still there (2026-12-28). What its own list leaves out is still counted.
+    return [*cmd, "--json", "--verbose", "--max-target-bytes=0", "--no-git-ignore",
             IGNORE_COMMENTS["semgrep"].flag, ctx.target], 1200
 
 
@@ -1352,14 +1357,13 @@ def stage_osv_scanner(ctx: RunContext) -> Tuple[List[str], int]:
     # and grype do. Measured on a review target: the same 27 advisories.
     # Resolving what a manifest pulls in still asks deps.dev about the
     # manifest's packages; `contributes` says so.
-    # --no-ignore: it leaves out what a `.gitignore` names, and git goes on
-    # tracking a file that is named after it was added. One line there took a
-    # lock file and its 9 advisories out (2.7.0, 2026-12-27).
-    whole = ["--no-ignore"] if gitignore_hides_tracked(ctx.target) else []
+    # --no-ignore: it leaves out what a `.gitignore` names. One line there took
+    # a lock file and its 9 advisories out (2.7.0, 2026-12-27), and the run
+    # after it called them fixed. The other scanners read such a file too.
     return ["osv-scanner", "scan", "source", "-r", "--format", "json",
             "--all-packages", "--allow-no-lockfiles", "--no-call-analysis=all",
             "--offline-vulnerabilities", "--download-offline-databases",
-            *whole, ctx.target], 600
+            "--no-ignore", ctx.target], 600
 
 
 def stage_syft(ctx: RunContext) -> Tuple[List[str], int]:

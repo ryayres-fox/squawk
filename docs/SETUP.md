@@ -438,6 +438,13 @@ each scanner answered for it, one a decision or a baseline depends on, and the f
 to report a finding that a later run still holds. A finding's deadline is counted from
 that first run.
 
+A decision on a secret holds for the value that was decided on. To notice another value,
+each run records a mark of it, made with a key in `decisions/value.key`. The mark is not
+the value, and nobody can guess a weak password from it without the key. Do not copy the
+key along with a run you share. If the file is lost, Squawk makes a new one, and it asks
+again for each decision on a secret. Runs made before 0.20.0 have no mark, so a decision
+that rests on one of those does not notice a change.
+
 ## A profile — budgets and options per target
 
 Every budget used to be a constant in the code: five spider minutes on the
@@ -697,6 +704,31 @@ A file your user cannot read is not offered. Fix its permissions instead.
 **Verify:** `squawk verify` prints a line `Accepted files: ok`. When that record has
 been edited, no acceptance counts and the next run raises the alarm again.
 
+### A scan you made smaller on purpose
+
+A finding is closed only by a scan that would have reported it. Say you add
+`extra_args = ["--severity", "CRITICAL"]` for trivy. The next run no longer reports the
+high findings, and nobody fixed them. They stay open, marked as not seen this time, and
+Compare names the setting. The same goes for fewer ports, a shorter crawl and a rule file
+you took away. A higher limit is fine: 2,000 ports answer for 1,000.
+
+If you meant the change, list what is waiting and accept it:
+
+```
+python3 squawk.py accept-settings --target /path/to/checkout
+python3 squawk.py accept-settings --target /path/to/checkout --scanner trivy --by "platform lead" --reason "Only critical findings are tracked here."
+```
+
+It counts from the next run on. Those findings leave the open list as "no longer
+checked". They are never counted as fixed. They open again when a scan reports them, or
+when the settings change once more. To end it yourself, give the same command with
+`--withdraw`.
+
+A new version of a scanner is shown on Compare and keeps nothing open, so an update that
+drops a rule can still close a finding.
+
+**Verify:** `squawk verify` prints a line `Accepted settings: ok`.
+
 ## Your own scanner settings
 
 Most scanners take settings from your shell or from a file of their own, and
@@ -749,20 +781,25 @@ repository, watched through a proxy on 2026-12-24:
 | `osv-vulnerabilities.storage.googleapis.com` | osv-scanner | its database |
 | `api.deps.dev` | osv-scanner | what a manifest's packages pull in, so it is sent their names |
 
-The code you scan can name hosts too, and three scans ask them (measured on
-2026-12-27):
+The code you scan can name hosts too, and these scans ask them (measured on
+2026-12-27 and 2026-12-28):
 
 | Scan | What in the code names the host |
 |---|---|
 | `trivy config` | the source of a Terraform module, which trivy fetches with git |
 | `trivy fs` | a repository in a Maven `pom.xml`, for the packages it pulls in |
-| checkov | the repository of a dependency in a Helm chart |
+| `checkov` | a `resources:` address in a `kustomization.yaml`, when `kubectl` or `kustomize` is installed |
+| `osv-scanner` | the same repository, for the parent that the `pom.xml` names |
 
 Squawk leaves this on, because the scan finds less without it: on one small
 `pom.xml` trivy found 8 vulnerabilities, and 9 with it. So the author of the code
 can learn that it was scanned, and from which address. The request goes out from
 your machine, so it can also reach a host inside your network. To scan code you do
 not trust, do it on a machine or a network where that does not matter.
+
+A scanner that only reads files is started without the AWS, Azure, Google and GitHub
+logins in your environment. It runs as you, so it can still read a login kept in a file,
+such as `~/.aws/credentials`. An image scan keeps them, for a private registry.
 
 trivy also downloads its database when the one it has is old. A service that
 probes an app talks to that app. The API scan refuses a schema that names a file on
@@ -772,7 +809,7 @@ A profile can turn semgrep's reporting back on with `extra_args =
 ["--metrics=on"]`. A profile that adds `--config auto` stops semgrep with an
 error, because semgrep will not run `auto` with reporting off.
 
-**Verify:** `grep -A4 SCANNER_ENV_SET squawk/proc.py` prints the three settings.
+**Verify:** `grep -A4 SCANNER_ENV_SET squawk/proc.py` prints the first settings.
 
 ## Proving the evidence was not edited
 

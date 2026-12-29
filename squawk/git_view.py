@@ -10,6 +10,10 @@ ran. So a scanner that runs git gets a git directory of Squawk's own, through `G
 Squawk's config, the target's commits and index, and none of the target's config, hooks,
 attributes, replaced objects or grafts. The last three hid a secret in the history.
 
+Its cached copies of the history are not used either: a changed `commit-graph` file took a
+commit out of `git log`, and the secret in it with it (2026-12-28). A changed commit object
+does the same, because `git log` does not check one against its name. `history_fault` does.
+
 Measured with git 2.53.0, gitleaks 8.30.1 and semgrep 1.189.0. trivy, syft, checkov, bandit,
 osv-scanner, trufflehog and zizmor ran no git command on the target. trivy runs git to fetch a
 Terraform module the target names (see `own_git`).
@@ -17,10 +21,11 @@ Terraform module the target names (see `own_git`).
 
 import contextlib
 import os
+import re
 import tempfile
 from typing import Dict, Iterator, List, NamedTuple, Optional
 
-from squawk.proc import run_cmd
+from squawk.proc import TIMED_OUT, run_cmd
 
 #: The scanners that run git on the target.
 RUNS_GIT = frozenset({"gitleaks", "semgrep"})
@@ -35,6 +40,8 @@ _FORMAT = {
 }
 #: The parts of a repository that say what is in it. git changes none of them here.
 _OF_THE_WORKTREE = ("index",)
+#: Copies of what the objects say, which git otherwise trusts over the objects.
+_NO_CACHES = ("commitgraph = false", "multipackindex = false")
 _OF_THE_REPOSITORY = ("refs", "packed-refs", "reftable", "shallow", "worktrees")
 _POINTER_LIMIT = 4096
 
@@ -98,7 +105,7 @@ def _format_of(common: str) -> Dict[str, str]:
 def _config(settings: Dict[str, str]) -> str:
     """Squawk's own config file for a repository of this format."""
     extended = any(k.startswith("extensions.") for k in settings)
-    lines: List[str] = ["[core]", "bare = false",
+    lines: List[str] = ["[core]", "bare = false", *_NO_CACHES,
                         "repositoryformatversion = %d" % (1 if extended else 0)]
     for key, value in sorted(settings.items()):
         section, _, name = key.partition(".")
@@ -106,23 +113,27 @@ def _config(settings: Dict[str, str]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _fill(view: str, repo: Repository) -> None:
+def _fill(view: str, repo: Repository, refs: bool = True) -> None:
     """Squawk's git directory for `repo`: its own HEAD and config, and links to the rest.
     A link to a part this repository does not have reads to git as that part missing.
-    Left empty when `.git` points at nothing: git then says there is no repository."""
+    Left empty when `.git` points at nothing: git then says there is no repository.
+    Without `refs` it holds the objects alone. `git fsck` refuses a link for `refs`, and
+    checks each object whether or not a branch leads to it."""
     if not os.path.isdir(repo.git_dir):
         return
     with open(os.path.join(view, "HEAD"), "w", encoding="utf-8",
               errors="surrogateescape") as fh:
-        fh.write(_first_line(os.path.join(repo.git_dir, "HEAD")) + "\n")
+        fh.write((_first_line(os.path.join(repo.git_dir, "HEAD")) if refs
+                  else "ref: refs/heads/none") + "\n")
     with open(os.path.join(view, "config"), "w", encoding="utf-8") as fh:
-        fh.write(_config(_format_of(repo.common)))
+        fh.write(_config({k: v for k, v in _format_of(repo.common).items()
+                          if refs or k != "extensions.refstorage"}))
     names = [n for n in os.listdir(repo.git_dir) if n.startswith("sharedindex.")]
     links = [(repo.git_dir, n) for n in (*_OF_THE_WORKTREE, *names)]
     links += [(repo.common, n) for n in _OF_THE_REPOSITORY]
-    # What the owner told git not to list. semgrep leaves the same files out, as before.
-    os.mkdir(os.path.join(view, "info"))
-    links.append((repo.common, os.path.join("info", "exclude")))
+    if not refs:
+        links = [(repo.common, "shallow")]
+        os.mkdir(os.path.join(view, "refs"))
     for where, name in links:
         os.symlink(os.path.join(where, name), os.path.join(view, name))
 
@@ -143,7 +154,7 @@ def own_git(tool: str, target: str, where: Optional[str] = None) -> Iterator[Dic
 
 
 @contextlib.contextmanager
-def view_of(target: str) -> Iterator[Dict[str, str]]:
+def view_of(target: str, refs: bool = True) -> Iterator[Dict[str, str]]:
     """The environment in which git reads `target` through Squawk's git directory. Outside a
     repository the directory is empty, so git finds none there: a folder can also be laid out
     as a bare repository, config and all."""
@@ -151,7 +162,7 @@ def view_of(target: str) -> Iterator[Dict[str, str]]:
         repo = repository_of(target)
         said = {"GIT_DIR": view, "GIT_NO_REPLACE_OBJECTS": "1"}
         if repo is not None:
-            _fill(view, repo)
+            _fill(view, repo, refs)
             said.update(GIT_WORK_TREE=repo.top,
                         GIT_OBJECT_DIRECTORY=os.path.join(repo.common, "objects"))
         yield said
@@ -170,22 +181,47 @@ def tracked_files(target: str) -> List[str]:
     return [name for name in out.split("\0") if name]
 
 
-def gitignore_hides_tracked(target: str) -> bool:
-    """Whether a scanner that obeys `.gitignore` leaves out files that are part of `target`:
-    git tracks one the list names, or there is no git here to say which files are."""
+#: How `git fsck` reports an object that is whole and breaks a rule of form, a commit with
+#: no email for example. Old histories have them, and nothing is hidden by one.
+_ONLY_FORM = re.compile(r"(error|warning) in (commit|tree|tag|blob) |notice: |dangling ")
+_FSCK_TIMEOUT = 900
+
+
+def history_unread(target: str) -> List[str]:
+    """What of the history gitleaks cannot have read, and what to do about each."""
+    out = []
+    if is_shallow(target):
+        out.append("this clone is shallow, so the older history was not scanned: run "
+                   "`git fetch --unshallow` in it and scan again")
+    fault = history_fault(target)
+    if fault:
+        out.append("the history cannot be taken as it reads, so commits may be missing from "
+                   "this scan: %s" % fault)
+    return out
+
+
+def history_fault(target: str) -> str:
+    """Why the history here cannot be taken as it reads, or "". `git log` prints a commit
+    whose content is not what its name was made from, so a changed object can point past the
+    commit that holds a secret. `git fsck` computes each name again."""
     try:
-        with view_of(target) as said:
-            code, out, _err = run_cmd(["git", "-C", target, "ls-files", "--cached", "--ignored",
-                                       "--exclude-standard", "-z"], None, 60, said)
-    except OSError:
-        return True
-    return code != 0 or bool(out)
+        with view_of(target, refs=False) as said:
+            code, out, err = run_cmd(["git", "fsck", "--full", "--no-dangling", "--no-reflogs",
+                                      "--no-progress"], None, _FSCK_TIMEOUT, said)
+    except OSError as exc:
+        return "git could not check it (%s)" % exc
+    if code == TIMED_OUT:
+        return "git did not finish checking it in %d minutes" % (_FSCK_TIMEOUT // 60)
+    wrong = [ln for ln in (out + "\n" + err).splitlines()
+             if ln.strip() and not _ONLY_FORM.match(ln)]
+    return "`git fsck` says: %s" % wrong[0][:200] if code and wrong else ""
 
 
 __all__ = [
     'RUNS_GIT',
     'Repository',
-    'gitignore_hides_tracked',
+    'history_fault',
+    'history_unread',
     'is_shallow',
     'own_git',
     'repository_of',

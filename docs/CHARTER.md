@@ -96,6 +96,19 @@ Including me, across sessions, which is the case these exist for.
   recorded, and the run on disk is not touched (I17). `NAMES_SCHEMA` goes up, so
   a run says which names it holds. A decision or a deadline must survive the
   change, or read as undecided. It never covers something nobody decided on.
+- **A scan closes only what it would have reported.** A run records the settings that
+  decide what each scanner can find (`settings`). A finding missing from a run with other
+  settings stays open and says which one changed. A person can accept the change, with a
+  reason, and then it reads as no longer checked. It never reads as fixed. A new knob
+  that bounds how much a scanner looks at goes in `REACH_LIMITS`.
+- **A name holds no line number.** A comment above a finding is not a fix, and other
+  code on that line is another finding. The name is made from the flagged text
+  (`identities.names_of`). For a credential it is made from what stands before the
+  secret, never from the secret.
+- **One name is one finding.** Two open security groups in one file are two. A name that
+  leaves out what tells them apart lets a decision on the first cover the second. Where a
+  name has to leave something out, as with a credential's value, the run records a keyed
+  mark of it (`scanners.VALUE_TAG`). A decision is asked for again when the mark changes.
 - **A scanner that asks something new on every run cannot close a finding by
   silence.** Its missing finding is tested by its own saved request (`replays`),
   and stays open, with the reason, when that shows nothing. A tool that saves no
@@ -105,17 +118,19 @@ Including me, across sessions, which is the case these exist for.
   (`second_look`), and what it hid is reported and marked. A person closes it, with a
   reason. A scanner whose settings can name code to run is never given the target's,
   and neither is git (`git_view`): a repository's own config can name programs.
-- **An answer that shows nothing closes nothing.** An API that says it is busy, a
-  redirect to a login page or a check that was not set up leaves the finding open
-  (`replays`), with the reason.
   A new scanner needs a way to be asked without the target's files before it ships.
+- **An answer that shows nothing closes nothing.** An API that says it is busy or that
+  what was asked for is not there, a redirect to a login page or a check that was not set
+  up leaves the finding open (`replays`), with the reason.
 - **Nothing writes into a finished run without saying so, and the record
   lives outside the run.** A run directory is sealed and hashed the moment it
   finishes (I17). Anything that legitimately removes a file afterwards has to
   record it in the chained retention file at the root *before* doing it, the
   way retention does. A record inside the run — `pruned.json` — is for the
   pages; `verify` never trusts it, because a file written after the seal is
-  exactly what a forger would write. And only the parts retention can trim
+  exactly what a forger would write. The names it keeps for an older run's findings
+  (`evidence.names_to_keep`) count only while their hash is the one in the chained
+  file. And only the parts retention can trim
   count: a record is an allowlist, so its vocabulary is closed.
 - **A check answers "what can you not see?" before it ships.** The review of
   I17 found four ways `verify` exited 0 on destroyed evidence, and every one

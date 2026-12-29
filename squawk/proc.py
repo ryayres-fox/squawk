@@ -421,6 +421,9 @@ SCANNER_ENV_IGNORED: Dict[str, EnvRule] = {
 SCANNER_ENV_SET: Dict[str, Dict[str, str]] = {
     "semgrep": {"SEMGREP_SEND_METRICS": "off"},
     "trivy": {"TRIVY_DISABLE_TELEMETRY": "true", "TRIVY_SKIP_VERSION_CHECK": "true"},
+    # By default it reads no folder whose name starts with a dot and says nothing of it.
+    # The same Terraform had 3 findings in `infra/` and none in `.infra/` (3.4.15, 2026-12-28).
+    "checkov": {"CKV_IGNORE_HIDDEN_DIRECTORIES": "False"},
 }
 
 
@@ -477,6 +480,25 @@ def promptfoo_child_env() -> Dict[str, str]:
     return child
 
 
+#: The scanners that only read files, and so have no use for a cloud or GitHub login. For
+#: trivy it depends on the scan: one of an image may need the login of a registry.
+_FILE_SCANNERS = frozenset({"bandit", "checkov", "gitleaks", "hadolint", "osv-scanner",
+                            "semgrep", "trufflehog", "zizmor"})
+_TRIVY_FILE_SCANS = ("config", "fs")
+_LOGINS = ("AWS_", "AZURE_", "ARM_", "GOOGLE_", "GH_TOKEN", "GH_ENTERPRISE_TOKEN",
+           "GITHUB_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GITHUB_PAT")
+
+
+def _unused_logins(cmd: List[str]) -> List[str]:
+    """The cloud and GitHub logins in this environment, for a scanner that reads files. It
+    works on code nobody has vouched for, so it is not handed what it has no use for."""
+    tool = os.path.basename(cmd[0]) if cmd else ""
+    if tool not in _FILE_SCANNERS and not (tool == "trivy" and cmd[1:2]
+                                           and cmd[1] in _TRIVY_FILE_SCANS):
+        return []
+    return [k for k in os.environ if k.startswith(_LOGINS)]
+
+
 def child_env(cmd: List[str]) -> Optional[Dict[str, str]]:
     """The environment a child runs with, or None to inherit it unchanged. No
     child gets Squawk's own credentials; garak, which sends an AI endpoint's
@@ -485,7 +507,7 @@ def child_env(cmd: List[str]) -> Optional[Dict[str, str]]:
         return promptfoo_child_env()
     if _is_aws(cmd):
         return aws_child_env()
-    aside = env_set_aside(cmd)
+    aside = {*env_set_aside(cmd), *_unused_logins(cmd)}
     child = {k: v for k, v in without_own_secrets().items() if k not in aside}
     told = SCANNER_ENV_SET.get(os.path.basename(cmd[0]), {}) if cmd else {}
     return {**child, **told} if told or len(child) < len(os.environ) else None

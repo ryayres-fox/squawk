@@ -198,8 +198,8 @@ class TestARunSaysWhichNamesItUses:
                                      str(tmp_path / "ev"), os.getcwd())
         for name in ("manifest.json", "history.json", "digest.json"):
             with open(os.path.join(out["run_dir"], name), encoding="utf-8") as fh:
-                assert json.load(fh)["schema_version"] == 2, name
-        assert squawk.evidence.NAMES_SCHEMA == 2
+                assert json.load(fh)["schema_version"] == 3, name
+        assert squawk.evidence.NAMES_SCHEMA == 3
 
 
 def cloud(scanner, identity, region, title="t"):
@@ -590,8 +590,8 @@ class TestABaselinePostedUnderOldNames:
 
     def _older(self, root):
         text = self._text(root)
-        assert "\nIdentity names: 2" in text
-        return text.replace("\nIdentity names: 2", "")
+        assert "\nIdentity names: 3" in text
+        return text.replace("\nIdentity names: 3", "")
 
     def test_one_posted_before_has_to_be_posted_again(self, tmp_path):
         got = squawk.parse_baseline_text(self._older(tmp_path))

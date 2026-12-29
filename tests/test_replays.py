@@ -194,6 +194,24 @@ class TestAMissingFinding:
         assert "the API responded with 401" in api.said["not_seen"][named(A)]
         assert api.status() == "open"
 
+    @pytest.mark.parametrize("status", [404, 410])
+    def test_what_is_not_there_any_more_was_not_tested(self, api, status):
+        """Started again without its test data, an API answers 404 where it crashed."""
+        api.scan(A)
+        api.broken = {"/a": status}
+        api.scan()
+        assert api.status() == "open"
+        assert "HTTP %d: what the request asks for is not there" % status in (
+            api.said["not_seen"][named(A)])
+
+    def test_one_that_was_about_a_404_can_be_fixed(self, api):
+        """An answer the API's schema did not list, until it did."""
+        api.scan(A)
+        api.edit(lambda doc: doc["sequence"][0]["response"].update(status_code=404))
+        api.broken = {"/a": 404}
+        api.scan()
+        assert api.said["fixed"] == [named(A)] and api.status() == "resolved"
+
     @pytest.mark.parametrize("status", [429, 302, 307, 502, 503, 504])
     def test_that_was_turned_away_is_not_fixed(self, api, status):
         """`replay` says of each that the finding is fixed, unless it is a server error."""
@@ -747,7 +765,8 @@ class TestTheRealScanner:
         live.server.server_close()
 
     @pytest.mark.parametrize("status,want", [
-        (500, "failed"), (200, "passed"), (401, "unknown"), (429, "unknown"), (302, "unknown")])
+        (500, "failed"), (200, "passed"), (401, "unknown"), (429, "unknown"), (302, "unknown"),
+        (404, "unknown"), (400, "passed")])
     def test_what_the_app_answers_decides(self, saved, status, want):
         live, state, raw, path = saved
         state["status"] = status
@@ -755,7 +774,7 @@ class TestTheRealScanner:
         got, why = replays._Sender(ctx, raw, []).one(path)
         assert got == want, why
         assert ("not authenticated" in why) == (status == 401)
-        assert ("answered HTTP %d" % status in why) == (status in (429, 302))
+        assert ("answered HTTP %d" % status in why) == (status in (429, 302, 404))
 
     def test_a_file_it_cannot_read_is_not_a_pass(self, saved, tmp_path, monkeypatch):
         live, state, raw, path = saved

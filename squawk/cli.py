@@ -111,6 +111,12 @@ from squawk.installer import (
     last_install_record,
     run_installer,
 )
+from squawk.narrower import (
+    accepted_settings,
+    accepted_settings_path,
+    changes_waiting,
+    record_accepted_settings,
+)
 from squawk.probes import self_audit_checks
 from squawk.proc import env
 from squawk.report import (
@@ -1171,6 +1177,55 @@ def _accept_from_file(path: str, root: str, target: str, unread: List[Tuple[str,
     return 0
 
 
+def cmd_accept_settings(args: argparse.Namespace) -> int:
+    """Accept that a scanner looks for less, or list the changes that keep findings open.
+    It counts from the next run on."""
+    root = args.evidence or env("EVIDENCE") or DEFAULT_EVIDENCE
+    target = _target_as_scanned(args, root)
+    waiting = changes_waiting(list_runs(root), target)
+    problems: List[str] = []
+    held = accepted_settings(root, target, problems)
+    if problems:
+        sys.stderr.write("The record of accepted settings does not verify, so none applies "
+                         "and none can be added: %s\n" % problems[0])
+        return 1
+    if not args.scanner:
+        for (stage, _digest), ev in sorted(held.items()):
+            print("accepted  %s · by %s\n          %s" % (stage, ev["by"], ev["reason"]))
+        for c in waiting:
+            if (c.stage, c.settings) not in held:
+                print("waiting   %s · %d finding(s) stay open: %s" % (c.stage, c.findings, c.words))
+        if not (held or waiting):
+            print("No change of settings keeps a finding of %s open." % (target or "a target"))
+        return 0
+    rows = sorted(held) if args.withdraw else [(c.stage, c.settings) for c in waiting]
+    rows = [r for r in rows if r[0].partition(" ")[0] == args.scanner]
+    if not rows:
+        sys.stderr.write("Nothing to %s: %s of %s in the newest runs of %s.\n" % (
+            ("withdraw", "no accepted settings", args.scanner, target) if args.withdraw else
+            ("accept", "no change of settings keeps a finding open", args.scanner, target)))
+        return 2
+    try:
+        events = record_accepted_settings(root, target, rows, "withdrawn" if args.withdraw
+                                          else "accepted", args.by, args.reason)
+    except (OSError, ValueError) as exc:
+        sys.stderr.write("Not recorded: %s. Give --by ROLE and --reason TEXT.\n" % exc)
+        return 2
+    for ev in events:
+        print("  %-9s %s" % (ev["state"], ev["stage"]))
+    print("Recorded in %s. It counts from the next run on; runs already made keep their "
+          "result." % accepted_settings_path(root))
+    return 0
+
+
+def _target_as_scanned(args: argparse.Namespace, root: str) -> str:
+    """The target the way its runs name it: a folder by its full path, else as given."""
+    if not args.target:
+        return resolve_repo(args.repo or env("REPO")) or ""
+    named = {m.get("target") for m in list_runs(root)}
+    return args.target if args.target in named else os.path.abspath(args.target)
+
+
 def _share_report(args: argparse.Namespace, root: str, session: str) -> int:
     """`report SESSION --share --out DIR`: the copy somebody else can be handed.
 
@@ -1462,13 +1517,14 @@ def _print_ledgers(report: dict) -> None:
     to do about one that is not."""
     print("")
     for key, name in (("ledger", "Decisions ledger"), ("checklist", "Checklist ledger"),
-                      ("watchlist", "Watchlist"), ("accepted", "Accepted files")):
+                      ("watchlist", "Watchlist"), ("accepted", "Accepted files"),
+                      ("settings", "Accepted settings")):
         print("%s: %s — %s" % (name, report[key]["state"], report[key]["detail"]))
     for row in report["losses"]:
         print("Loss accepted: %s  %s by %s (%s): %s" % tuple(
             row.get(k) or "?" for k in ("at", "record", "by", "reason", "detail")))
     if any(report[key]["lost"] for key in ("ledger", "retention", "checklist",
-                                           "watchlist", "accepted")):
+                                           "watchlist", "accepted", "settings")):
         print("A line that was there is gone. Put the file back from a backup. If that "
               "cannot be done,\n`squawk verify --accept-lost --reason TEXT` records why "
               "and starts from what is left.")
@@ -1541,6 +1597,18 @@ def _add_record_args(p: argparse.ArgumentParser) -> None:
                         "--repo) in full, so `run --strict` stops failing on it, from "
                         "--from FILE; with no --from, list what is accepted and print "
                         "the blocks to fill in")
+    p.add_argument("--accept-settings", action="store_true",
+                   help="accept that a scan of --target (or --repo) looks for less since its "
+                        "settings changed, with --scanner, --by and --reason: what it no "
+                        "longer looks for leaves the open list and is never called fixed; "
+                        "with no --scanner, list the changes that keep findings open")
+    p.add_argument("--scanner", default="", metavar="NAME",
+                   help="with accept-settings: the scanner whose change is meant")
+    p.add_argument("--by", default="", metavar="ROLE",
+                   help="with accept-settings: the role that decided, not a person's name")
+    p.add_argument("--withdraw", action="store_true",
+                   help="with accept-settings: end the acceptance; the findings open again "
+                        "at the next run")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1723,7 +1791,7 @@ SUBCOMMANDS = {
     "note": ["--note"],
     "report": ["--report"],
     "disposition": ["--disposition"],
-    "accept-file": ["--accept-file"],
+    "accept-file": ["--accept-file"], "accept-settings": ["--accept-settings"],
     "engagements": ["--engagements"],
     "greps": ["--greps"],
     "watch": ["--watch"],
@@ -1758,9 +1826,12 @@ def _misplaced_flag(args: argparse.Namespace) -> str:
     if args.accept_lost and not args.reason.strip():
         return ("--accept-lost needs --reason TEXT: it is kept with your name and shown by "
                 "every verify after this one")
-    if args.reason and args.watch is None and not args.accept_lost:
-        return ("--reason goes with `squawk watch add|remove CVE` or `squawk verify "
-                "--accept-lost`; nothing else records it")
+    if args.reason and args.watch is None and not (args.accept_lost or args.accept_settings):
+        return ("--reason goes with `squawk watch add|remove CVE`, `squawk accept-settings` or "
+                "`squawk verify --accept-lost`; nothing else records it")
+    if (args.by or args.scanner or args.withdraw) and not args.accept_settings:
+        return ("--scanner, --by and --withdraw go with `squawk accept-settings`; nothing "
+                "else reads them")
     if args.strict and args.run is None:
         return "--strict goes with `squawk run SERVICE`; nothing else reads it"
     return ""
@@ -1874,8 +1945,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cmd_report(args)
     if args.disposition is not None:
         return cmd_disposition(args)
-    if args.accept_file:
-        return cmd_accept_file(args)
+    if args.accept_file or args.accept_settings:
+        return (cmd_accept_file if args.accept_file else cmd_accept_settings)(args)
     if args.engagements is not None:
         return cmd_engagements(args)
     if args.watch is not None:
@@ -1913,6 +1984,7 @@ __all__ = [
     'SUBCOMMANDS',
     'build_parser',
     'cmd_accept_file',
+    'cmd_accept_settings',
     'cmd_config',
     'cmd_disposition',
     'cmd_engagements',

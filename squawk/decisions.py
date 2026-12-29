@@ -16,6 +16,10 @@ Some identities changed in 0.19.0. A line written before then is read through th
 it was made on: it covers what that run found, under the names those findings have
 today. When the run is gone it covers nothing that was renamed, and those findings read
 as undecided.
+
+The name of a secret does not depend on its value. So a decision on one holds for the value
+it was made on, and has to be made again when the value has changed: an example password
+marked as harmless, and the real one put in its place, are not the same finding.
 """
 
 import getpass
@@ -26,12 +30,14 @@ import time
 from typing import Dict, List, Optional, Tuple
 
 from squawk.core import LOG, append_chained, walk_chain
-from squawk.evidence import NAMES_SCHEMA, names_today
+from squawk.evidence import NAMES_SCHEMA, changed_values, names_today
 from squawk.scanners import ONE_ROW_PER_STAGE, rule_of
 
 DECISION_STATES = ("open", "reviewed", "flagged", "skipped")
 NOTE_CAP = 2000
 _LEDGER_VERSION = 2       # v2 lines carry prev_sha256; v1 lines cannot be chained
+#: On a decision that is set aside because the secret it was about has another value now.
+OTHER_VALUE = "other_value"
 LEDGER_STATES = ("ok", "broken", "unverifiable")
 
 
@@ -177,9 +183,10 @@ def _read_decisions(evidence_root: str, target: str
         if ev.get("target") != target:
             continue
         rid, scanner = str(ev.get("run_id") or ""), ev.get("scanner", "")
-        if "names" not in ev and rid not in names:
+        older = ev.get("names", 1) < NAMES_SCHEMA
+        if older and rid not in names:
             names[rid] = names_today(os.path.join(evidence_root, rid))
-        today = {} if "names" in ev else names[rid]
+        today = names[rid] if older else {}
         # A line that is set aside also ends what an earlier line said: it may have
         # reopened the finding.
         take, drop = (again, decided) if _covers_several_rules(ev) else (decided, again)
@@ -187,6 +194,10 @@ def _read_decisions(evidence_root: str, target: str
             for ident in today.get((scanner, old), [old]):
                 take[(scanner, ident)] = ev
                 drop.pop((scanner, ident), None)
+    changed = changed_values(evidence_root, target) if decided else None
+    for name, ev in list(decided.items()):
+        if changed and changed(name[1], str(ev.get("run_id") or "")):
+            again[name] = {**decided.pop(name), OTHER_VALUE: True}
     return decided, again
 
 
@@ -198,7 +209,8 @@ def current_decisions(evidence_root: str, target: str) -> Dict[Tuple[str, str], 
 
 def decisions_to_repeat(evidence_root: str, target: str) -> Dict[Tuple[str, str], dict]:
     """{(scanner, identity): the older decision} for each finding whose latest decision
-    covered several cloud rules under one title. It does not count. The line stays in the
+    covered several cloud rules under one title, or another value of a secret (marked
+    `OTHER_VALUE`). It does not count. The line stays in the
     ledger, and the next decision on the finding takes its place."""
     return _read_decisions(evidence_root, target)[1]
 
@@ -356,6 +368,7 @@ __all__ = [
     'DECISION_STATES',
     'LEDGER_STATES',
     'NOTE_CAP',
+    'OTHER_VALUE',
     'WATCH_ACTIONS',
     'current_decisions',
     'current_watchlist',

@@ -24,6 +24,7 @@ python3 squawk.py --list-services          # the nineteen services
 python3 squawk.py --run compliance --repo /path/to/checkout
 python3 squawk.py --run contraband --repo /path/to/checkout --strict   # in a script: exit 3 if it could not fully look
 python3 squawk.py accept-file --target /path/to/checkout > accept.txt   # files no scanner can parse: fill it in, then --from accept.txt
+python3 squawk.py accept-settings --target /path/to/checkout   # settings that now find less, and what they keep open
 python3 squawk.py sarif > squawk.sarif        # the last run, as SARIF 2.1.0
 
 # an engagement: tag the runs, record what you find by hand, compile it
@@ -509,6 +510,8 @@ each imports only from the ones above it:
 |---|---|
 | `proc` | running other programs: the scanner subprocess, the children Squawk started and how they are stopped (containers too), and the environment each child gets |
 | `git_view` | how a scanner's git reads the scanned repository: through a git directory Squawk writes, without the repository's own config, hooks or attributes |
+| `merges` | the lines a merge itself changed, which `git log` does not print, put where gitleaks can read them |
+| `chart_guard` | the `helm` checkov is given, which fetches nothing and writes nothing in a chart |
 | `core` | constants, logging, the finding model, the small helpers everything uses |
 | `identities` | how a finding is named, and what a finding an older run recorded is named today |
 | `markup` | the HTML building blocks the web UI and the report share: the two escapers, the severity colours, the icons; `static_text` reads the web UI's stylesheet and scripts, which are files in `squawk/static/` |
@@ -518,11 +521,13 @@ each imports only from the ones above it:
 | `ai_cases` | attack cases for an AI app: what a cases file may ask for, the relay that sends each one, and the reading of promptfoo's result |
 | `scanners` | reading each scanner's output: report shapes, coverage extractors, normalizers |
 | `stages` | how each scanner is invoked; the stage and service registries; the safety rails |
-| `evidence` | reading runs back from the evidence root; the remediation timeline (open, resolved, regressed); the per-run digest chain and what verifies it |
+| `settings` | whether two runs of a scanner looked for the same things: its extra arguments, its limits and its rule files |
+| `evidence` | reading runs back from the evidence root; the remediation timeline (open, resolved, regressed, no longer checked); the per-run digest chain and what verifies it |
 | `replays` | whether an API finding a scan did not hit is fixed: its saved request is sent again |
 | `second_look` | a second scan without the settings the target carries, and what only one of the two reported |
 | `decisions` | triage decisions: an append-only ledger of who decided what, when and why, each line hashing the one before it |
 | `acceptances` | files a scanner never reads in full, accepted by a person until a date or until the file changes: a chained record |
+| `narrower` | a scan that looks for less than the ones before it: what it left out stays open, unless a person accepted the change |
 | `analysis` | the differential, correlation, the squawk codes, the run score, the estate row model, the verify verdict |
 | `engine` | running a service and writing its evidence |
 | `feeds` | CISA KEV and EPSS, cached with provenance; per-CVE detail from OSV and NVD; the priority ranking |

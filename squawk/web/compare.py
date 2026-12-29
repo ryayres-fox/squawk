@@ -6,6 +6,7 @@ from squawk.analysis import _run_incomplete, _run_score
 from squawk.core import SEVERITY_ORDER, mask_account
 from squawk.evidence import REPLAYED_SCANNERS, diff_runs, list_runs, load_findings, target_key
 from squawk.markup import E, empty_state, sev_pill
+from squawk.settings import Held, changes_between, narrowed, why_narrowed
 from squawk.web.layout import _fmt_run_time, rescan_form
 from squawk.web.parts import _cmp_section, _detail_block, run_picker
 
@@ -82,11 +83,13 @@ def _coverage_by_tool(man: dict) -> dict:
             for row in man.get("ledger", [])}
 
 
-def _not_seen_rows(tool: str, info: dict, man: dict) -> List[Tuple[str, str]]:
+def _not_seen_rows(tool: str, info: dict, man: dict, was: Held) -> List[Tuple[str, str]]:
     """The findings from before that this run did not see and holds as open, by reason."""
     why = man.get("_not_seen", {}).get(tool, {})
+    before = man.get("_settings", {}).get(tool, {})
     older = ("this run is from before Squawk sent a missing finding's request again"
              if tool in REPLAYED_SCANNERS else
+             why_narrowed(was, before, "") if was and narrowed(was, before, "") else
              "a file in the target can hide findings, and this run is from before Squawk "
              "scanned again without it")
     by_reason: Dict[str, List[str]] = {}
@@ -95,6 +98,48 @@ def _not_seen_rows(tool: str, info: dict, man: dict) -> List[Tuple[str, str]]:
     return [(tool, "%d finding(s) not seen this time, still open (%s): %s"
              % (len(idents), reason, ", ".join(idents)))
             for reason, idents in sorted(by_reason.items())]
+
+
+def _unchecked_rows(tool: str, info: dict) -> List[Tuple[str, str]]:
+    """The findings that are gone from the list and were not fixed."""
+    return [(tool, "%d finding(s) %s: %s" % (len(info[kind]), words, ", ".join(info[kind])))
+            for kind, words in (
+                ("unchecked", "no longer checked, since a change of settings was accepted"),
+                ("renamed", "named by their line in the older run, which kept too little to "
+                            "find them again. What is still there is listed as new"))
+            if info.get(kind)]
+
+
+def _coverage_rows(prior: dict, man: dict) -> List[str]:
+    """A table row for each scanner that examined another number of things than last time,
+    ended otherwise, or ran with other settings."""
+    oc, nc = _coverage_by_tool(prior), _coverage_by_tool(man)
+    cov_rows = ["<tr><td class='mono' style='width:90px'>%s</td><td>%s</td></tr>"
+                % (E(tool), E(words)) for tool, words in changes_between(prior, man)]
+    for tool in sorted(set(oc) | set(nc)):
+        ostat, ocov = oc.get(tool, (None, None))
+        nstat, ncov = nc.get(tool, (None, None))
+        oe = ocov.get("examined") if ocov else None
+        ne = ncov.get("examined") if ncov else None
+        if oe == ne and ostat == nstat:
+            continue
+        unit = (ncov or ocov or {}).get("unit", "targets")
+        if oe is not None and oe > 0 and ne == 0:
+            note = ("<span class='removed'>examined %d %s &rarr; 0 — stopped "
+                    "finding anything to scan</span>" % (oe, E(unit)))
+        elif ne is not None and ne > 0 and oe == 0:
+            note = ("<span class='added'>examined 0 &rarr; %d %s — coverage "
+                    "restored</span>" % (ne, E(unit)))
+        elif oe is not None and ne is not None and oe != ne:
+            cls = "added" if ne > oe else "removed"
+            note = ("<span class='%s'>examined %d &rarr; %d %s</span>"
+                    % (cls, oe, ne, E(unit)))
+        else:
+            note = ("<span class='muted'>%s &rarr; %s</span>"
+                    % (E(str(ostat)), E(str(nstat))))
+        cov_rows.append("<tr><td class='mono' style='width:90px'>%s</td>"
+                        "<td>%s</td></tr>" % (E(tool), note))
+    return cov_rows
 
 
 def view_compare(root: str, run_id: Optional[str]) -> str:
@@ -151,7 +196,8 @@ def view_compare(root: str, run_id: Optional[str]) -> str:
         if info.get("not_read"):
             silent.append((tool, "%d finding(s) from before are in files it did not read "
                                  "in full this time" % len(info["not_read"])))
-        silent += _not_seen_rows(tool, info, man)
+        silent += _not_seen_rows(
+            tool, info, man, prior.get("_settings", {}).get(tool, {})) + _unchecked_rows(tool, info)
         for ident in info["removed"]:
             if (tool, ident) in old_by:
                 remediated.append(old_by[(tool, ident)])
@@ -160,31 +206,7 @@ def view_compare(root: str, run_id: Optional[str]) -> str:
                 added.append(new_by[(tool, ident)])
         persisting += info["unchanged"]
 
-    oc, nc = _coverage_by_tool(prior), _coverage_by_tool(man)
-    cov_rows = []
-    for tool in sorted(set(oc) | set(nc)):
-        ostat, ocov = oc.get(tool, (None, None))
-        nstat, ncov = nc.get(tool, (None, None))
-        oe = ocov.get("examined") if ocov else None
-        ne = ncov.get("examined") if ncov else None
-        if oe == ne and ostat == nstat:
-            continue
-        unit = (ncov or ocov or {}).get("unit", "targets")
-        if oe is not None and oe > 0 and ne == 0:
-            note = ("<span class='removed'>examined %d %s &rarr; 0 — stopped "
-                    "finding anything to scan</span>" % (oe, E(unit)))
-        elif ne is not None and ne > 0 and oe == 0:
-            note = ("<span class='added'>examined 0 &rarr; %d %s — coverage "
-                    "restored</span>" % (ne, E(unit)))
-        elif oe is not None and ne is not None and oe != ne:
-            cls = "added" if ne > oe else "removed"
-            note = ("<span class='%s'>examined %d &rarr; %d %s</span>"
-                    % (cls, oe, ne, E(unit)))
-        else:
-            note = ("<span class='muted'>%s &rarr; %s</span>"
-                    % (E(str(ostat)), E(str(nstat))))
-        cov_rows.append("<tr><td class='mono' style='width:90px'>%s</td>"
-                        "<td>%s</td></tr>" % (E(tool), note))
+    cov_rows = _coverage_rows(prior, man)
 
     def rows(xs):
         ordered = sorted(xs, key=lambda f: (SEVERITY_ORDER.index(f["severity"]),
@@ -227,8 +249,8 @@ def view_compare(root: str, run_id: Optional[str]) -> str:
         sections.append(
             "<div class='card'><h3>Coverage changes</h3>"
             "<p class='muted' style='font-size:.82rem'>What each scanner "
-            "examined, previous run &rarr; this run. A drop to zero is a new "
-            "gap, not a clean result.</p><table><tbody>%s</tbody></table></div>"
+            "examined, previous run &rarr; this run, and what it was run with. A drop "
+            "to zero is a new gap, not a clean result.</p><table><tbody>%s</tbody></table></div>"
             % "".join(cov_rows))
     if silent:
         srows = "".join("<tr><td class='mono' style='width:90px'>%s</td>"

@@ -4,6 +4,7 @@ taken from the real ones, 2026-12-25; `TestTheRealScanners` runs those again
 where they are installed."""
 
 import errno
+import hashlib
 import json
 import os
 import shutil
@@ -29,6 +30,8 @@ def two(root):
     return old, new
 
 
+#: The finding of BANDIT_HIT: its rule, its file and the text of its line, "x = 1".
+X_PY = "B602:x.py:" + hashlib.sha256(b"x = 1").hexdigest()[:12]
 BANDIT_HIT = {"test_id": "B602", "filename": "{t}/x.py", "line_number": 1, "code": "x",
               "issue_severity": "HIGH", "issue_text": "shell", "test_name": "s"}
 BANDIT = json.dumps({"results": [BANDIT_HIT], "errors": [],
@@ -116,7 +119,7 @@ class TestAFileTheScannerDidNotReadInFull:
         old, new = two(scan.root)
         assert squawk.diff_runs(old, new)["bandit"] == {
             "silent": False, "added": [], "removed": [], "unchanged": 0,
-            "not_read": ["B602:x.py:1"]}
+            "not_read": [X_PY]}
         assert {h["status"] for h in squawk.remediation_timeline(scan.root, new).values()} == {
             "open"}
 
@@ -135,7 +138,7 @@ class TestAFileTheScannerDidNotReadInFull:
         new, state = run("z.py", "new.py", broken=("x.py",))
         assert state == {"x.py": "open", "y.py": "resolved", "z.py": "open", "new.py": "open"}
         got = squawk.diff_runs(two(scan.root)[0], new)["bandit"]
-        assert (got["removed"], got["not_read"]) == (["B602:y.py:1"], ["B602:x.py:1"])
+        assert (got["removed"], got["not_read"]) == (["B602:y.py:line1"], [X_PY])
         assert "1 in files not read" in web.view_history(scan.root)
         assert "1 finding(s) from before are in files it did not read in full" in (
             web.view_compare(scan.root, new["run_id"]))
