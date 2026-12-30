@@ -299,7 +299,8 @@ def make(tmp_path, monkeypatch, app):
                         lambda scope: "20260101T0000%02dZ" % next(numbers))
     bins = tmp_path / "bin"
     bins.mkdir()
-    for name in ("zap-baseline.py", "zap-full-scan.py"):
+    # The stage starts only where there is a docker, and a machine that runs tests may have none.
+    for name in ("docker", "zap-baseline.py", "zap-full-scan.py"):
         (bins / name).write_text("#!/bin/sh\n")
         (bins / name).chmod(0o755)
     monkeypatch.setenv("PATH", "%s%s%s" % (bins, os.pathsep, os.environ["PATH"]))
