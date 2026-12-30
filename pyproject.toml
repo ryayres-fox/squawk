@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "squawk"
-version = "0.20.0"
+version = "0.21.0"
 description = "A local, single-user, read-only orchestrator for open-source security scanners: evidence-first, loopback-only."
 requires-python = ">=3.9"
 license = {text = "Apache-2.0"}
@@ -27,5 +27,6 @@ python_version = "3.9"
 files = ["squawk"]
 ignore_missing_imports = true
 warn_unused_ignores = true
-# Zero errors at the pinned version is the gate. Strictness beyond the default
-# (check_untyped_defs, disallow_untyped_defs) is a later plan, once this holds.
+# A function without types is read too: its body can be wrong all the same.
+check_untyped_defs = true
+# Zero errors at the pinned version is the gate. `disallow_untyped_defs` is a later plan.

@@ -145,9 +145,8 @@ def view_overview(root: str, engagement: Optional[str] = None) -> str:
     # 12-week activity strip
     weeks_present = {iso_week(m["run_id"]) for m in runs}
     strip = []
-    now = time.gmtime()
     for i in range(11, -1, -1):
-        wt = time.gmtime(time.mktime(now) - i * 7 * 86400)
+        wt = time.gmtime(time.time() - i * 7 * 86400)
         wk = "%s-W%s" % (time.strftime("%G", wt), time.strftime("%V", wt))
         strip.append("<span class='week %s' title='%s'></span>"
                      % ("has" if wk in weeks_present else "none", wk))
@@ -223,10 +222,10 @@ def view_overview(root: str, engagement: Optional[str] = None) -> str:
                 continue
             tot = {s: sum(m.get("severities", {}).get(s, 0) for m in members)
                    for s in SEVERITY_ORDER}
-            pills = (" ".join(sev_pill(s, tot[s]) for s in SEVERITY_ORDER if tot[s])
-                     or "<span class='muted'>clean</span>")
+            pills = " ".join(sev_pill(s, tot[s]) for s in SEVERITY_ORDER if tot[s])
             if any(_run_incomplete(m) for m in members):
-                pills += " " + gap_pill
+                pills = (pills + " " + gap_pill).strip()
+            pills = pills or "<span class='muted'>clean</span>"
             newest = max(members, key=lambda m: m["run_id"])
             ago, stale = rel_time(newest["run_id"])
             # A mapping-defined engagement can be unmapped from here; one defined

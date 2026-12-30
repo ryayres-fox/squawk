@@ -6,7 +6,18 @@ import hmac
 import json
 import os
 import re
-from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+)
 from urllib.parse import urljoin, urlparse
 
 from squawk.core import (
@@ -158,17 +169,25 @@ def _semgrep_snippet(err: dict) -> bool:
             or os.path.basename(str(err.get("path") or "")).startswith("semgrep-core"))
 
 
-def _cov_semgrep(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
-    """The files semgrep scanned, those it did not read in full, and how many it left
-    out. It lists what it left out only when run with `--verbose`."""
+def _cov_semgrep(raw: str, stdout: str = "", stderr: str = "", target: str = "") -> Coverage:
+    """The files semgrep scanned, those it did not read in full, and what it left out. It
+    lists what it left out only when run with `--verbose`: a file or a whole folder, by its
+    path. Git's own folder is on that list, and holds no source."""
     d = _report(raw, dict)
     paths = d.get("paths") if isinstance(d.get("paths"), dict) else {}
     scanned = paths.get("scanned")
     n = len(scanned) if isinstance(scanned, list) else None
-    why = [str(s.get("reason") or "") for s in _rows(paths.get("skipped"))]
-    why = [w for w in why if not w.startswith("analysis_failed")]
-    left = ["%d %s" % (why.count(code), words) for code, words in _SEMGREP_LEFT_OUT
-            if code in why]
+    skipped = [(str(s.get("reason") or ""), str(s.get("path") or ""))
+               for s in _rows(paths.get("skipped"))]
+    skipped = [(why, path) for why, path in skipped if not why.startswith("analysis_failed")
+               and os.path.basename(path) != ".git"]
+    left = []
+    for code, words in _SEMGREP_LEFT_OUT:
+        names = sorted(_rel(path, target) if target and os.path.isabs(path) else path
+                       for why, path in skipped if why == code)
+        if names:
+            left.append("%d %s (%s%s)" % (len(names), words, ", ".join(names[:3]),
+                                          ", …" if len(names) > 3 else ""))
     errors = _rows(d.get("errors"))
     real = [e for e in errors if not _semgrep_snippet(e)]
     notes = ["empty ruleset or nothing matched"] if n == 0 else []
@@ -176,7 +195,7 @@ def _cov_semgrep(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
         notes.append("semgrep left out %s" % " and ".join(left))
     if len(errors) > len(real):
         notes.append("%d snippet(s) inside files not parsed" % (len(errors) - len(real)))
-    return Coverage(n, "files", len(why), len(real), " · ".join(notes),
+    return Coverage(n, "files", len(skipped), len(real), " · ".join(notes),
                     unparsed=_named(e.get("path") for e in real))
 
 
@@ -261,6 +280,8 @@ _TRIVY_UNPARSED = (
     re.compile(r'\tERROR\t.*?\bfile_path="([^"]+)"'),            # config
     re.compile(r'\bWalk error\tfile_path="([^"]+)"'),            # fs, image
     re.compile(r'\bAnalysis error\terr="(?:failed to parse )?([^":]+)'))  # image
+#: How it logs a chart it could not render, by the chart's folder.
+_TRIVY_NO_CHART = re.compile(r'\tWARN\t.*?\bSkipping chart\tfile_path="([^"]+)"')
 
 
 def trivy_log(err: str) -> str:
@@ -289,8 +310,11 @@ STDERR_KEEPS: Dict[str, Callable[[str], str]] = {"trivy": trivy_log}
 
 def _cov_trivy(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     cov = _trivy_targets(raw)
-    unparsed = _named(m for line in (stderr or "").splitlines()
-                      for pattern in _TRIVY_UNPARSED for m in pattern.findall(line))
+    lines = (stderr or "").splitlines()
+    unparsed = _named([m for line in lines for pattern in _TRIVY_UNPARSED
+                       for m in pattern.findall(line)]
+                      + [os.path.normpath(os.path.join(chart, "Chart.yaml"))
+                         for line in lines for chart in _TRIVY_NO_CHART.findall(line)])
     return cov._replace(errors=len(unparsed), unparsed=unparsed)
 
 
@@ -556,6 +580,15 @@ def _cov_nuclei(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
                     floor=bool(gone))
 
 
+def _zap_host(site: dict) -> str:
+    return (as_text(site.get("@host")) or urlparse(as_text(site.get("@name"))).hostname
+            or "").lower()
+
+
+def _host_of(target: str) -> str:
+    return (urlparse(target if "://" in target else "http://" + target).hostname or "").lower()
+
+
 def _zap_offsite(data: dict, target: str) -> str:
     """The hosts outside the target that ZAP's report has traffic for, as one
     sentence, or "" when there are none or the target has no host.
@@ -566,8 +599,7 @@ def _zap_offsite(data: dict, target: str) -> str:
     run's summary gave no sign that the crawl
     had sent traffic anywhere else. ZAP names each in `site`, and counts its
     endpoints in `insights`; every one is listed, none dropped."""
-    here = (urlparse(target if "://" in target else "http://" + target).hostname
-            or "").lower()
+    here = _host_of(target)
     if not here:
         return ""
     endpoints = {as_text(row.get("site")): as_text(row.get("statistic"))
@@ -579,7 +611,7 @@ def _zap_offsite(data: dict, target: str) -> str:
     named = set()
     for site in _rows(data.get("site")):
         name = as_text(site.get("@name"))
-        host = (as_text(site.get("@host")) or urlparse(name).hostname or "").lower()
+        host = _zap_host(site)
         if host and host != here and name not in named:
             named.add(name)
             n = endpoints.get(name)
@@ -615,7 +647,7 @@ def _cov_zap(raw: str, stdout: str = "", stderr: str = "",
     traffic for (`_zap_offsite`)."""
     data = _report(raw, dict)
     failed = _zap_failed(data)
-    cov = _zap_reached(data, stdout, _zap_offsite(data, target))
+    cov = _zap_reached(data, stdout, _zap_offsite(data, target), _host_of(target))
     if failed < _ZAP_FAILED_LIMIT:
         return cov
     return cov._replace(floor=True, note=_also(
@@ -639,11 +671,14 @@ def _zap_failed(data: dict) -> int:
     return 0
 
 
-def _zap_reached(data: dict, stdout: str, off: str) -> Coverage:
-    """The URLs a ZAP run reached, by the two sources `_cov_zap` names."""
+def _zap_reached(data: dict, stdout: str, off: str, here: str) -> Coverage:
+    """The URLs a ZAP run reached, by the two sources `_cov_zap` names. An alert on another
+    host than `here`, the target's, is not counted."""
     urls = set()
     alerts = 0
     for site in _rows(data.get("site")):
+        if here and _zap_host(site) not in ("", here):
+            continue
         for alert in _rows(site.get("alerts")):
             alerts += 1
             for inst in _rows(alert.get("instances")):
@@ -1601,9 +1636,17 @@ def _checkov_blocks(raw: str) -> List[dict]:
     return []
 
 
-# Coverage readers that also need the run's target: ZAP's, to name the hosts
+def checkov_files(raw: str) -> Set[str]:
+    """The files checkov's report has a check of, by their path in the target."""
+    return {str(r.get("file_path") or "").lstrip("/") for block in _checkov_blocks(raw)
+            for kind in ("passed_checks", "failed_checks", "skipped_checks")
+            for r in _rows(_obj(block.get("results")).get(kind))}
+
+
+# Coverage readers that also need the run's target: semgrep's, to name what it left out by
+# its path in it, and ZAP's, to name the hosts
 # outside it that the crawl reached.
-TARGET_COVERAGE = frozenset({"zap"})
+TARGET_COVERAGE = frozenset({"semgrep", "zap"})
 
 
 def stage_coverage(tool: str, raw: str, stdout: str = "",
@@ -3133,6 +3176,7 @@ __all__ = [
     'ZAP_EVIDENCE_KEPT',
     'IgnoreComment',
     'Reader',
+    'checkov_files',
     'evidence_for',
     'function_count',
     'image_name',

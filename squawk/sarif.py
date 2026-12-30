@@ -31,6 +31,7 @@ __all__ = [
     'SARIF_SCHEMA',
     'SARIF_VERSION',
     'sarif_document',
+    'why_no_scan',
 ]
 
 SARIF_VERSION = "2.1.0"
@@ -205,6 +206,31 @@ def _correlation_results(corrs: List[Dict[str, Any]],
     return out
 
 
+def why_no_scan(man: Dict[str, Any]) -> str:
+    """Why a run is no finished scan at all, or "". One whose stages have gaps is: each stage
+    says so itself."""
+    if man.get("aborted"):
+        return "it was stopped (%s)" % (man.get("aborted_reason") or "it never finished")
+    if not [row for row in man.get("ledger") or [] if row.get("tool") != "correlation"]:
+        return "no stage of it is on record"
+    return ""
+
+
+def _stopped_run(man: Dict[str, Any], why: str) -> Dict[str, Any]:
+    """The run of `squawk` itself, for a scan that was stopped. A document with no runs, or
+    with only the stages that had finished, reads as a clean scan."""
+    return {
+        "tool": {"driver": _driver("squawk", [])},
+        "invocations": [{
+            "executionSuccessful": False,
+            "properties": {"squawkStatus": "aborted" if man.get("aborted") else "empty"},
+            "toolExecutionNotifications": [{"level": "error", "message": {
+                "text": redact_identifiers("This run is not a finished scan: %s." % why)}}]}],
+        "results": [],
+        "automationDetails": {"id": "%s/squawk" % (man.get("run_id") or "")},
+    }
+
+
 def _scanner_runs(man: Dict[str, Any],
                   findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     by_tool: Dict[str, List[Dict[str, Any]]] = {}
@@ -242,7 +268,7 @@ def _scanner_runs(man: Dict[str, Any],
         index = {r["id"]: i for i, r in enumerate(rules)}
         runs.append({
             "tool": {"driver": _driver(tool, rules)},
-            "invocations": [{"executionSuccessful": True,
+            "invocations": [{"executionSuccessful": not man.get("aborted"),
                              "properties": {"squawkStatus": "unledgered"}}],
             "results": [_result_for(
                 f, index.get((f.get("detail") or {}).get("rule")
@@ -258,6 +284,9 @@ def sarif_document(man: Dict[str, Any],
     """One run as a SARIF 2.1.0 document."""
     findings = list(findings or [])
     runs = _scanner_runs(man, findings)
+    stopped = why_no_scan(man)
+    if stopped:
+        runs.insert(0, _stopped_run(man, stopped))
 
     corrs = man.get("correlations") or []
     if corrs:

@@ -127,6 +127,9 @@ REPLAYED_SCANNERS = frozenset({"schemathesis"})
 #: Squawk's own probes that log in. Each says which findings it could have made
 #: again (`replays.keep_unjudged`).
 JUDGING_PROBES = frozenset({"authz", "webauth"})
+#: Scanners that list a sample. A finding one of them does not list is not fixed until its
+#: page was asked for again (`asked`).
+ASKING_SCANNERS = frozenset({"zap"})
 #: These say for each missing finding whether it was fixed, whatever they were run with.
 DECIDE_ALONE = REPLAYED_SCANNERS | JUDGING_PROBES
 
@@ -134,8 +137,9 @@ DECIDE_ALONE = REPLAYED_SCANNERS | JUDGING_PROBES
 def _tested_again(rows: Iterable[dict]) -> Tuple[FrozenSet[str], Dict[str, Dict[str, str]]]:
     """From a run's ledger: the scanners in it whose missing findings were not tested
     again, and {scanner: {identity: why}} for the findings it holds that it did not see.
-    Untested are, in runs from before 0.19.0, the API scanner, the probes that log in, and
-    one that obeyed a file in the target and was not asked again without it (`second_look`)."""
+    Untested are, in runs from before 0.21.0, ZAP, and in runs from before 0.19.0, the API
+    scanner, the probes that log in, and one that obeyed a file in the target and was not
+    asked again without it (`second_look`)."""
     untested: Set[str] = set()
     not_seen: Dict[str, Dict[str, str]] = {}
     for row in rows:
@@ -144,6 +148,8 @@ def _tested_again(rows: Iterable[dict]) -> Tuple[FrozenSet[str], Dict[str, Dict[
             tested = ran.get("replays")
         elif row["tool"] in JUDGING_PROBES:
             tested = ran.get("judged")
+        elif row["tool"] in ASKING_SCANNERS:
+            tested = ran.get("asked_again")
         else:
             tested = ran.get("second_look", None if ran.get("tree_config") else {})
         if not isinstance(tested, dict):
@@ -1618,6 +1624,7 @@ def record_aborted_runs(root: str, reason: str,
 
 
 __all__ = [
+    'ASKING_SCANNERS',
     'DECIDE_ALONE',
     'DIGEST_FILE',
     'DROPPED_FILE',

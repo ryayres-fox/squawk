@@ -255,7 +255,8 @@ class TestWhatSemgrepLeavesOut:
             {"path": "x.py", "reason": "analysis_failed_parser_or_internal_error"}]})
         result = scan(tree, {"semgrep": (json.dumps(report), "")})["results"][0]
         assert result.status == "ok"
-        assert ("semgrep left out 1 over its size limit and 2 on its own ignore list (3 skipped)"
+        assert ("semgrep left out 1 over its size limit (big.py) and 2 on its own ignore list "
+                "(tests/a.py, tests/b.py) (3 skipped)"
                 in result.detail)
 
     @pytest.mark.parametrize("stage, wants, never", [

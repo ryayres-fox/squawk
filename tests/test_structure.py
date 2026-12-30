@@ -21,9 +21,11 @@ class TestPackageShape:
     acyclic and matches the README, every module re-exports all it defines, and
     the version is stated once."""
 
-    ORDER = ("proc", "git_view", "merges", "chart_guard", "core", "identities", "markup",
+    ORDER = ("proc", "git_view", "merges", "chart_guard", "logins", "core",
+             "identities", "markup",
              "relay", "api_guard", "probes", "ai_cases",
-             "scanners", "stages", "settings", "evidence", "replays", "second_look",
+             "scanners", "manifests", "zap_hook", "stages", "settings", "evidence",
+             "replays", "asked", "second_look",
              "decisions", "acceptances", "narrower", "analysis", "engine", "feeds",
              "installer", "baselines", "engagements", "checklist",
              "retention", "report", "runtime", "sarif",
@@ -873,7 +875,7 @@ class TestFunctionLength:
         "analysis.iam_findings": 104,
         "analysis.inventory_summary": 81,
         "analysis.role_findings": 109,
-        "analysis.squawk_check": 107,
+        "analysis.squawk_check": 81,
         "analysis.storage_findings": 144,
         "cli.build_parser": 153,
         "cli.cmd_disposition": 81,

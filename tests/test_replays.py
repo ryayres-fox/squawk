@@ -68,7 +68,10 @@ def replay():
     names = ([os.path.join(what, f) for f in sorted(os.listdir(what)) if f != "manifest.json"]
              if os.path.isdir(what) else [what])
     print("Replaying %%d case from\\n%%s\\n" %% (len(names), what))
-    login = {"Authorization": args[args.index("-H") + 1].split(": ")[1]} if "-H" in args else {}
+    login = {}
+    if "--auth-wfc" in args:
+        [who] = json.load(open(args[args.index("--auth-wfc") + 1]))["auth"]
+        login = {h["name"]: h["value"] for h in who["fixedHeaders"]}
     for name in names:
         try:
             doc = json.load(open(name))
@@ -249,9 +252,13 @@ class TestAMissingFinding:
         api.scan(A)
         api.edit(lambda doc: doc["sequence"][0]["headers"].update(Authorization="[Filtered]"))
         api.broken = {}
+        login = os.path.join(api.root, "login.json")
+        with open(login, "w") as fh:
+            json.dump({"auth": [{"name": "a", "fixedHeaders": [
+                {"name": "Authorization", "value": "k"}]}]}, fh)
         with open(os.path.join(api.root, "squawk.toml"), "w") as fh:
             fh.write('[scanners.schemathesis]\n'
-                     'extra_args = ["-H", "Authorization: k", "-n", "9"]\n')
+                     'extra_args = ["--auth-wfc", "%s", "-n", "9"]\n' % login)
         api.scan()
         assert api.said["fixed"] == [named(A)]
         assert [h.get("Authorization") for _m, p, h, _b in api.live.got if p == "/a"] == ["k"]
@@ -288,6 +295,17 @@ class TestAMissingFinding:
         monkeypatch.setattr(replays, "ALL_REPLAYS", 0)
         api.scan()
         assert api.said["not_seen"] == {named(A): replays.NO_TIME} and api.sent("/a") == 0
+
+    def test_is_never_sent_to_another_program_on_this_machine(self, tmp_path):
+        """One port of 127.0.0.1 is the target. The next one can be anything."""
+        ctx = squawk.core.RunContext("http://127.0.0.1:3000", "url", str(tmp_path), "")
+        for port, elsewhere in ((3000, False), (3001, True)):
+            (tmp_path / "a.json").write_text(json.dumps(
+                {"sequence": [{"url": "http://127.0.0.1:%d/a" % port}]}))
+            (tmp_path / replays._MANIFEST).write_text(json.dumps(
+                {"schema_location": "http://127.0.0.1:3000/openapi.json"}))
+            sender = replays._Sender(ctx, str(tmp_path), [])
+            assert sender.aims_elsewhere(str(tmp_path / "a.json")) is elsewhere
 
     def test_is_never_sent_to_another_host(self, api, elsewhere):
         for change in (lambda d: d["sequence"][0].update(url=elsewhere.url + "/a"),
@@ -351,6 +369,15 @@ class TestWhatTheApiAnswered:
 
     def test_one_answer_of_three_is_enough(self, tmp_path):
         assert "HTTP 503" in self._why(tmp_path, [(B, 200), (B, 503), (B, 200)], {})
+
+    @pytest.mark.parametrize("was,now,said", [
+        (200, 500, "HTTP 500 where it answered HTTP 200"), (200, 400, "HTTP 400 where"),
+        (201, 200, ""), (500, 400, ""), (500, 501, ""), (400, 500, "")])
+    def test_an_error_where_there_was_an_answer(self, tmp_path, was, now, said):
+        """A wrong body was found in a 200. An API that crashes before it makes a body has
+        nothing to look at, and `replay` calls that a pass (4.36.3, 2026-12-29)."""
+        why = self._why(tmp_path, [(B, now)], {"response": {"status_code": was}})
+        assert (said in why) if said else why == ""
 
     def test_another_operations_answer_is_not_this_ones(self, tmp_path):
         assert self._why(tmp_path, [(A, 429), (B, 200)], {}) == ""
@@ -728,8 +755,8 @@ class TestWhyAReplayCouldNotTell:
         assert replays._reason(0, "x") == "Schemathesis could not read it"
 
     def test_only_login_options_are_passed_on(self):
-        assert replays._login_args(["-n", "5", "-a", "u:p", "--auth-wfc=f", "--phases", "x"]) == [
-            "-a", "u:p", "--auth-wfc=f"]
+        assert replays._login_args(["-n", "5", "--auth-wfc-user", "u", "--auth-wfc=f",
+                                     "--phases", "x"]) == ["--auth-wfc-user", "u", "--auth-wfc=f"]
 
 
 REAL = shutil.which("schemathesis")
@@ -775,6 +802,23 @@ class TestTheRealScanner:
         assert got == want, why
         assert ("not authenticated" in why) == (status == 401)
         assert ("answered HTTP %d" % status in why) == (status in (429, 302, 404))
+
+    def test_the_login_in_a_file_is_sent_and_is_not_on_the_command_line(
+            self, saved, tmp_path, monkeypatch):
+        """The way the refusal of a login in a profile points to."""
+        live, state, raw, path = saved
+        state["status"] = 200
+        login = tmp_path / "login.json"
+        login.write_text(json.dumps({"auth": [{"name": "a", "fixedHeaders": [
+            {"name": "Authorization", "value": "Bearer from-the-file"}]}]}))
+        ran, real = [], replays.run_cmd
+        monkeypatch.setattr(replays, "run_cmd", lambda cmd, *a: ran.append(cmd) or real(cmd, *a))
+        live.got.clear()
+        ctx = squawk.RunContext(live.url, "url", raw, live.url)
+        assert replays._Sender(ctx, raw, ["--auth-wfc", str(login)]).one(path) == ("passed", "")
+        assert {h.get("Authorization") for _m, p, h, _b in live.got if p.startswith("/a/")} == {
+            "Bearer from-the-file"}
+        assert ran and "from-the-file" not in str(ran)
 
     def test_a_file_it_cannot_read_is_not_a_pass(self, saved, tmp_path, monkeypatch):
         live, state, raw, path = saved

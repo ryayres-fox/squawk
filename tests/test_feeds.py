@@ -3,7 +3,9 @@ cache and the watchlist.
 """
 
 import argparse
+import gzip
 import hashlib
+import http.client
 import json
 import os
 import sys
@@ -20,6 +22,7 @@ from support import (
     _get,
     _serve,
     _write_feeds,
+    _write_run,
     patch_web,
 )
 
@@ -56,6 +59,100 @@ class TestExploitabilityFeeds:
         feeds = squawk.load_feeds(str(tmp_path))
         assert feeds["present"] is True
         assert all(a == 0 for _n, a, _d in squawk.feed_ages(str(tmp_path)))
+
+    def _refresh(self, monkeypatch, root, **answers):
+        """`update_feeds` with these answers. A feed that has none does not answer."""
+        blobs = {"kev": json.dumps({"vulnerabilities": [{"cveID": "CVE-2026-1"}]}).encode(),
+                 "epss": gzip.compress(b"cve,epss,percentile\nCVE-2026-1,0.5,0.9\n")}
+        monkeypatch.setattr(squawk.feeds, "_fetch_feed", lambda url, **_k: (
+            (blobs[n], "") if (n := "epss" if "epss" in url else "kev") in answers
+            else (None, "no network")))
+        return squawk.feeds.update_feeds(root)
+
+    def test_a_refresh_that_failed_leaves_the_feeds_as_old_as_they_are(self, tmp_path,
+                                                                       monkeypatch):
+        root = str(tmp_path)
+        old = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(time.time() - 60 * 86400))
+        _write_feeds(root, kev=[("CVE-2024-0001", "2024-05-01", "Known")],
+                     epss=[("CVE-2024-0001", "0.9", "0.9")], stamp=old)
+        ok, _lines = self._refresh(monkeypatch, root)
+        assert not ok and [a for _n, a, _d in squawk.feed_ages(root)] == [60, 60]
+        rows = {r["source"]: r for r in squawk.feeds.intel_provenance(root)}
+        assert rows["CISA KEV"]["entries"] == 1, "the record of the good file is kept"
+        ok, _lines = self._refresh(monkeypatch, root, epss=True)
+        assert not ok and dict((n, a) for n, a, _d in squawk.feed_ages(root)) == {
+            "kev": 60, "epss": 0}
+        assert squawk.load_feeds(root)["fetched_at"] == old, "an older Squawk reads this one"
+        ok, _lines = self._refresh(monkeypatch, root, kev=True, epss=True)
+        assert ok and [a for _n, a, _d in squawk.feed_ages(root)] == [0, 0]
+        assert not [f for f in os.listdir(os.path.join(root, "feeds")) if "tmp" in f]
+
+    def test_a_record_with_one_time_for_both_feeds(self, tmp_path, monkeypatch):
+        """As 0.20.0 wrote it. One feed is fetched, and the other stays as old as it was."""
+        root = str(tmp_path)
+        old = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(time.time() - 60 * 86400))
+        _write_feeds(root, kev=[("CVE-2024-0001", "2024-05-01", "Known")],
+                     epss=[("CVE-2024-0001", "0.9", "0.9")], stamp=old)
+        with open(os.path.join(root, "feeds", "feeds.json"), "w", encoding="utf-8") as fh:
+            json.dump({"fetched_at": old, "kev": {"entries": 1}, "epss": {"entries": 1}}, fh)
+        self._refresh(monkeypatch, root, kev=True)
+        assert [a for _n, a, _d in squawk.feed_ages(root)] == [0, 60]
+
+    @pytest.mark.parametrize("blocked,words", [
+        ("kev.json", "kev   cannot be written"), ("feeds.json", "cannot write feeds.json")])
+    def test_a_file_that_cannot_be_written_is_a_gap(self, tmp_path, monkeypatch, blocked, words):
+        (tmp_path / "feeds" / blocked / "x").mkdir(parents=True)
+        ok, lines = self._refresh(monkeypatch, str(tmp_path), kev=True, epss=True)
+        assert not ok and words in "\n".join(lines)
+
+    @pytest.mark.parametrize("zone", ["UTC", "Pacific/Kiritimati", "Pacific/Honolulu"])
+    def test_what_is_recent_does_not_depend_on_the_time_zone(self, monkeypatch, zone):
+        monkeypatch.setenv("TZ", zone)
+        time.tzset()
+        try:
+            feeds = {"kev": {"CVE-1": {"added": "2026-01-01"}, "CVE-2": {"added": "2026-01-02"}}}
+            noon = 1769860800.0                 # 2026-01-31 12:00 UTC
+            assert [e["cve"] for e in squawk.kev_recent(feeds, 30, noon)] == ["CVE-2"]
+        finally:
+            monkeypatch.undo()
+            time.tzset()
+
+    def test_the_time_of_a_failed_refresh_before_this_is_not_believed(self, tmp_path):
+        """It wrote today's time and dropped the record of the files it kept."""
+        root = str(tmp_path)
+        _write_feeds(root, kev=[("CVE-2024-0001", "2024-05-01", "Known")],
+                     epss=[("CVE-2024-0001", "0.9", "0.9")])
+        with open(os.path.join(root, "feeds", "feeds.json"), "w", encoding="utf-8") as fh:
+            json.dump({"fetched_at": time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())}, fh)
+        assert [a for _n, a, _d in squawk.feed_ages(root)] == [None, None]
+        _write_run(root, "20260101T000000Z-repo", [_f("trivy", "CVE-2024-0001:p", "high")])
+        shown = squawk.web.priority.view_priority(root, None)
+        assert "fetched at a time not on record" in shown and "STALE" in shown
+
+    def test_a_download_cut_partway_is_a_failure_and_no_crash(self, monkeypatch):
+        class Cut:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def read(self):
+                raise http.client.IncompleteRead(b"x", 100)
+        monkeypatch.setattr(squawk.feeds.urllib.request, "urlopen", lambda *_a, **_k: Cut())
+        blob, why = squawk.feeds._fetch_feed("https://feed.example/x")
+        assert blob is None and "IncompleteRead" in why
+
+    @pytest.mark.parametrize("zone", ["UTC", "Pacific/Kiritimati", "Pacific/Honolulu"])
+    def test_an_age_does_not_depend_on_the_time_zone(self, monkeypatch, zone):
+        monkeypatch.setenv("TZ", zone)
+        time.tzset()
+        try:
+            at = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(time.time() - 7.5 * 86400))
+            assert squawk.feeds._days_since(at) == 7
+        finally:
+            monkeypatch.undo()
+            time.tzset()
 
     def test_cve_of_reads_the_identity_head_only(self):
         assert squawk.cve_of(_f("trivy", "cve-2024-1234:pkg:1.0", "high")) == "CVE-2024-1234"
@@ -379,6 +476,30 @@ class TestThreatIntel:
         ok, lines = squawk.fetch_intel(root, ["CVE-1"], sleep=lambda _s: None)
         assert len(calls) == first, "a cached CVE was fetched again"
         assert ok and any("already cached" in ln for ln in lines)
+
+    @pytest.mark.parametrize("silent,error,again", [
+        ("nist", "HTTP Error 503: x", True), ("osv", "timed out", True),
+        ("nist", "HTTP Error 404: Not Found", False)])
+    def test_a_source_that_did_not_answer_is_asked_again(self, tmp_path, monkeypatch, silent,
+                                                         error, again):
+        """One 503 was kept as this CVE's detail for good. A 404 is an answer."""
+        root, calls = str(tmp_path / "ev"), []
+        os.makedirs(root)
+
+        def fake_fetch(url, timeout=90, headers=None):
+            calls.append(url)
+            return (None, error) if silent in url else (b'{"id": "CVE-1"}', "")
+        monkeypatch.setattr(squawk.feeds, "_fetch_feed", fake_fetch)
+        _ok, lines = squawk.fetch_intel(root, ["CVE-1"], sleep=lambda _s: None)
+        assert lines[-1].startswith("  gap  ") and "did not answer for 1" in lines[-1]
+        squawk.fetch_intel(root, ["CVE-1"], sleep=lambda _s: None)
+        assert (len(calls) == 4) is again
+
+    def test_the_other_names_of_a_cve_are_read(self):
+        """OSV sends them as text."""
+        assert squawk.feeds._parse_osv({"id": "CVE-1", "aliases": ["GHSA-x", 4, None]})[
+            "aliases"] == ["CVE-1", "GHSA-x"]
+        assert squawk.feeds._parse_osv({"aliases": "GHSA-x"})["aliases"] == []
 
     def test_the_route_and_the_nav_exist(self, tmp_path):
         root = str(tmp_path / "ev")

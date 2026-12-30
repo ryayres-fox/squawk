@@ -2057,6 +2057,66 @@ def _recording(trails: List[dict], timeout: int) -> Tuple[List[dict], List[str]]
     return on, unread
 
 
+def _records(selectors: dict) -> str:
+    """What a trail with these event selectors records of the calls that manage the account:
+    "all", "writes", "reads" or "" for none of them. A trail has one of the two kinds of
+    selector, and an event is recorded when any one matches it
+    (`API_EventSelector` and `API_AdvancedFieldSelector`, read 2026-12-29)."""
+    kinds = set()
+    for basic in _rows(selectors.get("EventSelectors")):
+        if basic.get("IncludeManagementEvents", True):
+            kinds.add({"ReadOnly": "reads", "WriteOnly": "writes"}.get(
+                str(basic.get("ReadWriteType") or "All"), "all"))
+    for advanced in _rows(selectors.get("AdvancedEventSelectors")):
+        fields = {str(f.get("Field")): f.get("Equals") or []
+                  for f in _rows(advanced.get("FieldSelectors"))}
+        if "Management" in fields.get("eventCategory", []):
+            only = "/".join(sorted(set(map(str, fields.get("readOnly", [])))))
+            kinds.add({"true": "reads", "false": "writes"}.get(only, "all"))
+    if "all" in kinds or kinds == {"reads", "writes"}:
+        return "all"
+    return kinds.pop() if kinds else ""
+
+
+def _recorded(trails: List[dict], timeout: int) -> Tuple[Dict[str, int], str]:
+    """({what is recorded: by how many of these trails}, why one could not be asked)."""
+    counts: Dict[str, int] = {}
+    unread = ""
+    for trail in trails:
+        argv = ["cloudtrail", "get-event-selectors",
+                "--trail-name", str(trail.get("TrailARN") or trail.get("Name") or "")]
+        if trail.get("HomeRegion"):
+            argv += ["--region", str(trail["HomeRegion"])]
+        said, why = _aws_json(argv, timeout)
+        if said is None or not ("EventSelectors" in said or "AdvancedEventSelectors" in said):
+            unread = unread or why or "the answer did not say"
+            continue
+        what = _records(said)
+        counts[what] = counts.get(what, 0) + 1
+    return counts, unread
+
+
+def _multi_region(recording: List[dict], stopped: int, timeout: int) -> dict:
+    """The state of an account with multi-region trails that are recording. It is on when
+    one of them records the calls that change the account."""
+    counts, unread = _recorded(recording, timeout)
+    writes = counts.get("all", 0) + counts.get("writes", 0)
+    validated = [t for t in recording if t.get("LogFileValidationEnabled")]
+    said = "%d multi-region trail(s) recording, %d with log file validation%s" % (
+        len(recording), len(validated), ", %d not" % stopped if stopped else "")
+    if writes:
+        return {"state": ON, "detail": said + (
+            "" if counts.get("all") else " — writes only, so who read what is not recorded")}
+    if unread:
+        return {"state": UNKNOWN, "detail": "%s, and what they record could not be read: %s"
+                                            % (said, unread)}
+    if counts.get("reads"):
+        return {"state": PARTIAL, "detail": said + " — reads only, so a change to the account "
+                                                   "is not recorded"}
+    return {"state": OFF, "detail": said + " — of data events alone, so the API calls that "
+                                           "manage the account are not recorded"}
+
+
 def _cloudtrail(timeout: int) -> dict:
     """A trail is account-wide when it is multi-region, so this is asked once."""
     data, why = _aws_json(["cloudtrail", "describe-trails"], timeout)
@@ -2069,12 +2129,7 @@ def _cloudtrail(timeout: int) -> dict:
     on, unread = _recording(trails, timeout)
     if any(t in multi for t in on):
         recording = [t for t in on if t in multi]
-        validated = [t for t in recording if t.get("LogFileValidationEnabled")]
-        rest = len(multi) - len(recording)
-        return {"state": ON,
-                "detail": "%d multi-region trail(s) recording, %d with log file "
-                          "validation%s" % (len(recording), len(validated),
-                                            ", %d not" % rest if rest else "")}
+        return _multi_region(recording, len(multi) - len(recording), timeout)
     if unread:
         return {"state": UNKNOWN,
                 "detail": "%d trail(s), and whether they are recording could not be "
@@ -2082,6 +2137,11 @@ def _cloudtrail(timeout: int) -> dict:
     if not on:
         return {"state": OFF, "detail": "%d trail(s), all stopped — API calls are "
                                         "not recorded" % len(trails)}
+    counts, why = _recorded(on, timeout)
+    if not why and set(counts) == {""}:
+        return {"state": OFF, "detail": "%d trail(s) recording data events alone, so the API "
+                                        "calls that manage the account are not recorded"
+                                        % len(on)}
     return {"state": PARTIAL,
             "detail": "%d trail(s) recording, none multi-region%s"
                       % (len(on), ", and %d multi-region stopped" % len(multi)

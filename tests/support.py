@@ -196,8 +196,9 @@ def _write_feeds(root, kev=(), epss=(), stamp=None):
         for c, e, p in epss:
             fh.write("%s,%s,%s\n" % (c, e, p))
     with open(os.path.join(fdir, "feeds.json"), "w") as fh:
-        json.dump({"fetched_at": stamp or time.strftime("%Y%m%dT%H%M%SZ",
-                                                        time.gmtime())}, fh)
+        at = stamp or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        json.dump({"fetched_at": at, "kev": {"entries": len(kev), "fetched_at": at},
+                   "epss": {"entries": len(epss), "fetched_at": at}}, fh)
     return root
 
 

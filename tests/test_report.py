@@ -13,6 +13,7 @@ import squawk
 from support import (
     _get,
     _serve,
+    _write_run,
     patch_web,
 )
 
@@ -88,6 +89,35 @@ class TestSarif:
         gl = next(r for r in doc["runs"]
                   if r["tool"]["driver"]["name"] == "gitleaks")
         assert gl["invocations"][0]["executionSuccessful"] is True
+
+    @pytest.mark.parametrize("ledger", ["none", "kept"])
+    def test_a_run_that_was_stopped_is_no_successful_scan(self, ledger):
+        """It gave a document with no runs, or with the stages that had finished, and exit 0.
+        A code-scanning service can read either as all clear."""
+        man = self._man(aborted=True, aborted_reason="stopped by SIGTERM")
+        if ledger == "none":
+            man["ledger"] = []
+        doc = squawk.sarif.sarif_document(man, [self._finding(scanner="nuclei")])
+        first = doc["runs"][0]
+        assert first["tool"]["driver"]["name"] == "squawk"
+        assert first["invocations"][0]["executionSuccessful"] is False
+        note = first["invocations"][0]["toolExecutionNotifications"][0]
+        assert note["level"] == "error" and "stopped by SIGTERM" in note["message"]["text"]
+        assert doc["runs"][-1]["tool"]["driver"]["name"] == "nuclei"
+        assert doc["runs"][-1]["invocations"][0]["executionSuccessful"] is False
+
+    @pytest.mark.parametrize("over,code", [
+        ({}, 0), ({"aborted": True, "ledger": []}, 3), ({"aborted": True}, 3),
+        ({"ledger": []}, 3), ({"ledger": [{"tool": "correlation", "status": "ok"}]}, 3)])
+    def test_its_exit_code_says_so_too(self, tmp_path, capsys, over, code):
+        man = self._man(**{"run_id": "20260101T000000Z-repo", **over})
+        _write_run(str(tmp_path), man["run_id"], [])
+        held = tmp_path / man["run_id"] / "manifest.json"
+        held.write_text(json.dumps({**json.loads(held.read_text()), **man}))
+        assert squawk.cli.main(["--sarif", "--evidence", str(tmp_path)]) == code
+        said = capsys.readouterr()
+        assert json.loads(said.out)["runs"], "a document with no runs reads as all clear"
+        assert ("is not a finished scan" in said.err) is bool(code)
 
     def test_a_correlation_that_could_not_be_evaluated_is_not_applicable(self):
         man = self._man(correlations=[{

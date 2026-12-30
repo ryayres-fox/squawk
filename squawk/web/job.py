@@ -1,6 +1,6 @@
 """`/job/<id>`: one run, live, stage by stage."""
 
-from squawk.analysis import squawk_check
+from squawk.analysis import no_squawk, squawk_check
 from squawk.core import human_seconds
 from squawk.evidence import list_runs, target_key
 from squawk.markup import E
@@ -93,9 +93,8 @@ def view_job(job: Job, root: str) -> str:
         verdict = squawk_banner(raised)
     elif man:
         verdict = ("<div class='card tight' style='border-left:4px solid "
-                   "var(--low)'><b>No squawk.</b> <span class='muted'>Nothing "
-                   "critical, nothing under attack, and every source that "
-                   "reported last time reported again.</span></div>")
+                   "var(--low)'><b>No squawk.</b> <span class='muted'>%s</span></div>"
+                   % E(no_squawk(root, man)))
     else:
         verdict = ("<div class='card tight' style='border-left:4px solid "
                    "var(--high)'><b>No squawk verdict.</b> <span class='muted'>"

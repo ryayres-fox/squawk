@@ -19,7 +19,6 @@ import json
 import os
 import tempfile
 from typing import Any, Dict, Iterator, List, NamedTuple
-from urllib.parse import urlparse
 
 from squawk.relay import Scope
 
@@ -94,16 +93,11 @@ def guard_env(target: str, folder: str, said: str) -> Dict[str, str]:
     where Python leaves a compiled copy beside it, and it writes to `said`. OSError or
     ValueError when it cannot be, and then the scanner must not start."""
     scope = Scope(target)
-    url = urlparse(target if "://" in target else "http://" + target)
-    # Another port of a real host is that host. Another port of this machine is another
-    # program, which the API has no business reading.
-    here = any(a.startswith("127.") or a == "::1" for a in scope.connect_to)
-    port = (url.port or (443 if url.scheme == "https" else 80)) if here else 0
     hook = os.path.join(os.path.abspath(folder), "squawk_hook.py")
     with open(hook, "w", encoding="utf-8") as fh:
         fh.write(HOOK)
     return {"SCHEMATHESIS_HOOKS": hook, "API_GUARD": json.dumps(
-        {"names": scope.names(), "port": port, "said": os.path.abspath(said)})}
+        {"names": scope.names(), "port": scope.port, "said": os.path.abspath(said)})}
 
 
 def what_it_said(path: str) -> Said:

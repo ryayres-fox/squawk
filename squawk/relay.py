@@ -29,7 +29,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Set, Tuple
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urlparse
 
 _BODY_LIMIT = 10 * 1024 * 1024      # bytes, for a request and for an answer
 
@@ -254,15 +254,19 @@ def is_private_address(address: str) -> bool:
 
 
 class Scope:
-    """What counts as the target: its host, by name or by address, on any port.
+    """What counts as the target: its host, by name or by address.
+
+    On a real host any port is that host's. Another port of this machine is another program,
+    which the target has no business sending a scanner to. So `port` is the only one for a
+    target on this machine, and 0, any, for the rest.
 
     `dast_target_ok` checks every address of the name. `connect_to` holds one
     of them, looked up once, IPv4 when there is one. A scanner that asks for
     another is asking for the target, and is connected to that one."""
 
     def __init__(self, target: str) -> None:
-        self.host = (urlparse(target if "://" in target else "http://" + target).hostname
-                     or "").lower()
+        url = urlparse(target if "://" in target else "http://" + target)
+        self.host = (url.hostname or "").lower()
         literal = _plain_ip(self.host)
         if literal:
             self.connect_to = [literal]
@@ -273,19 +277,28 @@ class Scope:
         if not self.connect_to:
             raise ValueError("no host in the target, or it does not resolve")
         self._known: Set[str] = {*self.connect_to, *resolved_addresses(self.host)}
+        here = any(a.startswith("127.") or a == "::1" for a in self.connect_to)
+        self.port = port_of(url) if here else 0
 
     def names(self) -> List[str]:
         """The target's name and every address known for it."""
         return sorted({self.host, *self._known})
 
-    def holds(self, host: str) -> bool:
-        """Whether `host` is the target. A second name for the same address is:
-        an app that sends its address to its own name is still one app."""
+    def holds(self, host: str, port: int = 0) -> bool:
+        """Whether `host` is the target, and `port` when one is given. A second name for the
+        same address is: an app that sends its address to its own name is still one app."""
+        if port and self.port and port != self.port:
+            return False
         name = host.strip("[]").rstrip(".").lower()
         literal = _plain_ip(name)
         if literal or not name:
             return literal in self._known
         return name == self.host or bool(self._known.intersection(resolved_addresses(name)))
+
+
+def port_of(url: ParseResult) -> int:
+    """The port an address is on, named or not."""
+    return url.port or (443 if url.scheme == "https" else 80)
 
 
 _REFUSED_PAGE = (b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n"
@@ -294,7 +307,8 @@ _HOST_LIMIT = 200       # hosts named in the record; the rest are counted as one
 
 
 class ScopeGate:
-    """A SOCKS5 proxy that connects to the target and refuses every other host.
+    """A SOCKS5 proxy that connects to the target and refuses every other host. For a target
+    on this machine it refuses the other ports too (`Scope.port`).
 
     Bytes pass through unchanged, TLS too, so a scanner's requests reach the
     target as it wrote them. A web request to another host gets an empty 502
@@ -366,7 +380,7 @@ class ScopeGate:
         port = struct.unpack("!H", _exactly(client, 2))[0]
         if command != 1:                    # only CONNECT; no listening, no UDP
             client.sendall(_reply(7))
-        elif self.scope.holds(host):
+        elif self.scope.holds(host, port):
             with self._lock:
                 self.carried += 1
             self._pass(client, self.scope.connect_to, port, inside=True)
@@ -480,6 +494,7 @@ __all__ = [
     'Scope',
     'ScopeGate',
     'is_private_address',
+    'port_of',
     'read_whole',
     'resolved_addresses',
 ]

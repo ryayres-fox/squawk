@@ -19,6 +19,7 @@ from squawk.analysis import (
     scanner_differential,
 )
 from squawk.api_guard import held_to_the_api
+from squawk.asked import on_target, settle_unlisted, write_open
 from squawk.chart_guard import charts_as_they_are
 from squawk.core import (
     DISPOSITION_FIELDS,
@@ -49,6 +50,7 @@ from squawk.core import (
     is_test_code,
     load_profile,
     note_problems,
+    repositories_inside,
     sha256_file,
     slug,
     tool_path,
@@ -59,6 +61,7 @@ from squawk.core import (
     writable,
 )
 from squawk.evidence import (
+    ASKING_SCANNERS,
     HISTORY_FILE,
     JUDGING_PROBES,
     OTHER_SETTINGS,
@@ -78,6 +81,7 @@ from squawk.evidence import (
     write_json,
 )
 from squawk.git_view import history_unread, own_git, tracked_files
+from squawk.manifests import not_read
 from squawk.merges import MergeError, merges_of, place_of
 from squawk.narrower import acceptance_of, left_out
 from squawk.probes import target_silent
@@ -442,6 +446,12 @@ def _run_scanner(cmd: List[str], spec: "StageSpec", raw_file: str, timeout: int,
     and what the gate refused. If the gate cannot be put in place, the scanner
     does not start."""
     if spec.gated is None:
+        if spec.hooked is not None:
+            try:
+                cmd = spec.hooked(cmd, raw_file)
+            except OSError as exc:
+                return 1, "", "not started: %s" % exc
+            ran["command"] = list(cmd)
         return _run_and_keep(cmd, spec, raw_file, timeout, target, ran)
     try:
         gate = ScopeGate(target, spec.gated.crawl_first)
@@ -582,7 +592,7 @@ def _run_one_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
         spec.tool, out, kept, status, detail, stdout, err,
         inherited=_upstream_coverage(ctx, spec.requires) if spec.requires else None,
         handed=ctx.handed, target=ctx.target)
-    _note_unparsed(spec, cmd, cov, ran, ctx)
+    _note_unparsed(spec, cmd, cov, ran, ctx, out)
     if status in ("error", "gap"):
         detail = _explain_failure(detail, spec.tool, timeout, ran)
     status, detail = _with_off_target(
@@ -611,7 +621,11 @@ def _run_watched_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
     earlier stage and is gone when this one starts is."""
     if ctx.scope == "url" and not ctx.target_answered:
         ctx.target_answered = not target_silent(ctx.target)
+    if spec.tool in ASKING_SCANNERS:
+        _note_open_pages(ctx, raw_file)
     res = _run_one_stage(spec, ctx, raw_file, base, run_dir, progress=progress)
+    if spec.tool in ASKING_SCANNERS:
+        res = _with_asked(res, ctx, raw_file)
     if spec.tool in REPLAYED_SCANNERS and res.status == "ok":
         res = _with_replays(res, ctx, raw_file)
     if spec.tool in JUDGING_PROBES and res.status == "ok":
@@ -686,6 +700,33 @@ def _with_replays(res: StageResult, ctx: RunContext, raw_file: str) -> StageResu
     detail = res.detail.replace(_count_detail(res.findings), _count_detail(settled.findings), 1)
     return res._replace(findings=settled.findings, ran=ran,
                         detail="  ·  ".join([detail, *settled.notes]))
+
+
+def _note_open_pages(ctx: RunContext, raw_file: str) -> None:
+    """The pages of the open findings, written down for ZAP. Without them the scan runs, and
+    closes nothing."""
+    try:
+        write_open(ctx, raw_file)
+    except OSError as exc:
+        LOG.warning("could not write down the open pages: %s", exc.strerror or exc)
+
+
+def _with_asked(res: StageResult, ctx: RunContext, raw_file: str) -> StageResult:
+    """The stage's result without what ZAP found on other hosts and, when the scan finished,
+    with each open finding it does not list decided by what ZAP asked for (`asked`)."""
+    here = on_target(res.findings, ctx)
+    away = len(res.findings) - len(here)
+    if away:
+        res = _recounted(res, here, [
+            "%d on other hosts left out, and kept in the report" % away], dict(res.ran or {}))
+    if res.status != "ok":
+        return res
+    looked = settle_unlisted(res.findings, ctx, raw_file)
+    res = _recounted(res, looked.findings, looked.notes,
+                     {**(res.ran or {}), "asked_again": looked.record})
+    if not looked.gap:
+        return res
+    return res._replace(status="gap", detail="%s  ·  %s" % (looked.gap, res.detail))
 
 
 def _with_unjudged(res: StageResult, ctx: RunContext, raw_file: str) -> StageResult:
@@ -1058,8 +1099,20 @@ def _is_empty(path: str) -> bool:
         return False
 
 
+def _manifests_missed(spec: StageSpec, ran: dict, ctx: RunContext, out: str) -> List[str]:
+    """The Kubernetes files this scanner did not read, which only its report tells."""
+    if not _is_a_document(spec.tool, out):
+        return []
+    missed = not_read(spec.tool, spec.mode, out, ctx.target, ran.get("extra_args") or [])
+    if missed.not_known:
+        ran["manifests_not_known"] = missed.not_known
+    if missed.files:
+        ran["manifests_unread"] = missed.files
+    return missed.files
+
+
 def _note_unparsed(spec: StageSpec, cmd: List[str], cov: Optional[Coverage], ran: dict,
-                   ctx: RunContext) -> None:
+                   ctx: RunContext, out: str = "") -> None:
     """Record, and log, the files this scanner opened and did not read in full. One
     line of broken syntax used to take every old finding in the file off the
     run, which then listed them as fixed. A scanner that counts such a file and
@@ -1069,6 +1122,7 @@ def _note_unparsed(spec: StageSpec, cmd: List[str], cov: Optional[Coverage], ran
     names = cov.unparsed if cov is not None else ()
     if spec.tool == "zizmor" and cov is not None and cov.errors:
         names = tuple(a for a in cmd[1:] if os.path.isabs(a) and a not in cov.paths)
+    names = (*names, *_manifests_missed(spec, ran, ctx, out))
     rel = [_rel(n, base) if os.path.isabs(base) else n for n in names]
     lost = sorted({r for r in rel if not is_contaminated(r)
                    and not _is_empty(os.path.join(base, r))})
@@ -1098,6 +1152,16 @@ def _note_accepted(spec: StageSpec, ran: dict, ctx: RunContext) -> None:
         ran["acceptances_refused"] = problems[0]
 
 
+def _inner_history(target: str) -> List[str]:
+    """What gitleaks did not scan of the repositories inside the target, in words."""
+    inner = repositories_inside(target)
+    if not inner:
+        return []
+    return ["%d git repositor%s inside the target, whose history was not scanned: %s. Scan "
+            "each by itself" % (len(inner), "y" if len(inner) == 1 else "ies",
+                                _name_some(inner))]
+
+
 def _note_what_changes_the_scan(spec: StageSpec, cmd: List[str], ran: dict,
                                 target: str) -> None:
     """Record, and log, what outside the command changes what the scanner runs:
@@ -1117,7 +1181,7 @@ def _note_what_changes_the_scan(spec: StageSpec, cmd: List[str], ran: dict,
         LOG.warning("%s obeys files in the target, so it is asked again without them: %s",
                     spec.tool, ", ".join(in_tree))
     if spec.tool == "gitleaks" and "--no-git" not in cmd:
-        missed = history_unread(target)
+        missed = history_unread(target) + _inner_history(target)
         if missed:
             ran["history_unread"] = missed
     aside = env_set_aside(cmd)
@@ -1422,7 +1486,9 @@ def _with_unread(status: str, detail: str, ran: dict, tool: str) -> Tuple[str, s
     unparsed = [f for f in ran.get("unparsed") or [] if f not in unread]
     alarming = [f for f in unparsed if writable(f) not in (ran.get("accepted") or {})]
     if unparsed and not notes and status == "ok":
-        if tool in FILE_BY_FILE:
+        # trivy judges each manifest by itself, and a Terraform folder as one.
+        if tool in FILE_BY_FILE or (tool == "trivy" and set(unparsed)
+                                    <= set(ran.get("manifests_unread") or [])):
             ran["rest_read"] = True           # evidence.tools_and_unread
         if not alarming:
             ran["gap_accepted"] = True        # analysis.gap_accepted
@@ -1430,6 +1496,8 @@ def _with_unread(status: str, detail: str, ran: dict, tool: str) -> Tuple[str, s
         notes.append("%d file(s) were not read in full, so findings in them may be missing "
                      "from this count: %s" % (len(alarming), _name_some(alarming)))
     notes += _acceptance_notes(unparsed, alarming, ran)
+    if ran.get("manifests_not_known"):
+        detail += "  ·  " + ran["manifests_not_known"]
     if not notes:
         return status, detail
     return ("gap" if status == "ok" else status), "  ·  ".join([detail, *notes])

@@ -38,7 +38,8 @@ _MAKES = {spec.produces: spec.tool for spec in STAGES.values() if spec.produces}
 WORKS_FROM: Dict[str, str] = {
     "recon": "nmap", **{s.tool: _MAKES[s.requires] for s in STAGES.values() if s.requires}}
 
-#: Options whose value is a login. It changes from day to day and is not shown.
+#: Options whose value is a login, in runs from before a profile with one was refused. It
+#: changes from day to day and is not shown.
 _LOGIN = {"-H": True, "--header": True, "-a": False, "--auth": False}
 
 

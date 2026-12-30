@@ -1673,6 +1673,27 @@ class TestTheHandlerPages:
         assert "http-equiv='refresh'" not in done
 
 
+class TestAnEngagementThatCouldNotLook:
+    @pytest.mark.parametrize("stage,says", [("ok", "clean"), ("gap", "gap")])
+    def test_it_is_not_called_clean(self, tmp_path, stage, says):
+        """The row said "clean" beside the word "gap"."""
+        root = str(tmp_path / "ev")
+        for n, name in enumerate("ab"):
+            target = str(tmp_path / name)
+            os.makedirs(target)
+            _write_run(root, "2026010%dT000000Z-repo" % (n + 1), [], target=target)
+            squawk.engagements.assign(root, "e%d" % n, [target])
+        held = os.path.join(root, "20260101T000000Z-repo", "manifest.json")
+        with open(held, encoding="utf-8") as fh:
+            man = json.load(fh)
+        man["ledger"] = [{"tool": "trivy", "mode": "fs", "status": stage, "detail": "x"}]
+        with open(held, "w", encoding="utf-8") as fh:
+            json.dump(man, fh)
+        [row] = [r for r in squawk.web.overview.view_overview(root).split("<tr>")
+                 if "<b>e0</b>" in r]
+        assert says in row and (">clean<" in row) is (stage == "ok")
+
+
 class TestTheHandlerFormPosts:
     def test_removing_an_engagement_redirects_to_the_overview(self, tmp_path):
         root = str(tmp_path / "ev")

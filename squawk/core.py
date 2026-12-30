@@ -36,6 +36,7 @@ from typing import (
 # them, each child's environment) is `squawk.proc`. Only what
 # this module's own code calls is imported here; other modules import from
 # `squawk.proc`, and a test patches a name where it is looked up.
+from squawk.logins import OTHER_WAY, login_in, login_inside
 from squawk.proc import ask, capture, env, run_cmd
 
 # --------------------------------------------------------------------------- #
@@ -134,7 +135,7 @@ def setup_logging(evidence_root, verbose=False):
     fmt.converter = time.gmtime          # UTC, to match run ids
     handler.setFormatter(fmt)
     LOG.addHandler(handler)
-    LOG._squawk_path = path
+    LOG._squawk_path = path  # type: ignore[attr-defined]  # a mark of ours on the logger
     return path
 DEFAULT_PORT = 8787
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
@@ -1055,7 +1056,7 @@ SUPPORTING = {
 
 DB_STALE_DAYS = 7          # vulnerability data is published daily
 STALE_SCAN_DAYS = 7        # the overview's own words: a week with no scan is a gap
-__version__ = "0.20.0"
+__version__ = "0.21.0"
 PID_FILENAME = "squawk.pid"      # under the evidence root; who is serving, where
 SERVE_LOG = "squawk-serve.log"   # stdout/stderr of a background (--daemon) server
 ABORT_SWEEP_AGE = 3 * 3600       # an unfinished run older than this is recorded aborted
@@ -1726,6 +1727,20 @@ def unread_by(tool: str, mode: str, cmd: List[str], unread: Unread) -> List[str]
     reads = _TRIVY_READS if (tool, mode) == ("trivy", "config") else _READS[tool]
     return sorted([d + "/" for d in unread.dirs]
                   + [f for f in unread.files if reads is None or reads.search(f)])
+
+
+def repositories_inside(target: str) -> List[str]:
+    """The git repositories below `target`, by their path in it: a submodule, a checkout in a
+    folder of dependencies. gitleaks reads the history of the outer one alone (8.30.1,
+    2026-12-29)."""
+    found = []
+    for here, dirs, files in walk_tree(target):
+        rel = os.path.relpath(here, target)
+        if rel != "." and (".git" in dirs or ".git" in files):
+            found.append(rel)
+        dirs[:] = [d for d in dirs if d != ".git"
+                   and not is_contaminated(os.path.join(rel, d))]
+    return sorted(found)
 
 
 def _trivy_ignores(target: str) -> List[str]:
@@ -2459,6 +2474,18 @@ def _secret_key(key: str) -> bool:
     return any(w in k for w in SECRET_KEY_WORDS)
 
 
+def _refuse_a_login(where: str, section: str, args: List[str]) -> None:
+    """Raise ProfileError when a scanner's extra arguments hold a login."""
+    tool = section[len("[scanners."):-1]
+    found = login_in(tool, args)
+    if found:
+        raise ProfileError(
+            "%s: %s extra_args: %s looks like a credential — a profile never holds one "
+            "(PRODUCT rule 1); the value was not printed. %s"
+            % (where, section, found, OTHER_WAY.get(
+                tool, "Squawk has no way to give this scanner one yet.")))
+
+
 class Profile:
     """The budgets and options a run runs under, and where each came from.
     `path` is "" and `source` "built-in" when there is no profile at all —
@@ -2496,6 +2523,10 @@ class Profile:
                                            "of days, at least 1" % (where, key))
                 continue
             for sub, inner in table.items():
+                if _looks_secret(sub) or login_inside(sub):
+                    raise ProfileError("%s: a [%s] section has a credential in its name — a "
+                                       "profile never holds one (PRODUCT rule 1); the name "
+                                       "was not printed" % (where, name))
                 if not isinstance(inner, dict):
                     raise ProfileError("%s: [%s] holds one table per %s — [%s.%s] — "
                                        "not a bare value" % (where, name, name[:-1],
@@ -2532,6 +2563,7 @@ class Profile:
                 if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
                     raise ProfileError("%s: %s extra_args must be a list of strings"
                                        % (where, section))
+                _refuse_a_login(where, section, val)
                 for tok in val:
                     t = tok.strip().lower()
                     if t in DESTRUCTIVE_TOKENS or t in READ_ONLY_EXEMPT:
@@ -2921,6 +2953,7 @@ __all__ = [
     'parse_toml',
     'profile_path',
     'redact_identifiers',
+    'repositories_inside',
     'resolve_repo',
     'result_kind',
     'running_as_root',

@@ -8,6 +8,7 @@ import os
 import socket
 import sys
 import time
+import types
 
 import pytest
 
@@ -299,11 +300,59 @@ class TestLifecycle:
         assert "up in the background" in res.stdout
         rec = squawk.read_pid_file(root)
         assert rec and squawk.runtime._alive(int(rec["pid"]))
+        assert rec["process"] == squawk.runtime.process_mark(int(rec["pid"]))
         with urllib.request.urlopen("http://127.0.0.1:%d/healthz" % port, timeout=5) as r:
             assert json.loads(r.read().decode())["ok"]
         assert os.path.exists(os.path.join(root, squawk.SERVE_LOG))
         assert squawk.cmd_stop(root) == 0
         assert squawk.read_pid_file(root) is None
+
+    def test_a_number_that_another_program_has_now_is_left_alone(self, tmp_path, capsys):
+        """After a power cut the pid file stays, and the system hands its number out again.
+        `--stop` ended whatever had it."""
+        import subprocess
+        other = subprocess.Popen(["sleep", "60"])
+        rec = {"pid": other.pid, "port": 1, "url": "http://127.0.0.1:1/",
+               "process": squawk.runtime.process_mark(os.getpid())}
+        try:
+            for call, code in ((squawk.cmd_stop, 1), (squawk.cmd_status, 2)):
+                squawk.runtime.write_pid_file(str(tmp_path), rec)
+                assert call(str(tmp_path)) == code
+                assert "another program's now" in capsys.readouterr().out
+                assert squawk.read_pid_file(str(tmp_path)) is None
+            assert other.poll() is None, "it was ended"
+        finally:
+            other.kill()
+            other.wait()
+
+    def test_the_server_starts_beside_a_number_that_another_program_has(self, tmp_path,
+                                                                        monkeypatch, capsys):
+        """It said "already running", and it was not."""
+        rec = {"pid": os.getpid(), "port": 1, "url": "http://127.0.0.1:1/", "process": "other"}
+        squawk.runtime.write_pid_file(str(tmp_path), rec)
+        monkeypatch.setattr(squawk.service, "port_is_free", lambda *_a: (False, "asked"))
+        args = types.SimpleNamespace(host="127.0.0.1", port=1)
+        assert squawk.service.start_daemon(args, str(tmp_path)) == 1
+        assert "cannot start: asked" in capsys.readouterr().out
+        assert squawk.read_pid_file(str(tmp_path)) is None
+
+    def test_the_mark_of_a_process(self, monkeypatch):
+        import builtins
+        mark = squawk.runtime.process_mark(os.getpid())
+        assert mark and mark == squawk.runtime.process_mark(os.getpid())
+        assert squawk.runtime.process_mark(os.getppid()) != ""
+        real = builtins.open
+        monkeypatch.setattr(builtins, "open", lambda path, *a, **k: real(
+            "/nowhere" if str(path).startswith("/proc/") else path, *a, **k))
+        by_ps = squawk.runtime.process_mark(os.getpid())
+        assert by_ps and by_ps == squawk.runtime.process_mark(os.getpid())
+
+    def test_a_pid_file_with_no_mark_or_none_to_read_is_believed(self, monkeypatch):
+        me = {"pid": os.getpid()}
+        assert squawk.runtime.server_alive(me)
+        assert not squawk.runtime.server_alive({**me, "process": "other"})
+        monkeypatch.setattr(squawk.runtime, "process_mark", lambda _pid: "")
+        assert squawk.runtime.server_alive({**me, "process": "other"})
 
     def test_version_flag(self):
         import subprocess

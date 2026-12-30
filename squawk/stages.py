@@ -28,6 +28,7 @@ from squawk.core import (
     walk_tree,
 )
 from squawk.git_view import repository_of
+from squawk.logins import IN_THE_ADDRESS, login_inside
 from squawk.probes import (
     LOCATION_LIMIT,
     _http_probe,
@@ -49,8 +50,9 @@ from squawk.probes import (
     webauth_probe,
 )
 from squawk.proc import env, run_cmd
-from squawk.relay import Scope, is_private_address, resolved_addresses
+from squawk.relay import Scope, is_private_address, port_of, resolved_addresses
 from squawk.scanners import IGNORE_COMMENTS
+from squawk.zap_hook import ZAP_GATE_HOOK, with_env, with_hook
 
 # What gitleaks hands `git log`. The first three are its own, for a run given
 # none. A `.gitattributes` line, `*.env -diff`, makes git print "Binary files
@@ -1651,50 +1653,22 @@ def gate_nuclei(cmd: List[str], port: int, _raw_path: str) -> List[str]:
     return [*cmd, "-proxy", "socks5://127.0.0.1:%d" % port]
 
 
-# Run inside ZAP's scan script. All its traffic goes through the gate from the
-# start. The crawl is not held: a page that loads its scripts from a CDN has to
-# load them to be crawled. The attack is, and it does not start unless the gate
-# answers that it has been carrying the crawl.
-ZAP_GATE_HOOK = """\
-import socket
-
-GATE = ("127.0.0.1", %d)
-
-
-def zap_started(zap, target):
-    zap.network.set_socks_proxy(GATE[0], str(GATE[1]), "5", "true")
-    zap.network.set_socks_proxy_enabled("true")
-
-
-def zap_active_scan(zap, target, policy):
-    with socket.create_connection(GATE, timeout=10) as gate:
-        gate.sendall(bytes(1))
-        carried = gate.recv(32).strip()
-    if not carried.isdigit() or int(carried) == 0:
-        raise RuntimeError("ZAP is not using Squawk's proxy; no attack was sent")
-    print("Squawk holds the active scan to its target")
-"""
-
-
 def gate_zap(cmd: List[str], port: int, raw_path: str) -> List[str]:
     # The active scanner attacks what a redirect points at, on any host: path
     # traversal and script payloads reached a second one (2.17.1, 2026-12-23).
-    # The hook is written beside the report, in the
-    # directory mounted as ZAP's own, and sealed with the run.
     _takes_away_the_gate(cmd, ("--hook",))
-    path = os.path.splitext(raw_path)[0] + ".hook.py"
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(ZAP_GATE_HOOK % port)
     # Java leaves loopback addresses out of a SOCKS proxy unless told not to, so
     # an app that redirected to 127.0.0.1 had its attacks sent to this machine.
-    java = "JAVA_TOOL_OPTIONS=-DsocksNonProxyHosts="
-    # Python would leave a compiled copy of the hook among the run's evidence.
-    plain = "PYTHONDONTWRITEBYTECODE=1"
-    if os.path.basename(cmd[0]) == "docker":
-        at = cmd.index("run") + 1
-        return [*cmd[:at], "-e", java, "-e", plain, *cmd[at:],
-                "--hook", "/zap/wrk/" + os.path.basename(path)]
-    return ["env", java, plain, *cmd, "--hook", path]
+    return with_hook(cmd, raw_path, ZAP_GATE_HOOK % port,
+                     "-DsocksNonProxyHosts=")
+
+
+def hook_zap(cmd: List[str], raw_path: str) -> List[str]:
+    """The passive scan with the script that writes down what ZAP asked. With a script of
+    your own in extra_args it runs as you wrote it, and then it closes no finding."""
+    if any(arg.partition("=")[0] == "--hook" for arg in cmd):
+        return with_env(cmd)
+    return with_hook(cmd, raw_path)
 
 
 #: Seconds `apiprobe` waits for the schema before it decides not to start.
@@ -1715,7 +1689,7 @@ def schema_off_target(ctx: RunContext) -> str:
     host = urlparse(where).hostname or ""
     if len(where) >= LOCATION_LIMIT and not urlparse(where).path:
         host = "an address too long to read"        # cut inside the host part
-    elif not host or Scope(ctx.target).holds(host):
+    elif not host or Scope(ctx.target).holds(host, port_of(urlparse(where))):
         return ""
     return ("%s redirects to %s, outside the target, and the schema decides what "
             "is sent. No test was sent. To test that host, name it as the target"
@@ -1817,6 +1791,8 @@ class StageSpec(NamedTuple):
     # For a scanner that would follow a redirect off the target: how it is sent
     # through a `relay.ScopeGate`.
     gated: Optional["Gated"] = None
+    # The command with a script of Squawk's inside the scanner, given the raw report's path.
+    hooked: Optional[Callable[[List[str], str], List[str]]] = None
     # A last look at the target before the scan: why it must not run, or "".
     check: Optional[Callable[["RunContext"], str]] = None
     # The second scan of a tree, without the target's own settings (`second_look`).
@@ -1887,7 +1863,7 @@ STAGES: Dict[str, StageSpec] = {
     "nuclei-network": StageSpec("nuclei", "network", stage_nuclei_network,
                                 writes_report=True),
     "zap-baseline": StageSpec("zap", "baseline", stage_zap_baseline,
-                              writes_report=True),
+                              writes_report=True, hooked=hook_zap),
     "zap-active": StageSpec("zap", "active", stage_zap_active,
                             writes_report=True, gated=Gated(gate_zap, crawl_first=True)),
     "securityhub-findings": StageSpec("awscli", "securityhub", stage_securityhub),
@@ -2025,11 +2001,11 @@ SERVICES: Dict[str, Service] = {
         "limit, not a clean result. The URL count on the run says how much of "
         "the app it reached. Its crawl drives a browser, which loads what each "
         "page loads (a CDN's script, say), so traffic can reach hosts outside "
-        "the target; the run names each one ZAP has traffic for. ZAP's passive "
-        "results vary between runs on an "
-        "unchanged target: an instance seen in one run may be absent in the "
-        "next, so compare two runs with that in mind. Point it at a target "
-        "you own on a private network."),
+        "the target; the run names each one ZAP has traffic for. ZAP lists a "
+        "sample, and its results vary between runs on an unchanged target. So "
+        "it asks for the page of each open finding again, by GET, and a finding "
+        "closes only when ZAP no longer lists it there. "
+        "Point it at a target you own on a private network."),
     "cveprobe": Service(
         "cveprobe", "Known-vulnerability probe", "web", "url",
         ("nuclei", "nuclei-network"),
@@ -2423,6 +2399,8 @@ def dast_target_ok(url: str) -> Tuple[bool, str]:
     endpoint, and it is deliberate: the self-audit reads it, and a scan of a
     host inside a VPC may legitimately reach it.
     """
+    if login_inside(url):
+        return False, IN_THE_ADDRESS
     parsed = urlparse(url if "://" in url else "http://" + url)
     host = parsed.hostname
     if not host:
@@ -2515,7 +2493,6 @@ __all__ = [
     'WORKFLOW_READ_LIMIT',
     'WRITE_CAPABLE',
     'ZAP_ACTIVE_SPIDER_MINS',
-    'ZAP_GATE_HOOK',
     'ZAP_IMAGE',
     'ZAP_JVM_PROPS',
     'ZAP_SPIDER_MINS',
@@ -2535,6 +2512,7 @@ __all__ = [
     'dockerfiles_in',
     'gate_nuclei',
     'gate_zap',
+    'hook_zap',
     'image_target_problem',
     'is_dockerfile',
     'knob',
