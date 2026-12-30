@@ -14,7 +14,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import squawk.engine as E
-from squawk import core, probes, stages
+from squawk import core, probes, stages, zap_hook
 from squawk import relay as R
 
 from support import package_files
@@ -122,6 +122,17 @@ class TestWhatCountsAsTheTarget:
                             "other.example": ["198.51.100.7"]})
         assert R.Scope(target).holds(host) is inside
 
+    def test_another_port_of_this_machine_is_another_program(self, monkeypatch):
+        """A real host is one target on every port."""
+        names(monkeypatch, {"app.example": ["192.0.2.10"], "here.example": ["127.0.0.1"]})
+        for target, port, inside in (
+                ("http://127.0.0.1:3000", 3000, True), ("http://127.0.0.1:3000", 8080, False),
+                ("http://127.0.0.1", 80, True), ("https://localhost", 443, True),
+                ("https://localhost", 80, False), ("http://here.example:81", 82, False),
+                ("http://[::1]:81", 82, False), ("http://app.example:81", 82, True)):
+            scope = R.Scope(target)
+            assert scope.holds(scope.host, port) is inside, (target, port)
+
     def test_it_connects_to_the_address_that_was_checked(self, monkeypatch):
         """One of the target's addresses, looked up once: IPv4 when there is one."""
         names(monkeypatch, {"app.example": ["2001:db8::10", "203.0.113.7"],
@@ -179,7 +190,7 @@ class TestTheGate:
 
     def test_a_long_body_both_ways_after_the_sender_has_finished(self, listen):
         app = listen(answer=b"z" * 3_000_000, hold=True)
-        with R.ScopeGate("http://127.0.0.1") as gate:
+        with R.ScopeGate("http://127.0.0.1:%d" % app.port) as gate:
             _code, s = ask(gate, "127.0.0.1", app.port)
             s.sendall(b"y" * 3_000_000)
             s.shutdown(socket.SHUT_WR)
@@ -197,6 +208,15 @@ class TestTheGate:
                 assert rest(s) == (b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n"
                                    b"Connection: close\r\n\r\n")
         assert other.got == [] and gate.refused == {"evil.example:%d" % other.port: 2}
+
+    def test_another_program_on_this_machine_gets_nothing(self, listen):
+        """An app under test sent nuclei to `/shutdown` of the program beside it."""
+        app, beside = listen(), listen()
+        with R.ScopeGate("http://127.0.0.1:%d" % app.port) as gate:
+            _code, s = ask(gate, "127.0.0.1", beside.port)
+            s.sendall(b"GET /shutdown?confirm=1 HTTP/1.1\r\nHost: x\r\n\r\n")
+            assert rest(s).startswith(b"HTTP/1.1 502")
+        assert beside.got == [] and gate.refused == {"x:%d" % beside.port: 1}
 
     def test_a_tls_connection_to_another_host_is_closed(self, listen):
         other = listen("127.0.0.2")
@@ -217,7 +237,7 @@ class TestTheGate:
     @pytest.mark.parametrize("command", [2, 3])
     def test_it_only_connects(self, listen, command):
         app = listen()
-        with R.ScopeGate("http://127.0.0.1") as gate:
+        with R.ScopeGate("http://127.0.0.1:%d" % app.port) as gate:
             assert ask(gate, "127.0.0.1", app.port, command)[0] == 7
 
     def test_a_target_that_is_down_looks_down(self):
@@ -226,12 +246,12 @@ class TestTheGate:
             port = gone.getsockname()[1]
         # Closed, not held: macOS never answers for a port that is held and not
         # listening, so there the gate would still be waiting.
-        with R.ScopeGate("http://127.0.0.1") as gate:
+        with R.ScopeGate("http://127.0.0.1:%d" % port) as gate:
             assert ask(gate, "127.0.0.1", port)[0] == 5
 
     def test_it_listens_on_loopback_and_stops_with_its_block(self, listen):
         app = listen(hold=True)
-        with R.ScopeGate("http://127.0.0.1") as gate:
+        with R.ScopeGate("http://127.0.0.1:%d" % app.port) as gate:
             assert gate._server.server_address[0] == "127.0.0.1"
             _code, s = ask(gate, "127.0.0.1", app.port)
         assert s.recv(10) == b"", "an open tunnel ends with the gate"
@@ -262,7 +282,7 @@ def hold(gate):
 class TestAScannerThatCrawlsFirst:
     def test_the_crawl_may_go_elsewhere_and_the_attack_may_not(self, listen):
         app, cdn = listen(), listen("127.0.0.2")
-        with R.ScopeGate("http://127.0.0.1", crawl_first=True) as gate:
+        with R.ScopeGate("http://127.0.0.1:%d" % app.port, crawl_first=True) as gate:
             for host, server in (("127.0.0.1", app), ("127.0.0.2", cdn)):
                 code, s = ask(gate, host, server.port)
                 s.sendall(b"GET / HTTP/1.1\r\n\r\n")
@@ -278,7 +298,7 @@ class TestAScannerThatCrawlsFirst:
     def test_a_connection_the_crawl_left_open_is_cut(self, listen):
         """ZAP 2.17.1 sent its attacks down these."""
         app, cdn = listen(hold=True), listen("127.0.0.2", hold=True)
-        with R.ScopeGate("http://127.0.0.1", crawl_first=True) as gate:
+        with R.ScopeGate("http://127.0.0.1:%d" % app.port, crawl_first=True) as gate:
             _code, home = ask(gate, "127.0.0.1", app.port)
             _code, away = ask(gate, "127.0.0.2", cdn.port)
             _code, idle = ask(gate, "127.0.0.2", cdn.port)
@@ -398,20 +418,45 @@ class TestEachScannerIsHeld:
         assert core.nuclei_config_refusal() == ""
         assert core.nuclei_config_narrowing() == ["config.yaml sets disable-redirects"]
 
-    def test_zap_in_its_image_reads_the_hook_from_the_mounted_directory(self, tmp_path):
+    @pytest.fixture
+    def port(self, monkeypatch):
+        monkeypatch.setattr(zap_hook, "free_port", lambda: 20001)
+
+    def test_zap_in_its_image_reads_the_hook_from_the_mounted_directory(self, tmp_path, port):
         assert stages.STAGES["zap-active"].gated == stages.Gated(stages.gate_zap, True)
         cmd = stages.gate_zap(["docker", "run", "--rm", "--name", "n", "img", "zap-full-scan.py"],
                               4321, str(tmp_path / "zap-active.json"))
-        assert cmd == ["docker", "run", "-e", "JAVA_TOOL_OPTIONS=-DsocksNonProxyHosts=",
+        assert cmd == ["docker", "run", "-e",
+                       "JAVA_TOOL_OPTIONS=-Djava.awt.headless=true -DsocksNonProxyHosts=",
                        "-e", "PYTHONDONTWRITEBYTECODE=1", "--rm", "--name", "n", "img",
-                       "zap-full-scan.py", "--hook", "/zap/wrk/zap-active.hook.py"]
+                       "zap-full-scan.py", "-P", "20001", "--hook", "/zap/wrk/zap-active.hook.py"]
         assert (tmp_path / "zap-active.hook.py").exists()
 
-    def test_zap_on_the_path_reads_it_where_it_was_written(self, tmp_path):
+    def test_zap_on_the_path_reads_it_where_it_was_written(self, tmp_path, port):
         cmd = stages.gate_zap(["zap-full-scan.py", "-t", "x"], 1, str(tmp_path / "z.json"))
-        assert cmd == ["env", "JAVA_TOOL_OPTIONS=-DsocksNonProxyHosts=",
+        assert cmd == ["env", "JAVA_TOOL_OPTIONS=-Djava.awt.headless=true -DsocksNonProxyHosts=",
                        "PYTHONDONTWRITEBYTECODE=1", "zap-full-scan.py", "-t", "x",
-                       "--hook", str(tmp_path / "z.hook.py")]
+                       "-P", "20001", "--hook", str(tmp_path / "z.hook.py")]
+
+    def test_zap_gets_a_port_nothing_holds(self, monkeypatch):
+        with socket.socket() as taken, socket.socket() as other:
+            for one in (taken, other):
+                one.bind(("0.0.0.0", 0))  # noqa: S104 - a port to find taken
+            held, free = taken.getsockname()[1], other.getsockname()[1]
+            other.close()
+            monkeypatch.setattr(zap_hook.random, "sample", lambda _ports, _n: [held, free])
+            assert zap_hook.free_port() == free
+            monkeypatch.setattr(zap_hook.random, "sample", lambda _ports, _n: [held])
+            assert zap_hook.free_port() == 0
+
+    @pytest.mark.skipif(sys.platform == "darwin", reason="macOS has 127.0.0.1 alone")
+    def test_a_port_held_on_one_address_is_taken(self, monkeypatch):
+        """ZAP listens on every address, so it cannot have that port either."""
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.2", 0))
+            held = taken.getsockname()[1]
+            monkeypatch.setattr(zap_hook.random, "sample", lambda _ports, _n: [held])
+            assert zap_hook.free_port() == 0
 
     def test_a_hook_of_your_own_would_replace_it(self, tmp_path):
         with pytest.raises(ValueError, match="--hook"):
@@ -420,7 +465,9 @@ class TestEachScannerIsHeld:
     @staticmethod
     def _hook(port):
         hook: dict = {}
-        exec(stages.ZAP_GATE_HOOK % port, hook)  # noqa: S102 - our own text, as ZAP loads it
+        hook["safely"] = lambda _step, _zap: None
+        hook["before_the_attack"] = hook["name_the_attacks"] = None
+        exec(zap_hook.ZAP_GATE_HOOK % port, hook)  # noqa: S102 - our own text, as ZAP loads it
         return hook
 
     def test_zap_uses_the_gate_from_its_first_request(self):
@@ -433,7 +480,7 @@ class TestEachScannerIsHeld:
 
     def test_the_attack_starts_only_when_the_gate_carried_the_crawl(self, listen):
         app = listen()
-        with R.ScopeGate("http://127.0.0.1", crawl_first=True) as gate:
+        with R.ScopeGate("http://127.0.0.1:%d" % app.port, crawl_first=True) as gate:
             attack = self._hook(gate.port)["zap_active_scan"]
             with pytest.raises(RuntimeError, match="no attack was sent"):
                 attack(None, "t", "p")
@@ -450,7 +497,8 @@ class TestEachScannerIsHeld:
 class TestASchemaFromAnotherHost:
     @pytest.mark.parametrize("location,refused", [
         ("", False),
-        ("http://127.0.0.1:9000/v2/openapi.json", False),
+        ("http://127.0.0.1:8000/v2/openapi.json", False),
+        ("http://127.0.0.1:9000/v2/openapi.json", True),        # another program
         ("http://198.51.100.7/openapi.json", True),
     ])
     def test_it_is_refused_before_anything_is_sent(self, monkeypatch, location, refused):
@@ -460,7 +508,8 @@ class TestASchemaFromAnotherHost:
         assert stages.STAGES["schemathesis"].check is stages.schema_off_target
         why = stages.schema_off_target(types.SimpleNamespace(target="http://127.0.0.1:8000"))
         assert asked == ["http://127.0.0.1:8000/openapi.json"]
-        assert bool(why) is refused and ("198.51.100.7" in why) is refused
+        assert bool(why) is refused
+        assert not refused or ("redirects to %s" % location.split("/")[2].split(":")[0]) in why
 
     def test_no_answer_is_not_taken_for_no_redirect(self, monkeypatch):
         """A target that answered after the probe gave up had its redirect
@@ -476,7 +525,7 @@ class TestASchemaFromAnotherHost:
                             lambda _url, _wait: {"location": long[:stages.LOCATION_LIMIT]})
         why = stages.schema_off_target(types.SimpleNamespace(target="http://127.0.0.1"))
         assert "too long to read" in why
-        own = "http://127.0.0.1:9/" + "a" * 300
+        own = "http://127.0.0.1/" + "a" * 300
         monkeypatch.setattr(stages, "_http_probe",
                             lambda _url, _wait: {"location": own[:stages.LOCATION_LIMIT]})
         assert stages.schema_off_target(types.SimpleNamespace(target="http://127.0.0.1")) == ""
@@ -530,7 +579,7 @@ class TestTheStageRunsThroughIt:
 
     def test_a_scan_that_stays_home_records_nothing(self, run, listen):
         app = listen()
-        _got, ran = run("http://127.0.0.1", "127.0.0.1:%d" % app.port)
+        _got, ran = run("http://127.0.0.1:%d" % app.port, "127.0.0.1:%d" % app.port)
         assert "off_target" not in ran and "not_held" not in ran
 
     def test_a_scan_that_never_said_it_was_attacking_is_a_gap(self, run, listen):

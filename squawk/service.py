@@ -37,6 +37,7 @@ from squawk.runtime import (
     all_jobs,
     read_pid_file,
     remove_pid_file,
+    server_alive,
     write_pid_file,
 )
 from squawk.web import make_handler
@@ -86,6 +87,10 @@ def _service_note(prefix: str = "") -> str:
             % (prefix, state, os.environ.get("USER", "$USER")))
 
 
+def _taken(pid: int) -> str:
+    return ", and its number is another program's now" if _alive(pid) else ""
+
+
 def cmd_status(root: str) -> int:
     """Is a server up, and is it answering? 0 running, 1 not running, 2 the
     record is stale or the process is not answering."""
@@ -97,8 +102,8 @@ def cmd_status(root: str) -> int:
             print(note)
         return 1
     pid = int(rec.get("pid", 0))
-    if not _alive(pid):
-        print("Stale pid file: process %d is gone. Removing it." % pid)
+    if not server_alive(rec):
+        print("Stale pid file: process %d is gone%s. Removing it." % (pid, _taken(pid)))
         remove_pid_file(root)
         note = _service_note("")
         if note:
@@ -178,8 +183,8 @@ def cmd_stop(root: str, wait: float = STOP_WAIT_SECONDS,
                     port, root, running_port)
         return 2
     pid = int(rec.get("pid", 0))
-    if not _alive(pid):
-        print("Stale pid file: process %d is already gone. Removing it." % pid)
+    if not server_alive(rec):
+        print("Stale pid file: process %d is already gone%s. Removing it." % (pid, _taken(pid)))
         remove_pid_file(root)
         return 1
     try:
@@ -236,7 +241,7 @@ def start_daemon(args: argparse.Namespace, root: str) -> int:
         print("Background mode needs a POSIX system; run without --daemon.")
         return 2
     rec = read_pid_file(root)
-    if rec and _alive(int(rec.get("pid", 0))):
+    if rec and server_alive(rec):
         print("Squawk is already running (pid %s). Use --restart." % rec["pid"])
         return 1
     if rec:

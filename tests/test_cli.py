@@ -408,7 +408,7 @@ class TestStrictExit:
         man = {"run_id": "r1", "_dir": str(tmp_path), "ledger": [], "target": "t"}
         monkeypatch.setattr(squawk.cli, "list_runs", lambda root: [man])
         monkeypatch.setattr(squawk.cli, "squawk_check", lambda root, m: [])
-        monkeypatch.setattr(squawk.cli, "comparable_runs", lambda root, m: ([man], 0))
+        monkeypatch.setattr(squawk.analysis, "comparable_runs", lambda root, m: ([man], 0))
         assert squawk.cli._print_reading(str(tmp_path), "r1") is False
         man["ledger"] = [{"tool": "gitleaks", "status": "ok"}]
         assert squawk.cli._print_reading(str(tmp_path), "r1") is True
@@ -526,7 +526,8 @@ class TestStopHonoursThePortItWasGiven:
                 state["alive"] = False
 
         monkeypatch.setattr(squawk.service.os, "kill", fake_kill)
-        monkeypatch.setattr(squawk.service, "_alive", lambda pid: state["alive"])
+        for module in (squawk.service, squawk.runtime):
+            monkeypatch.setattr(module, "_alive", lambda pid: state["alive"])
         return killed
 
     def test_a_port_that_does_not_match_signals_nothing(self, tmp_path, capsys,

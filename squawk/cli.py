@@ -24,12 +24,12 @@ from squawk.acceptances import (
 from squawk.analysis import (
     _run_incomplete,
     accepted_lines,
-    comparable_runs,
     compare_readings,
     diff_lines,
     inventory_caveats,
     inventory_notes,
     inventory_summary,
+    no_squawk,
     squawk_check,
     squawk_lines,
     verify_root,
@@ -111,6 +111,7 @@ from squawk.installer import (
     last_install_record,
     run_installer,
 )
+from squawk.logins import masked
 from squawk.narrower import (
     accepted_settings,
     accepted_settings_path,
@@ -138,7 +139,7 @@ from squawk.retention import (
     plan_prune,
 )
 from squawk.runtime import read_pid_file
-from squawk.sarif import sarif_document
+from squawk.sarif import sarif_document, why_no_scan
 from squawk.service import cmd_install_service, cmd_status, cmd_stop, serve_web, start_daemon
 from squawk.stages import (
     DOMAINS,
@@ -458,18 +459,7 @@ def _print_reading(root: str, run_id: str) -> bool:
         for line in squawk_lines(raised):
             print(line)
     else:
-        # The third clause is the outcome of a comparison against the
-        # previous comparable run. On a first run there is no previous one,
-        # the comparison is skipped, and claiming its result would be a
-        # confident sentence about a check that never ran (I1). Two of the
-        # three claims still hold, so the line says those and says why the
-        # third is missing.
-        _same, pos = comparable_runs(root, man)
-        print("No squawk. Nothing critical, nothing under attack, and %s"
-              % ("every source that reported last time reported again."
-                 if pos else
-                 "this is the first run of this target, so there is "
-                 "nothing to compare it against."))
+        print("No squawk. %s" % no_squawk(root, man))
     for line in accepted_lines(man):
         print(line)
     return not (_run_incomplete(man) or any(r["code"] == "7600" for r in raised))
@@ -1417,7 +1407,8 @@ def cmd_sarif(args: argparse.Namespace) -> int:
 
     Exit 1 rather than printing an empty document when there is no run to
     convert -- an empty SARIF is indistinguishable from a scan that found
-    nothing, which is the one thing this tool will not do.
+    nothing, which is the one thing this tool will not do. Exit 3 for a run that was stopped
+    or finished no stage: the document says so, and is not a clean scan.
     """
     root = args.evidence or env("EVIDENCE") or DEFAULT_EVIDENCE
     runs = list_runs(root)
@@ -1439,6 +1430,10 @@ def cmd_sarif(args: argparse.Namespace) -> int:
     doc = sarif_document(man, load_findings(run_dir))
     json.dump(doc, sys.stdout, indent=2, sort_keys=True)
     sys.stdout.write("\n")
+    stopped = why_no_scan(man)
+    if stopped:
+        sys.stderr.write("Run %s is not a finished scan: %s.\n" % (man.get("run_id"), stopped))
+        return 3
     return 0
 
 
@@ -1870,7 +1865,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     # Logging comes up before anything else can refuse, run or serve, so that
     # every one of those leaves a record. It is on by default.
     setup_logging(args.evidence or env("EVIDENCE") or DEFAULT_EVIDENCE)
-    LOG.info("invoked: %s", " ".join(argv if argv is not None else sys.argv[1:]))
+    LOG.info("invoked: %s", " ".join(map(masked, argv if argv is not None else sys.argv[1:])))
 
     if args.host:
         guard_host(args.host)

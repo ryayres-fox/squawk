@@ -53,15 +53,14 @@ def view_priority(root: str, run_id: Optional[str],
                      "item says so. Run <span class='mono'>%s</span> to fetch "
                      "CISA KEV and EPSS.</span></div>" % E(self_command("--feeds")))
     else:
-        stale = [n for n, (a, _d) in ages.items()
-                 if a is not None and a > FEED_STALE_DAYS]
-        age = (ages.get("kev") or (None, ""))[0]
+        stale = [n for n, (a, _d) in ages.items() if a is None or a > FEED_STALE_DAYS]
+        kev, epss = ("at a time not on record" if a is None else "%d day(s) ago" % a
+                     for a in (ages["kev"][0], ages["epss"][0]))
         feed_line = ("<div class='card tight' style='border-left:4px solid %s'>"
-                     "<b>Feeds: CISA KEV %d, EPSS %d entries, fetched %s day(s) "
-                     "ago.</b> <span class='muted'>%s</span></div>"
+                     "<b>Feeds: CISA KEV %d entries, fetched %s; EPSS %d, fetched %s.</b> "
+                     "<span class='muted'>%s</span></div>"
                      % ("var(--gap)" if stale else "var(--ok)",
-                        len(feeds["kev"]), len(feeds["epss"]),
-                        age if age is not None else 0,
+                        len(feeds["kev"]), kev, len(feeds["epss"]), epss,
                         "STALE: exploitation observed since the fetch is not "
                         "reflected here; run --feeds." if stale else
                         "Reachability is not assessed: no scanner in this run "

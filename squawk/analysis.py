@@ -4355,6 +4355,10 @@ STATIC_EMERGENCY = ("a critical weakness is in what was scanned — nothing here
 # emergency, so this only has to stop contradicting it.
 LIVE_HIGH_EMERGENCY = "a high exposure is live"
 
+# And the fourth: every finding behind the alarm is from an earlier run. Nothing showed
+# it fixed, and this run did not see it.
+KEPT_EMERGENCY = "not seen again by this run, and nothing has shown a fix"
+
 # Titles that indicate an attack in progress rather than a weakness at rest.
 # Cloud providers name these directly (GuardDuty, Defender), which is where most
 # 7500s will come from once cloud ingest lands.
@@ -4532,6 +4536,52 @@ def accepted_lines(man: dict) -> List[str]:
             for name, held in sorted(_mapping(_mapping(row.get("ran")).get("accepted")).items())]
 
 
+def _general_emergency(findings: List[dict], scope: str) -> List[dict]:
+    """The 7700 of a run, or none: a critical finding, or a high one against an app that
+    is running, because reachable now beats a theoretical critical.
+
+    A finding of an earlier run that this one did not see (`not_seen`) stays open, so it
+    still raises the alarm. The alarm says so: over three server errors whose requests
+    passed that day it read "in this run" and "a critical exposure is live"."""
+    def of(severity: str, seen: bool) -> List[dict]:
+        return [f for f in findings if f["severity"] == severity
+                and bool(_mapping(f.get("detail")).get("not_seen")) is not seen]
+    crit, high = of("critical", True), of("high", True) if scope == "url" else []
+    kept, word = of("critical", False), "critical"
+    if not kept and not crit and not high and scope == "url":
+        kept, word = of("high", False), "high"
+    # The strapline travels with the alarm, because only the raiser knows what was
+    # read. None leaves both renderers with the code's own words.
+    meaning: Optional[str]
+    if crit:
+        why = "%d critical finding(s) in this run" % len(crit)
+        meaning = None if scope in LIVE_SCOPES else STATIC_EMERGENCY
+    elif high:
+        why = ("%d high finding(s) against a RUNNING app — reachable now, "
+               "not theoretical" % len(high))
+        meaning = LIVE_HIGH_EMERGENCY
+    elif kept:
+        why = "%d %s finding(s) of an earlier run, still open" % (len(kept), word)
+        meaning = KEPT_EMERGENCY
+    else:
+        return []
+    if kept and (crit or high):
+        why += ", and %d critical still open that it did not see" % len(kept)
+    return [{"code": "7700", "why": why, "meaning": meaning,
+             "detail": _detail_list((crit or high) + kept)}]
+
+
+def _went_quiet(root: str, man: dict, ledger: List[dict]) -> List[str]:
+    """The scanners that reported in the previous comparable run and not in this one."""
+    same, pos = comparable_runs(root, man)
+    if not pos:
+        return []
+    gapped_now = {row.get("tool") for row in ledger
+                  if row.get("status") == "gap"} | {"correlation"}
+    return ["%s reported last run and not this one" % tool for tool in sorted(
+        same[pos - 1].get("_ok_tools", set()) - man.get("_ok_tools", set()) - gapped_now)]
+
+
 def squawk_check(root: str, man: dict) -> List[dict]:
     """Evaluate the squawk rules over one run. Returns the codes raised, worst
     first. An empty list means nothing squawked — which is only meaningful
@@ -4579,33 +4629,7 @@ def squawk_check(root: str, man: dict) -> List[dict]:
             "detail": _detail_list(attacks)})
 
     # --- 7700: general emergency -------------------------------------------
-    crit = [f for f in findings if f["severity"] == "critical"]
-    high = [f for f in findings if f["severity"] == "high"]
-    if crit:
-        raised.append({
-            "code": "7700",
-            "why": "%d critical finding(s) in this run" % len(crit),
-            # The strapline travels with the alarm, because only the raiser
-            # knows what was read. Absent, both renderers fall back to the
-            # code's own words.
-            "meaning": (None if man.get("scope") in LIVE_SCOPES
-                        else STATIC_EMERGENCY),
-            "detail": _detail_list(crit)})
-    elif high and man.get("scope") == "url":
-        raised.append({
-            "code": "7700",
-            "why": "%d high finding(s) against a RUNNING app — reachable now, "
-                   "not theoretical" % len(high),
-            # This branch earns 7700 on HIGH findings, because reachable now
-            # beats a theoretical critical — and then it inherited the code's
-            # own words, which say critical. A live probe of Juice Shop printed
-            # "4 high finding(s) against a RUNNING app" and "(a critical
-            # exposure is live)" four lines apart. The
-            # scope half was right and the severity half was not: the earlier
-            # pass set a strapline on the critical branch and left this one on
-            # the fallback.
-            "meaning": LIVE_HIGH_EMERGENCY,
-            "detail": _detail_list(high)})
+    raised += _general_emergency(findings, str(man.get("scope")))
 
     # --- 7600: lost communications -----------------------------------------
     silent: List[str] = []
@@ -4617,17 +4641,7 @@ def squawk_check(root: str, man: dict) -> List[dict]:
             silent.append("%s (%s)" % (_ledger_trouble(row),
                                        row.get("detail", "")))
 
-    # a scanner that reported in the previous comparable run and not in this one
-    same, pos = comparable_runs(root, man)
-    if pos is not None:
-        if pos > 0:
-            gapped_now = {row.get("tool") for row in ledger
-                          if row.get("status") == "gap"} | {"correlation"}
-            gone = sorted(same[pos - 1].get("_ok_tools", set())
-                          - man.get("_ok_tools", set()) - gapped_now)
-            for tool in gone:
-                silent.append("%s reported last run and not this one" % tool)
-
+    silent.extend(_went_quiet(root, man, ledger))
     silent.extend(_db_age_gaps())
 
     if silent:
@@ -4635,10 +4649,20 @@ def squawk_check(root: str, man: dict) -> List[dict]:
             "code": "7600",
             "why": "%d source(s) did not fully report — a result from fewer "
                    "scanners is a floor, not a clean scan" % len(silent),
-            "detail": silent[:5]})
+            "detail": silent[:5] + (["and %d more" % (len(silent) - 5)] if len(silent) > 5
+                                    else [])})
 
     order = {"7500": 0, "7700": 1, "7600": 2}
     return sorted(raised, key=lambda r: order.get(r["code"], 9))
+
+
+def no_squawk(root: str, man: dict) -> str:
+    """What a run without an alarm says. That each source reported again is the outcome of a
+    comparison with the run before. On a first run there is none, so it says that instead."""
+    _same, pos = comparable_runs(root, man)
+    return "Nothing critical, nothing under attack, and %s" % (
+        "every source that reported last time reported again." if pos else
+        "this is the first run of this target, so there is nothing to compare it against.")
 
 
 def squawk_lines(raised: List[dict]) -> List[str]:
@@ -4894,6 +4918,7 @@ __all__ = [
     'INVENTORY_DOMAINS',
     'INVENTORY_LABELS',
     'JUDGED_PANELS',
+    'KEPT_EMERGENCY',
     'KEY_STALE_DAYS',
     'LIVE_HIGH_EMERGENCY',
     'LIVE_SCOPES',
@@ -4958,6 +4983,7 @@ __all__ = [
     'inventory_caveats',
     'inventory_notes',
     'inventory_summary',
+    'no_squawk',
     'org_caveats',
     'org_findings',
     'org_summary',

@@ -8,7 +8,7 @@ from typing import Dict, List, Optional
 
 from squawk.core import PID_FILENAME, Profile
 from squawk.engine import execute_service
-from squawk.proc import LOG, RunInterrupted
+from squawk.proc import LOG, RunInterrupted, run_cmd
 from squawk.stages import Service
 
 # --------------------------------------------------------------------------- #
@@ -170,9 +170,11 @@ def read_pid_file(root: str) -> Optional[dict]:
 
 
 def write_pid_file(root: str, rec: dict) -> None:
-    path = _pid_path(root)
+    """Write down the server that runs, with the mark that tells it from a later process of
+    the same number."""
+    path, marked = _pid_path(root), {"process": process_mark(int(rec["pid"])), **rec}
     with open(path, "w", encoding="utf-8") as fh:
-        json.dump(rec, fh, indent=2, sort_keys=True)
+        json.dump(marked, fh, indent=2, sort_keys=True)
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -191,6 +193,31 @@ def remove_pid_file(root: str, expected_pid: Optional[int] = None) -> None:
         os.remove(_pid_path(root))
     except OSError:
         pass
+
+
+def process_mark(pid: int) -> str:
+    """What tells one process from a later one with the same number: when it started. "" when
+    it cannot be read. Linux counts from the boot, so the boot is part of it. `ps` works that
+    time out from a clock that a paused machine sets again, and says it only elsewhere."""
+    try:
+        with open("/proc/%d/stat" % pid, encoding="utf-8", errors="replace") as fh:
+            ticks = fh.read().rpartition(")")[2].split()[19]
+        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as fh:
+            return "%s %s" % (fh.read().strip(), ticks)
+    except (OSError, IndexError):
+        pass
+    code, out, _err = run_cmd(["ps", "-o", "lstart=", "-p", str(pid)], None, 10)
+    return " ".join(out.split()) if code == 0 else ""
+
+
+def server_alive(rec: dict) -> bool:
+    """Whether the server a pid file is about still runs. After a power cut the file stays,
+    and its number may be another program's. A file of before 0.21.0 has no mark."""
+    pid = int(rec.get("pid", 0))
+    if not _alive(pid):
+        return False
+    mark = str(rec.get("process") or "")
+    return not mark or process_mark(pid) in ("", mark)
 
 
 def _alive(pid: int) -> bool:
@@ -233,9 +260,11 @@ __all__ = [
     'Job',
     'ScopeBusy',
     'all_jobs',
+    'process_mark',
     'read_pid_file',
     'remove_pid_file',
     'running_job_for_scope',
+    'server_alive',
     'start_job',
     'write_pid_file',
 ]

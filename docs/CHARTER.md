@@ -113,6 +113,10 @@ Including me, across sessions, which is the case these exist for.
   silence.** Its missing finding is tested by its own saved request (`replays`),
   and stays open, with the reason, when that shows nothing. A tool that saves no
   request to send again must say how else its findings close before it ships.
+- **A scanner that lists a sample cannot close a finding by leaving it out.** ZAP stops a
+  rule after ten hits, shows five examples and crawls other pages each time. Its missing
+  finding closes when ZAP looked at the page again and did not list it (`asked`), and only
+  where looking at that page is known to show it. A check that never fires proves nothing.
 - **The scanned code does not decide what is a finding.** Whoever wrote it wrote its
   settings files and comments too. A scanner that obeys one is asked again without it
   (`second_look`), and what it hid is reported and marked. A person closes it, with a
@@ -120,8 +124,11 @@ Including me, across sessions, which is the case these exist for.
   and neither is git (`git_view`): a repository's own config can name programs.
   A new scanner needs a way to be asked without the target's files before it ships.
 - **An answer that shows nothing closes nothing.** An API that says it is busy or that
-  what was asked for is not there, a redirect to a login page or a check that was not set
-  up leaves the finding open (`replays`), with the reason.
+  what was asked for is not there, a redirect to a login page, a refusal by a firewall or a
+  check that was not set up leaves the finding open (`replays`, `asked`), with the reason. One
+  exception: a web page that is gone closes its ZAP findings when two scans in a row say so
+  and the app still gives other pages. A page can be taken away for good, and then nothing
+  else would ever close them.
 - **Nothing writes into a finished run without saying so, and the record
   lives outside the run.** A run directory is sealed and hashed the moment it
   finishes (I17). Anything that legitimately removes a file afterwards has to

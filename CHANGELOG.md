@@ -23,6 +23,92 @@ Where a decision looks arbitrary, one of four documents says why:
 [`CORRELATION-DESIGN.md`](docs/CORRELATION-DESIGN.md) for how findings are
 joined across layers.
 
+## 0.21.0 — 2026-12-29
+
+### Before you upgrade
+
+- **Findings of `liveprobe` and `activeprobe` that read as fixed may open again.** An older
+  run did not record what ZAP asked for, so it can no longer show one fixed. The next scan
+  decides each of them. One that is not there and was never listed for its page by itself
+  stays open, and a person closes it.
+- **The number of open ZAP findings goes up at first.** Each scan lists another sample, and
+  what the last one listed now stays open until ZAP looked at its page again.
+- **A stage can be a gap where it was green.** checkov and trivy name the Kubernetes files
+  they did not read, gitleaks names a git repository inside the target whose history it did
+  not read, and a ZAP scan of a target that gives no page any more is a gap. If a file is
+  meant to be unreadable, accept it with `squawk accept-file`.
+- **A CloudTrail trail can change from "on" to "partial" or "off".** Squawk now asks what the
+  trail records, with `cloudtrail:GetEventSelectors`. `SecurityAudit` allows it.
+- **A login or a header in `extra_args` is refused, and so is a target with a login in its
+  address.** For Schemathesis and
+  nuclei, put it in a file and name the file. `docs/SETUP.md` shows both, under "A scanner
+  that has to log in". ZAP cannot be given a login for now. The arguments are then others
+  than in the last run, so a finding that is missing from the next one stays open until you
+  accept the new settings with `squawk accept-settings`.
+- **On this machine, one port is one target.** An active scan of `http://127.0.0.1:3000` no
+  longer reaches your other ports. Scan each program under its own address.
+- **Requests of an active scan have one more header**, `X-ZAP-Scan-ID`, with the number of
+  ZAP's rule. Your firewall and your logs can see it.
+- **`squawk sarif` exits 3 for a run that was stopped**, and for one with no stage.
+
+### Fixed
+
+- **A ZAP finding no longer reads as fixed by chance.** Two scans of an unchanged app gave 51
+  and 45 findings, and the 11 that were gone read as fixed. ZAP stops a passive rule after ten
+  hits, shows five examples of some rules, and crawls other pages on each scan. Now a script
+  inside ZAP asks for the page of each open finding again when the scan is done, with no limit
+  on the rules. A finding closes when ZAP does not list it there, and did in an earlier scan.
+  One that an attack found closes when the same attack was sent to the same place and got its
+  answers from the app. Otherwise it stays open, and the run says why. Forms are not sent
+  again: a finding on one waits for a crawl that sends it.
+- **What does not show a fix, for a ZAP finding.** A firewall that refuses or cuts off the
+  attacks. A target that drops the connections of one rule: ZAP calls that rule complete all
+  the same. A page that is gone once: two scans in a row have to say so. An app that answers
+  404 to everything. A page that gives a stranger something else than it gave the crawl with
+  its cookie. A second name of the target that cannot be looked up this time.
+- **An alert on another host is not a finding of your target.** The active scan listed those
+  of every site the crawl's browser loaded. They stay in ZAP's report, and the run counts them.
+  Older ones leave the list at the next scan, where the report that run kept has the host.
+- **Two ZAP scans at once no longer stop each other.** The second one lost its screen server
+  when the first one ended, and stopped partway.
+- **ZAP gets a port that is free.** It picked one at random, and when that was taken it waited
+  ten minutes and gave up.
+- **The 7700 alarm says what this run saw.** An API finding that a scan does not hit stays
+  open. The alarm counted it as "in this run" and said "a critical exposure is live", also
+  when its request had just passed. It now says "of an earlier run, still open". One the run
+  did see is counted apart, and a high finding on a running app is no longer hidden behind
+  an older critical one.
+- **A login is refused in a profile and in a target's address.** The documents said that a
+  profile holds none, and an `Authorization` header in `extra_args` got through.
+  `http://user:password@app` did as well. Both were then on the scanner's command line and in
+  the evidence. If you used either, renew that login, and remove the runs that hold it.
+- **ZAP's own API is held to this machine.** ZAP's scan scripts open it on every address of
+  the machine, with no key. While a scan ran, anybody on the network could drive ZAP.
+- **A scanner cannot be sent to another program on this machine.** An app under test on
+  127.0.0.1 could redirect nuclei to a local admin page, and the page was reported as the
+  target's. Refused ports are listed with the refused hosts.
+- **An API that now fails does not close its findings.** A wrong answer was found in a 200. When
+  the API answers 500 to the same request, there is no answer to look at.
+- **Kubernetes files a scanner skipped are named.** checkov and trivy leave out a file they
+  cannot parse, and say nothing. trivy also reads no object inside a `List`. Squawk now finds
+  the files that hold Kubernetes objects and compares.
+- **A trail that records no change is not "on".** One limited to data events recorded no
+  management write and read as on.
+- **Git repositories inside the target are named.** gitleaks reads the history of the target
+  itself, and said nothing of a submodule or a copied repository. semgrep names the files its
+  own ignore list left out.
+- **A failed `feeds` run no longer makes old feeds look new.** Each feed keeps the time it was
+  really fetched, its hash and its count. A download that breaks off leaves the old file.
+- **A CVE detail that could not be fetched is asked for again.** One 503 was kept for good. The
+  other names of a CVE (`GHSA-…`) are read.
+- **SARIF says that a run was stopped.** It gave a document with no runs, or only the stages
+  that had finished, and a code-scanning service can read either as all clear.
+- **`stop` leaves another program alone.** After a power cut the pid file stays, and its number
+  may belong to something else by then.
+- **Words that claimed too much.** The page of a first run said every source "reported again".
+  An engagement with a gap said "clean". The 7600 alarm named five sources of eight and did
+  not say there were more. The Priority page said "0 days ago" of feeds with no date.
+
 ## 0.20.0 — 2026-12-28
 
 ### Before you upgrade

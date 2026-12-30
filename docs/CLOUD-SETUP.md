@@ -45,7 +45,8 @@ Squawk's read-only promise is worth nothing if the identity it runs as can
 write (PRODUCT credential rule 2). Prefer a short-lived credential — SSO, or
 `aws sso login` — over a long-lived key (rule 4). Step 1 tells you which you
 have; it does not take your word for it. `ViewOnlyAccess` may list CloudTrail's trails
-and may not ask whether they are recording, so CloudTrail then reads as unknown.
+and may not ask whether they are recording or what they record (`GetTrailStatus`,
+`GetEventSelectors`), so CloudTrail then reads as unknown.
 
 **With SSO, export the profile.** `aws sso login --profile NAME` authenticates
 that *named* profile. Squawk asks the CLI without naming one, so the CLI falls

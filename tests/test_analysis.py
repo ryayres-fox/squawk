@@ -7,6 +7,8 @@ import os
 import shutil
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import squawk
@@ -16,6 +18,7 @@ from support import (
     _patch_all,
     _rr,
     _sr,
+    _write_run,
 )
 
 
@@ -29,6 +32,47 @@ class TestSquawkCodes:
     def test_every_code_has_a_label_and_a_meaning(self):
         for code, entry in squawk.SQUAWK_CODES.items():
             assert entry, "%s has no definition" % code
+
+
+class TestAScannerThatWentQuiet:
+    def quiet(self, root, monkeypatch, before, now):
+        """What the 7600 alarm says of the second run, with these ledgers."""
+        monkeypatch.setattr(squawk.analysis, "_db_age_gaps", lambda: [])
+        for rid, rows in (("20260101T000000Z-repo", before), ("20260102T000000Z-repo", now)):
+            _write_run(root, rid, [])
+            held = os.path.join(root, rid, "manifest.json")
+            with open(held, encoding="utf-8") as fh:
+                man = json.load(fh)
+            man["ledger"] = [{"tool": t, "status": s, "detail": "d"} for t, s in rows.items()]
+            with open(held, "w", encoding="utf-8") as fh:
+                json.dump(man, fh)
+        man = next(m for m in squawk.list_runs(root) if m["run_id"].startswith("20260102"))
+        return [d for r in squawk.squawk_check(root, man) if r["code"] == "7600"
+                for d in r["detail"]]
+
+    def test_it_is_named(self, tmp_path, monkeypatch):
+        said = self.quiet(str(tmp_path), monkeypatch, {"trivy": "ok", "gitleaks": "ok"},
+                          {"trivy": "ok"})
+        assert said == ["gitleaks reported last run and not this one"]
+
+    def test_one_with_a_gap_is_named_for_the_gap_alone(self, tmp_path, monkeypatch):
+        said = self.quiet(str(tmp_path), monkeypatch, {"trivy": "ok", "gitleaks": "ok"},
+                          {"trivy": "ok", "gitleaks": "gap"})
+        assert len(said) == 1 and "reported last run" not in said[0]
+
+    def test_all_of_them_reported_again(self, tmp_path, monkeypatch):
+        assert self.quiet(str(tmp_path), monkeypatch, {"trivy": "ok"}, {"trivy": "ok"}) == []
+
+
+class TestALongListIsCutAloud:
+    def test_the_sources_that_did_not_report(self, tmp_path, monkeypatch):
+        """Eight were counted and five named, with no word on the other three."""
+        monkeypatch.setattr(squawk.analysis, "_db_age_gaps", lambda: [])
+        for n, last in ((5, "t4 "), (8, "and 3 more")):
+            man = {"run_id": "x", "_dir": str(tmp_path), "ledger": [
+                {"tool": "t%d" % i, "status": "error", "detail": "boom"} for i in range(n)]}
+            [alarm] = [r for r in squawk.squawk_check(str(tmp_path), man) if r["code"] == "7600"]
+            assert alarm["detail"][-1].startswith(last), alarm["detail"]
 
 
 class TestAFirstRunHasNoLastTime:
@@ -115,6 +159,18 @@ class TestAFirstRunHasNoLastTime:
         line = [ln for ln in out.splitlines() if "No squawk" in ln]
         assert line, "the closing line was not reached: %s" % out[-300:]
         return line[0]
+
+    @pytest.mark.parametrize("runs,says", [
+        (1, "first run of this target"), (2, "that reported last time reported again")])
+    def test_the_job_page_says_the_same(self, tmp_path, monkeypatch, runs, says):
+        """It claimed the comparison on a first run, long after the CLI had stopped to."""
+        ids = ["2026010%dT000000Z-image" % n for n in range(1, runs + 1)]
+        root = self._root(tmp_path, ids)
+        monkeypatch.setattr(squawk.web.job, "squawk_check", lambda _r, _m: [])
+        job = squawk.runtime.Job("j", squawk.SERVICES["cargo"], "img:1")
+        job.status, job.run_id = "done", ids[-1]
+        shown = squawk.view_job(job, root)
+        assert says in shown and "No squawk." in shown
 
     def test_a_first_run_says_there_is_nothing_to_compare(self, tmp_path,
                                                           monkeypatch, capsys):
@@ -251,6 +307,58 @@ class TestSevenSevenHundredSaysWhetherItIsLive:
         html = squawk.web.squawk_banner(raised)
         assert "checked whether it is deployed" in html, html[:400]
         assert "a critical exposure is live" not in html
+
+
+class TestSevenSevenHundredSaysWhatThisRunSaw:
+    """From an API probe of VAmPI: three server errors of an earlier run stayed open,
+    their requests passed, and the alarm said "3 critical finding(s) in this run" and
+    "a critical exposure is live"."""
+
+    WHY = "its request passed, but only one scan ever saw it fail, so that may be chance"
+
+    def _alarm(self, tmp_path, *found, scope="url"):
+        """The 7700 lines over findings written as "critical" or "critical kept"."""
+        top = tmp_path / "20260101T000000Z-x"
+        top.mkdir()
+        (top / "findings.json").write_text(json.dumps([
+            {"scanner": "schemathesis", "severity": f.split()[0], "identity": "i%d" % n,
+             "title": f, "path": "/a",
+             "detail": {"not_seen": self.WHY} if "kept" in f else {}}
+            for n, f in enumerate(found)]))
+        man = {"_dir": str(top), "run_id": top.name, "ledger": [], "target": "x",
+               "scope": scope}
+        (top / "manifest.json").write_text(json.dumps(man))
+        lines = squawk.squawk_lines(squawk.squawk_check(str(tmp_path), man))
+        said = [ln.split(": ", 1)[1] for ln in lines if ln.startswith("SQUAWK 7700")]
+        return said, " ".join(lines)
+
+    @pytest.mark.parametrize("scope", ["url", "repo", "aws"])
+    def test_one_it_did_not_see_is_open_and_not_live(self, tmp_path, scope):
+        said, text = self._alarm(tmp_path, "critical kept", "critical kept", scope=scope)
+        assert said == ["2 critical finding(s) of an earlier run, still open"]
+        assert "is live" not in text and "in this run" not in text
+        assert "(not seen again by this run, and nothing has shown a fix)" in text
+
+    def test_one_it_saw_is_counted_apart_from_those(self, tmp_path):
+        said, text = self._alarm(tmp_path, "critical", "critical kept", "critical kept")
+        assert said == ["1 critical finding(s) in this run, and 2 critical still open "
+                        "that it did not see"]
+        assert "(a critical exposure is live)" in text and "critical kept x2" in text
+
+    def test_a_high_it_saw_is_not_hidden_behind_an_older_critical(self, tmp_path):
+        said, text = self._alarm(tmp_path, "high", "critical kept")
+        assert said == ["1 high finding(s) against a RUNNING app — reachable now, not "
+                        "theoretical, and 1 critical still open that it did not see"]
+        assert "(a high exposure is live)" in text
+
+    def test_an_older_high_still_raises_it_on_a_running_app(self, tmp_path):
+        said, _ = self._alarm(tmp_path, "high kept")
+        assert said == ["1 high finding(s) of an earlier run, still open"]
+
+    @pytest.mark.parametrize("found, scope", [
+        ("high kept", "repo"), ("high", "repo"), ("medium", "url"), ("medium kept", "url")])
+    def test_less_than_that_raises_nothing(self, tmp_path, found, scope):
+        assert self._alarm(tmp_path, found, scope=scope)[0] == []
 
 
 class TestSevenFiveHundredScope:

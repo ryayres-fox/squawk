@@ -511,6 +511,7 @@ each imports only from the ones above it:
 | `proc` | running other programs: the scanner subprocess, the children Squawk started and how they are stopped (containers too), and the environment each child gets |
 | `git_view` | how a scanner's git reads the scanned repository: through a git directory Squawk writes, without the repository's own config, hooks or attributes |
 | `merges` | the lines a merge itself changed, which `git log` does not print, put where gitleaks can read them |
+| `logins` | a login in a profile, found before a scanner starts |
 | `chart_guard` | the `helm` checkov is given, which fetches nothing and writes nothing in a chart |
 | `core` | constants, logging, the finding model, the small helpers everything uses |
 | `identities` | how a finding is named, and what a finding an older run recorded is named today |
@@ -520,10 +521,13 @@ each imports only from the ones above it:
 | `probes` | Squawk's own in-process probes: target recon, the skill audit, the host self-audit |
 | `ai_cases` | attack cases for an AI app: what a cases file may ask for, the relay that sends each one, and the reading of promptfoo's result |
 | `scanners` | reading each scanner's output: report shapes, coverage extractors, normalizers |
+| `manifests` | the Kubernetes files in a target that trivy or checkov did not read, which neither says |
+| `zap_hook` | the script Squawk runs inside ZAP: it writes down what ZAP asked for, and asks for the page of each open finding again |
 | `stages` | how each scanner is invoked; the stage and service registries; the safety rails |
 | `settings` | whether two runs of a scanner looked for the same things: its extra arguments, its limits and its rule files |
 | `evidence` | reading runs back from the evidence root; the remediation timeline (open, resolved, regressed, no longer checked); the per-run digest chain and what verifies it |
 | `replays` | whether an API finding a scan did not hit is fixed: its saved request is sent again |
+| `asked` | whether a ZAP finding a scan does not list is fixed, from what that script wrote down |
 | `second_look` | a second scan without the settings the target carries, and what only one of the two reported |
 | `decisions` | triage decisions: an append-only ledger of who decided what, when and why, each line hashing the one before it |
 | `acceptances` | files a scanner never reads in full, accepted by a person until a date or until the file changes: a chained record |

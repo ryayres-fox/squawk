@@ -2687,12 +2687,17 @@ class TestATrailThatIsStoppedIsNotOn:
 
     DENIED = (None, "An error occurred (AccessDeniedException)")
 
-    def read(self, monkeypatch, trails, answers):
+    ALL = ({"EventSelectors": [{"ReadWriteType": "All", "IncludeManagementEvents": True}]}, "")
+
+    def read(self, monkeypatch, trails, answers, selectors=None):
         asked = []
 
         def responder(argv, _t):
             if argv[1] == "describe-trails":
                 return {"trailList": trails}, ""
+            if argv[1] == "get-event-selectors":
+                assert argv[4:] == ["--region", "eu-west-1"]
+                return (selectors or {}).get(argv[argv.index("--trail-name") + 1], self.ALL)
             asked.append(argv)
             return answers[argv[argv.index("--name") + 1]]
         monkeypatch.setattr(squawk.probes, "_aws_json", responder)
@@ -2733,6 +2738,69 @@ class TestATrailThatIsStoppedIsNotOn:
         got, _ = self.read(monkeypatch, [one, many],
                            {"arn:one": self.ON, "arn:many": self.DENIED})
         assert got["state"] == "unknown"
+
+    @staticmethod
+    def advanced(category, **equals):
+        return {"FieldSelectors": [{"Field": "eventCategory", "Equals": [category]},
+                                   *({"Field": k, "Equals": v} for k, v in equals.items())]}
+
+    @staticmethod
+    def basic(management, kind="All"):
+        """AWS's default for management events is that they are recorded."""
+        said = {} if management is None else {"IncludeManagementEvents": management}
+        return {**said, "ReadWriteType": kind}
+
+    @pytest.mark.parametrize("basic, advanced, state, words", [
+        ([(True, "All")], [], "on", "1 multi-region trail(s) recording"),
+        ([(True, "WriteOnly")], [], "on", "writes only"),
+        ([(True, "ReadOnly")], [], "partial", "reads only"),
+        ([(False, "All")], [], "off", "data events alone"),
+        ([(True, "ReadOnly"), (True, "WriteOnly")], [], "on", "recording"),
+        ([(False, "All"), (True, "All")], [], "on", "recording"),
+        ([(None, "All")], [], "on", "recording"),
+        ([], [("Management", {})], "on", "recording"),
+        ([], [("Management", {"readOnly": ["true"]})], "partial", "reads only"),
+        ([], [("Management", {"readOnly": ["false"]})], "on", "writes only"),
+        ([], [("Data", {"resources.type": ["AWS::S3::Object"]})], "off", "data events alone"),
+        ([], [("NetworkActivity", {})], "off", "data events alone"),
+        ([], [], "off", "data events alone"),
+    ])
+    def test_what_it_records_decides(self, monkeypatch, basic, advanced, state, words):
+        """A trail that records S3 reads and no call that manages the account is not a
+        record of who changed what, and it read as "on"."""
+        said = {"AdvancedEventSelectors": [self.advanced(c, **f) for c, f in advanced]} \
+            if advanced else {"EventSelectors": [self.basic(*b) for b in basic]}
+        got, _ = self.read(monkeypatch, [self.trail("t")], {"arn:t": self.ON},
+                           {"arn:t": (said, "")})
+        assert got["state"] == state and words in got["detail"], got
+        assert ("only" in got["detail"]) is ("only" in words), got
+
+    def test_one_trail_that_records_the_writes_is_enough(self, monkeypatch):
+        trails = [self.trail("a"), self.trail("b")]
+        both = {"arn:a": self.ON, "arn:b": self.ON}
+        data = ({"EventSelectors": [self.basic(False)]}, "")
+        got, _ = self.read(monkeypatch, trails, both, {"arn:a": data})
+        assert got["state"] == "on"
+        got, _ = self.read(monkeypatch, trails, both, {"arn:a": self.DENIED})
+        assert got["state"] == "on"
+        got, _ = self.read(monkeypatch, trails, both, {"arn:a": data, "arn:b": self.DENIED})
+        assert got["state"] == "unknown" and "AccessDeniedException" in got["detail"]
+
+    @pytest.mark.parametrize("answer", [DENIED, ({}, "")])
+    def test_what_it_records_not_read_is_unknown(self, monkeypatch, answer):
+        got, _ = self.read(monkeypatch, [self.trail("t")], {"arn:t": self.ON},
+                           {"arn:t": answer})
+        assert got["state"] == "unknown" and "what they record could not be read" in got["detail"]
+
+    def test_a_trail_of_one_region_with_data_events_alone_is_off(self, monkeypatch):
+        data = ({"EventSelectors": [self.basic(False)]}, "")
+        got, _ = self.read(monkeypatch, [self.trail("t", multi=False)], {"arn:t": self.ON},
+                           {"arn:t": data})
+        assert got["state"] == "off" and "data events alone" in got["detail"]
+        trails = [self.trail("t", multi=False), self.trail("u", multi=False)]
+        got, _ = self.read(monkeypatch, trails, {"arn:t": self.ON, "arn:u": self.ON},
+                           {"arn:t": data, "arn:u": self.DENIED})
+        assert got["state"] == "partial", "what the other records is not known"
 
     def test_no_trail_is_still_off_and_asks_nothing(self, monkeypatch):
         got, asked = self.read(monkeypatch, [], {})

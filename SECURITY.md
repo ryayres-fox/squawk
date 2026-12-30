@@ -117,6 +117,9 @@ Written here rather than left to be discovered.
 - **No authentication.** The web UI has none, because it binds loopback and is
   single-user by design (charter I4). Anyone who can reach the port can read
   every finding. Do not put it behind a reverse proxy; tunnel to it over SSH.
+- **Other programs on this machine.** Any of them can read the web page. While ZAP scans,
+  any of them can also use ZAP's API, because ZAP's scan scripts work only without a key.
+  Both listen on 127.0.0.1 only.
 - **No multi-user model.** No tenancy, no roles, no per-user evidence. Two
   people means two copies.
 - **No sandbox around the scanners.** Squawk runs them as you, with your

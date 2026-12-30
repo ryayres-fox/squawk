@@ -171,9 +171,11 @@ added from here on.
    `AWS_PROFILE` / `~/.aws`, the `az login` token cache, `gh auth`. No Squawk
    config file holds a secret, there is no Squawk keystore, and no credential is
    ever passed as a command-line argument (argv is visible in the process table).
-   A profile (`squawk.toml`) is held to this at load time: a value shaped like
-   a credential, or a key named like one, is refused before any stage runs,
-   and the value is never printed.
+   A profile (`squawk.toml`) is held to this at load time. A value shaped like
+   a credential, a key named like one, an option that takes a login, any header,
+   and a login inside an address are refused before any stage runs, and the value
+   is never printed. What it cannot see: a bare word after an option it does not
+   know.
 2. **Read-only identities only.** AWS `SecurityAudit` / `ViewOnlyAccess`; Azure
    `Reader` / `Security Reader`. Squawk's read-only promise is worth nothing if the
    identity it runs as can write.

@@ -1460,6 +1460,8 @@ _CLI_RESPONSES = {
     ("cloudtrail", "describe-trails"): {"trailList": [{"Name": "t", "IsMultiRegionTrail": True,
         "LogFileValidationEnabled": True, "HomeRegion": _REGION}]},
     ("cloudtrail", "get-trail-status"): {"IsLogging": True},
+    ("cloudtrail", "get-event-selectors"): {"EventSelectors": [
+        {"ReadWriteType": "All", "IncludeManagementEvents": True, "DataResources": []}]},
     ("organizations", "describe-organization"): {"Organization": {"Id": "o-x",
         "FeatureSet": "ALL", "MasterAccountId": _ACCT}},
     ("organizations", "list-accounts"): {"Accounts": [

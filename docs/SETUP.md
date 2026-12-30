@@ -377,10 +377,12 @@ findings.
 
 ### How Squawk runs ZAP (for reference)
 
-You don't run this by hand — Squawk's DAST stage does it — but this is the exact
-invocation, so you can reproduce or debug it: the ZAP image, host networking so
+You don't run this by hand — Squawk's DAST stage does it — but this is the core of
+the invocation, so you can reproduce or debug it: the ZAP image, host networking so
 the container reaches the host's target, and the run's evidence dir mounted for
-the report.
+the report. The full command of a run, with the port for ZAP's API and the script Squawk
+gives it, is in the run's `manifest.json` under `ran.command`. Run by hand without that
+script, ZAP's API is open to your network with no key while the scan runs.
 
 ```bash
 docker run --rm --network host -v "<run>/raw:/zap/wrk:rw" \
@@ -599,6 +601,7 @@ setting (`spider = 5` is a typo, not a budget), a `[services.x]` or
 `[scanners.x]` that names nothing, a value that is not a whole number of
 seconds or minutes, a value shaped like a credential or a key named like one
 (`api_token = …` is refused and the value is never printed — PRODUCT rule 1),
+a login or a header in `extra_args` (next paragraph),
 and an `extra_args` token from the read-only list (`--delete`, `rm`,
 `--force`, …). A refused profile is `Profile refused: <file>: <what>` with
 `rc=2`, the same refusal as a page from the Scan button, a `REFUSED run:
@@ -609,6 +612,43 @@ is not applied in part, and a file accepted for one service and refused for
 the next would read as fine. Fix or delete it and run again. A profile named by
 `--profile` or `SQUAWK_PROFILE` that cannot be read is refused too, never
 quietly replaced by the built-ins.
+
+**A scanner that has to log in** gets its login from a file, and the profile names the
+file. Extra arguments go on the scanner's command line, which every program on the machine
+can read during the scan, and the run keeps them in its evidence. So a profile with a login
+in them is refused: an option such as `--auth` or `--token`, any header, `password=…` inside
+another value, and a login inside an address. A bare word after an option Squawk does not
+know gets through.
+
+```toml
+[scanners.schemathesis]
+extra_args = ["--auth-wfc", "/home/you/.config/squawk/api-login.json"]
+
+[scanners.nuclei]
+extra_args = ["-secret-file", "/home/you/.config/squawk/nuclei-login.yaml"]
+```
+
+Write the whole path, because a scanner starts in the run's own folder, and make the file
+yours alone (`chmod 600`). The first file, for an API that takes a token in a header:
+
+```json
+{"auth": [{"name": "me", "fixedHeaders": [
+  {"name": "Authorization", "value": "Bearer YOUR-TOKEN"}]}]}
+```
+
+And the second:
+
+```yaml
+static:
+  - type: header
+    domains: ["app.example:3000"]
+    headers:
+      - key: Authorization
+        value: Bearer YOUR-TOKEN
+```
+
+trivy reads a registry login from `TRIVY_USERNAME` and `TRIVY_PASSWORD`. ZAP cannot be given
+a login yet. `authdast` tests an app behind one.
 
 **Verify:** with the file above, `config show activeprobe
 http://127.0.0.1:3000` prints the table shown; `run activeprobe --target

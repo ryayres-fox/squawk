@@ -2,6 +2,7 @@
 
 import calendar
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -40,7 +41,7 @@ def _fetch_feed(url: str, timeout: int = 90,
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 -- https only, checked above
             return resp.read(), ""
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, http.client.HTTPException) as exc:     # the last: cut partway
         return None, str(exc)
 
 
@@ -91,15 +92,22 @@ def _parse_epss(text: str) -> Dict[str, Tuple[float, float]]:
 
 def update_feeds(root: str) -> Tuple[bool, List[str]]:
     """Refresh both feeds into <evidence>/feeds/ and write a provenance record
-    (when, from where, sha256, size, entry count). Returns (all_ok, lines)."""
+    (when, from where, sha256, size, entry count). Returns (all_ok, lines).
+
+    Each feed has its own time. One that could not be fetched keeps its old file and its old
+    record: a failed refresh made 60 days old read as today (2026-12-29)."""
     import gzip
     fdir = os.path.join(root, FEEDS_DIRNAME)
+    now = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     try:
         os.makedirs(fdir, exist_ok=True)
         os.chmod(fdir, 0o700)
     except OSError as exc:
         return False, ["feeds: cannot create %s: %s" % (fdir, exc)]
-    record: Dict[str, Any] = {"fetched_at": time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())}
+    record = _feed_record(root)
+    for name in ("kev", "epss"):
+        if name in record:
+            record[name] = {**record[name], "fetched_at": _fetched_at(record, name)}
     lines: List[str] = []
     ok = True
     for name, url in (("kev", KEV_URL), ("epss", EPSS_URL)):
@@ -124,17 +132,58 @@ def update_feeds(root: str) -> Tuple[bool, List[str]]:
             LOG.warning("GAP feed %s parsed to 0 entries", name)
             continue
         dest = os.path.join(fdir, "kev.json" if name == "kev" else "epss.csv")
-        with open(dest, "wb") as fh:
-            fh.write(blob)
-        record[name] = {"url": url, "sha256": hashlib.sha256(blob).hexdigest(),
+        try:
+            with open(dest + ".tmp", "wb") as fh:
+                fh.write(blob)
+            os.replace(dest + ".tmp", dest)
+        except OSError as exc:
+            ok = False
+            lines.append("  gap  %-5s cannot be written: %s" % (name, exc))
+            continue
+        record[name] = {"url": url, "fetched_at": now, "sha256": hashlib.sha256(blob).hexdigest(),
                         "bytes": len(blob), "entries": entries}
         lines.append("  ok   %-5s %d entries, %d bytes, sha256 %s" %
                      (name, entries, len(blob), record[name]["sha256"][:16]))
         LOG.info("feed %s refreshed: %d entries sha256=%s", name, entries,
                  record[name]["sha256"][:16])
-    with open(os.path.join(fdir, "feeds.json"), "w", encoding="utf-8") as fh:
-        json.dump(record, fh, indent=2, sort_keys=True)
+    # An older Squawk reads one time for both. It gets the older of the two.
+    times = [record[n]["fetched_at"] for n in ("kev", "epss")
+             if n in record and record[n]["fetched_at"]]
+    record["fetched_at"] = min(times) if times else None
+    try:
+        _write_json_atomic(os.path.join(fdir, "feeds.json"), record)
+    except OSError as exc:
+        return False, [*lines, "  gap  feeds cannot write feeds.json: %s" % exc]
     return ok, lines
+
+
+def _feed_record(root: str) -> Dict[str, Any]:
+    """What `feeds.json` says of each feed, {} when it says nothing readable."""
+    try:
+        with open(os.path.join(root, FEEDS_DIRNAME, "feeds.json"), encoding="utf-8") as fh:
+            rec = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(rec, dict):
+        return {}
+    return {k: v for k, v in rec.items() if k == "fetched_at" or isinstance(v, dict)}
+
+
+def _fetched_at(record: Dict[str, Any], name: str) -> Optional[str]:
+    """When one feed was fetched. A record of before 0.21.0 has one time for both, and that
+    was the time of the last try, whether or not it worked."""
+    at = (record.get(name) or {}).get("fetched_at") or (
+        record.get("fetched_at") if name in record else None)
+    return str(at) if at else None
+
+
+def _days_since(stamp: object) -> Optional[int]:
+    """Whole days since a time as this module writes it (UTC), None when it is not one."""
+    try:
+        at = calendar.timegm(time.strptime(str(stamp or ""), "%Y%m%dT%H%M%SZ"))
+        return max(0, int((time.time() - at) // 86400))
+    except (ValueError, OverflowError):
+        return None
 
 
 def load_feeds(root: str) -> dict:
@@ -166,20 +215,15 @@ def load_feeds(root: str) -> dict:
 def feed_ages(root: str) -> List[Tuple[str, Optional[int], str]]:
     """(feed, age_in_days, detail), mirroring vuln_db_ages so the doctor and
     the ranking report a missing or stale feed the same way as a stale DB."""
-    feeds = load_feeds(root)
-    age: Optional[int] = None
-    if feeds.get("fetched_at"):
-        try:
-            t = time.strptime(feeds["fetched_at"], "%Y%m%dT%H%M%SZ")
-            age = max(0, int((time.time() - time.mktime(t)) // 86400))
-        except (ValueError, OverflowError):
-            age = None
+    feeds, record = load_feeds(root), _feed_record(root)
     out: List[Tuple[str, Optional[int], str]] = []
     for name in ("kev", "epss"):
         if not feeds.get(name):
             out.append((name, None, "not fetched yet"))
         else:
-            out.append((name, age, "" if age is not None else "record unreadable"))
+            age = _days_since(_fetched_at(record, name))
+            out.append((name, age, "" if age is not None else
+                        "when it was fetched is not on record"))
     return out
 
 
@@ -675,9 +719,10 @@ def _parse_osv(doc: dict) -> dict:
         url = str(r.get("url", "")).strip()
         if url:
             refs.append({"type": str(r.get("type", "WEB")).upper(), "url": url})
+    aliases = doc.get("aliases")
+    held = aliases if isinstance(aliases, list) else []
     return {"summary": str(doc.get("summary") or doc.get("details") or "")[:1200],
-            "aliases": sorted({str(a) for a in _rows(doc.get("aliases")) if a}
-                              | {str(doc.get("id"))} - {""}),
+            "aliases": sorted({a for a in [*held, doc.get("id")] if isinstance(a, str) and a}),
             "references": refs[:40]}
 
 
@@ -753,6 +798,18 @@ def cvss_words(vector: str) -> List[str]:
     return out
 
 
+def _still_to_fetch(root: str, cve: str) -> bool:
+    """Whether a CVE has no cached detail, or has it from one source of two because the other
+    did not answer. A CVE the source does not have is an answer (404)."""
+    held = load_intel(root, cve)
+    if held is None:
+        return True
+    sources = held.get("sources")
+    said = sources.values() if isinstance(sources, dict) else ()
+    errors = [str(s["error"]) for s in said if isinstance(s, dict) and s.get("error")]
+    return any("404" not in e for e in errors)
+
+
 def fetch_intel(root: str, cves: List[str], force: bool = False,
                 api_key: Optional[str] = None,
                 sleep=None) -> Tuple[bool, List[str]]:
@@ -775,7 +832,7 @@ def fetch_intel(root: str, cves: List[str], force: bool = False,
     napper = sleep if sleep is not None else time.sleep
     spacing = NVD_SPACING_WITH_KEY if api_key else NVD_SPACING_NO_KEY
     wanted = sorted({c.upper() for c in cves if c})
-    todo = [c for c in wanted if force or load_intel(root, c) is None]
+    todo = [c for c in wanted if force or _still_to_fetch(root, c)]
     lines = ["  %d CVE(s) in the estate, %d already cached, %d to fetch"
              % (len(wanted), len(wanted) - len(todo), len(todo))]
     if not todo:
@@ -785,12 +842,14 @@ def fetch_intel(root: str, cves: List[str], force: bool = False,
                      "about %d minute(s)" % (spacing, max(1, int(len(todo) * spacing / 60))))
     ok = True
     got = 0
+    failed: Dict[str, int] = {}
     for n, cve in enumerate(todo):
         doc: Dict[str, Any] = {"cve": cve, "sources": {},
                                "fetched_at": time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())}
         blob, err = _fetch_feed(OSV_URL % cve, timeout=30)
         if blob is None:
             doc["sources"]["osv"] = {"url": OSV_URL % cve, "error": err}
+            failed["OSV"] = failed.get("OSV", 0) + 1
         else:
             doc["sources"]["osv"] = {"url": OSV_URL % cve, "bytes": len(blob),
                                      "sha256": hashlib.sha256(blob).hexdigest()}
@@ -802,6 +861,7 @@ def fetch_intel(root: str, cves: List[str], force: bool = False,
             headers={"apiKey": api_key} if api_key else None)
         if blob is None:
             doc["sources"]["nvd"] = {"url": NVD_URL % cve, "error": err}
+            failed["NVD"] = failed.get("NVD", 0) + 1
             ok = False
         else:
             doc["sources"]["nvd"] = {"url": NVD_URL % cve, "bytes": len(blob),
@@ -814,7 +874,10 @@ def fetch_intel(root: str, cves: List[str], force: bool = False,
         except OSError as exc:
             ok = False
             lines.append("  gap  %s: cannot cache: %s" % (cve, exc))
-    lines.append("  ok   cached detail for %d of %d" % (got, len(todo)))
+    lines.append("  %-4s cached detail for %d of %d%s" % (
+        "ok" if ok and not failed else "gap", got, len(todo), "".join(
+            ", and %s did not answer for %d, asked again next time" % (source, n)
+            for source, n in sorted(failed.items()))))
     LOG.info("intel: fetched %d of %d CVE(s)", got, len(todo))
     return ok, lines
 
@@ -856,29 +919,16 @@ def intel_provenance(root: str) -> List[dict]:
     # MITRE publishes the CWE catalogue a few times a year, so it is stale at
     # 120 days, not at the week that suits KEV.
     cat = load_cwe(root) or {}
-    cwe_age = None
-    if cat.get("fetched_at"):
-        try:
-            t = time.strptime(str(cat["fetched_at"]), "%Y%m%dT%H%M%SZ")
-            cwe_age = max(0, int((time.time() - calendar.timegm(t)) // 86400))
-        except (ValueError, OverflowError):
-            cwe_age = None
     out.append({"source": "MITRE CWE", "state": "ok" if cat else "not fetched",
-                "age_days": cwe_age, "entries": cat.get("entries"),
+                "age_days": _days_since(cat.get("fetched_at")), "entries": cat.get("entries"),
                 "url": cat.get("url", ""), "sha256": cat.get("sha256", ""),
                 "stale_days": 120})
     att = load_attack(root) or {}
     src = (att.get("sources") or {}).get("attack") or {}
-    att_age = None
-    if att.get("fetched_at"):
-        try:
-            t = time.strptime(str(att["fetched_at"]), "%Y%m%dT%H%M%SZ")
-            att_age = max(0, int((time.time() - calendar.timegm(t)) // 86400))
-        except (ValueError, OverflowError):
-            att_age = None
     out.append({"source": "MITRE CAPEC + ATT&CK%s" % (" %s" % src["version"]
                                                      if src.get("version") else ""),
-                "state": "ok" if att else "not fetched", "age_days": att_age,
+                "state": "ok" if att else "not fetched",
+                "age_days": _days_since(att.get("fetched_at")),
                 "entries": src.get("entries"), "url": src.get("url", ""),
                 "sha256": src.get("sha256", ""), "stale_days": 120})
     return out
@@ -909,7 +959,7 @@ def kev_recent(feeds: dict, days: int = 30, now: Optional[float] = None) -> List
     out = []
     for cve, entry in (feeds.get("kev") or {}).items():
         try:
-            when = time.mktime(time.strptime(entry.get("added", ""), "%Y-%m-%d"))
+            when = calendar.timegm(time.strptime(entry.get("added", ""), "%Y-%m-%d"))
         except (ValueError, TypeError):
             continue
         if when >= cutoff:

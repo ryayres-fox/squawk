@@ -27,6 +27,7 @@ from squawk.decisions import current_decisions, record_decision, summarize
 from squawk.engagements import hide_report, remove_engagement, unhide_report
 from squawk.engine import profile_for
 from squawk.evidence import count_runs, list_runs, load_findings, unreadable_runs
+from squawk.logins import masked
 from squawk.markup import E, empty_state
 from squawk.report import (
     AUDIENCES,
@@ -663,7 +664,7 @@ class SquawkHandler(BaseHTTPRequestHandler):
             if ok and probes_a_named_port(service):
                 ok, reason = dast_target_live(target)
             if not ok:
-                self._refuse_run("DAST target %s: %s" % (target, reason),
+                self._refuse_run("DAST target %s: %s" % (masked(target), reason),
                                  "DAST target refused", reason)
                 return None
         return target, base

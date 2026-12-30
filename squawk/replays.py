@@ -15,6 +15,8 @@ looked at here:
 - the API says that what the request asks for is not there (404), and it was there when the
   finding was recorded: that counts as nothing too. An API started again without its test data
   closed a crash it still had (2026-12-28);
+- the API answers with an error where it gave an answer before: that counts as nothing as
+  well. A wrong body cannot be seen in an API that crashes before it makes one;
 - anything else: it stays open in this run, marked `not_seen` with the reason.
 
 A failure that depends on what else the scan was doing passes on its own, fixed or not:
@@ -48,7 +50,7 @@ from squawk.evidence import (
 from squawk.identities import operation_identity
 from squawk.probes import OPERATOR_KEY
 from squawk.proc import TIMED_OUT, run_cmd
-from squawk.relay import TURNED_AWAY, Scope
+from squawk.relay import TURNED_AWAY, Scope, port_of
 from squawk.scanners import AS_NOBODY
 
 #: Where a run keeps the requests of its open findings, and the list of them.
@@ -73,7 +75,7 @@ _NOT_THE_API = TURNED_AWAY.union(range(300, 400))
 _NOT_THERE = frozenset({404, 410})
 
 #: The options a profile can give the scanner that a replay needs to log in as it did.
-_LOGIN_FLAGS = ("-H", "--header", "-a", "--auth", "--auth-wfc", "--auth-wfc-user")
+_LOGIN_FLAGS = ("--auth-wfc", "--auth-wfc-user")
 
 NO_REQUEST = "no saved request to send again"
 NOT_RECORDED = "what the API answered was not recorded, so a pass cannot be believed"
@@ -96,7 +98,7 @@ class Settled(NamedTuple):
     notes: List[str]
 
 
-class _Open(NamedTuple):
+class Open(NamedTuple):
     """A finding that was open before this scan, as the newest run to hold it has it."""
     finding: dict
     run_id: str
@@ -195,11 +197,11 @@ def _run_requests(man: dict, tool: str) -> Dict[str, List[str]]:
     return out
 
 
-def open_before(root: str, me: dict, tool: str) -> Dict[str, _Open]:
-    """{identity: _Open} for what was open on this target when this run began."""
+def open_before(root: str, me: dict, tool: str) -> Dict[str, Open]:
+    """{identity: Open} for what was open on this target when this run began."""
     open_now = {i: int(h["runs"]) for (t, i), h in remediation_timeline(root, me).items()
                 if t == tool and h["status"] not in ("resolved", "renamed")}
-    out: Dict[str, _Open] = {}
+    out: Dict[str, Open] = {}
     for man in list_runs(root):                            # newest first
         if not set(open_now) - set(out):
             break
@@ -211,7 +213,7 @@ def open_before(root: str, me: dict, tool: str) -> Dict[str, _Open]:
         requests = (_run_requests(man, tool) if wanted and tool in REPLAYED_SCANNERS
                     else {})
         for ident in wanted:
-            out[ident] = _Open(here[ident], man["run_id"], requests.get(ident, []),
+            out[ident] = Open(here[ident], man["run_id"], requests.get(ident, []),
                                open_now[ident])
     return out
 
@@ -241,6 +243,10 @@ def _untested(request: str, answers: Dict[str, Dict[int, int]]) -> str:
         if away:
             return ("the API answered HTTP %d in place of running it, so nothing was tested"
                     % away[0])
+        failing = sorted(s for s in now if s >= 400)
+        if failing and isinstance(was, int) and was < 400:
+            return ("the API answered HTTP %d where it answered HTTP %d before, so nothing was "
+                    "tested" % (failing[0], was))
     return ""
 
 
@@ -260,7 +266,8 @@ class _Sender:
         try:
             urls = [step["url"] for step in doc["sequence"]] + [about["schema_location"]]
             urls += [about["base_url"]] if about.get("base_url") else []
-            return not all(self._scope.holds(urlparse(str(u)).hostname or "") for u in urls)
+            return not all(self._scope.holds(at.hostname or "", port_of(at))
+                           for at in (urlparse(str(u)) for u in urls))
         except (KeyError, TypeError, ValueError, AttributeError):
             return True
 
@@ -324,12 +331,12 @@ def _login_args(extra_args: List[str]) -> List[str]:
     for i, arg in enumerate(extra_args):
         if arg in _LOGIN_FLAGS:
             out += extra_args[i:i + 2]
-        elif arg.startswith(tuple(f + "=" for f in _LOGIN_FLAGS if f.startswith("--"))):
+        elif arg.startswith(tuple(f + "=" for f in _LOGIN_FLAGS)):
             out.append(arg)
     return out
 
 
-def _judge(before: _Open, sender: _Sender) -> Tuple[str, str]:
+def _judge(before: Open, sender: _Sender) -> Tuple[str, str]:
     """What sending a missing finding's requests again says of it: "failed" with a mark
     for `_marked`, "passed", or "unknown" with the reason. It is fixed only when every
     request passes, and only when a pass means something."""
@@ -352,7 +359,7 @@ def _judge(before: _Open, sender: _Sender) -> Tuple[str, str]:
     return "passed", ""
 
 
-def carried(before: _Open, not_seen: str = "") -> Finding:
+def carried(before: Open, not_seen: str = "") -> Finding:
     """An earlier run's finding, for this run: seen by its own request, or `not_seen`
     with the reason."""
     f = before.finding
@@ -530,6 +537,7 @@ __all__ = [
     'REPEATS',
     'REPLAYS_DIR',
     'SEEN_ONCE',
+    'Open',
     'Settled',
     'carried',
     'keep_unjudged',
