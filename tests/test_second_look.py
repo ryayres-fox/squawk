@@ -331,6 +331,19 @@ class TestTheSecondScanFails:
         tree.scan(dies=True)
         assert "rest_read" not in tree.row["ran"] and tree.status(A) == "open"
 
+    def test_the_same_for_one_that_reads_a_kind_together(self, tree, monkeypatch):
+        """Its second look counts with a file not read, and a failed one takes the mark away."""
+        monkeypatch.setattr(engine, "FILE_BY_FILE", frozenset())
+        monkeypatch.setattr(engine, "KIND_BY_KIND", frozenset({"bandit"}))
+        monkeypatch.setattr(engine, "kinds_held", lambda files: ["rust"] if files else None)
+        tree.put("app.py", "bug:A\n")
+        tree.put("broken.py", "x\n")
+        tree.put(".bandit", "skip A\n")
+        assert set(tree.scan()) == {A} and "failed" not in tree.look
+        assert tree.row["ran"]["kinds_unread"] == ["rust"]
+        tree.scan(dies=True)
+        assert "failed" in tree.look and "kinds_unread" not in tree.row["ran"]
+
     def test_no_way_to_ask_is_a_gap_with_the_reason(self, tree, monkeypatch):
         def refuse(*_a):
             raise second_look.CannotLook("there is no way")

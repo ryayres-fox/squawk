@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
+import zipfile
 from typing import ClassVar, Dict
 
 import pytest
@@ -475,6 +476,9 @@ class TestTheZipappCarriesItsInstaller:
             assert oct(os.stat(path).st_mode & 0o777) == "0o700", \
                 "an extracted script other users can read or write"
             assert open(path, encoding="utf-8").read().startswith("#!")
+            locks = os.path.join(os.path.dirname(path), "squawk", "locks")
+            assert sorted(os.listdir(locks)) == sorted(
+                "%s.txt" % t for t in squawk.installer.PIPX_TOOLS)
         finally:
             shutil.rmtree(os.path.dirname(path), ignore_errors=True)
 
@@ -582,7 +586,6 @@ class TestTheZipappTellsTheTruthAboutExitCodes:
     def test_its_entry_point_passes_the_code_on(self, tmp_path):
         """The bug was one missing `sys.exit`, so the file is worth asserting
         as well as the behaviour — a future `-m` flag would put it back."""
-        import zipfile
         pyz = self._build(tmp_path)
         with zipfile.ZipFile(pyz) as z:
             entry = z.read("__main__.py").decode()
@@ -592,7 +595,6 @@ class TestTheZipappTellsTheTruthAboutExitCodes:
     def test_it_carries_every_module_and_static_file(self, tmp_path):
         """The archive is the package as it is in the checkout, byte for byte.
         A stylesheet left out would stop the one-file app from starting."""
-        import zipfile
         here = os.path.dirname(ENTRY)
         with zipfile.ZipFile(self._build(tmp_path)) as z:
             packed = {n: z.read(n) for n in z.namelist()}
@@ -623,7 +625,7 @@ class TestAnInstalledPackageIsWhole:
                 for base, _dirs, names in os.walk(os.path.join(here, "squawk"))
                 if "__init__.py" in names]
         assert sorted(named) == sorted(real)
-        assert re.search(r'^squawk = \["static/\*"\]$', text, re.M), text
+        assert re.search(r'^squawk = \["static/\*", "locks/\*"\]$', text, re.M), text
 
 
 class TestEveryBuildSaysWhichCommit:
@@ -667,7 +669,6 @@ class TestEveryBuildSaysWhichCommit:
             squawk.__version__, want)
 
     def test_the_zipapp_names_the_commit_it_was_built_from(self, tmp_path):
-        import zipfile
         want = self._expected()
         pyz = TestTheZipappTellsTheTruthAboutExitCodes._build(tmp_path)
         with zipfile.ZipFile(pyz) as z:
@@ -815,8 +816,35 @@ def _cut(src: str, *names: str) -> str:
                           for n in names)
 
 
-INSTALL_FUNCS = ("pin_release", "pin_version", "ver_arg", "at_pin", "runs_at_pin",
-                 "sha256_of", "install_release", "install_pinned")
+def _locks() -> str:
+    return os.path.join(os.path.dirname(squawk.__file__), "locks")
+
+
+def _pinned(tool: str) -> str:
+    return re.search(r"(?m)^pipx +%s +(\S+)$" % tool, _installer_src()).group(1)
+
+
+def _wheel(shelf, name: str, version: str, needs: str) -> str:
+    """A package of one module with a command, as a wheel in `shelf`. Returns its sha256."""
+    info = "%s-%s.dist-info/" % (name, version)
+    path = shelf / ("%s-%s-py3-none-any.whl" % (name, version))
+    files = {
+        name + ".py": "def main():\n    print('%s %s')\n" % (name, version),
+        info + "METADATA": "Metadata-Version: 2.1\nName: %s\nVersion: %s\n%s" % (
+            name, version, needs),
+        info + "WHEEL": "Wheel-Version: 1.0\nGenerator: t\nRoot-Is-Purelib: true\n"
+                        "Tag: py3-none-any\n",
+        info + "entry_points.txt": "[console_scripts]\n%s = %s:main\n" % (name, name)}
+    files[info + "RECORD"] = "".join("%s,,\n" % n for n in [*files, info + "RECORD"])
+    with zipfile.ZipFile(path, "w") as zf:
+        for member, text in files.items():
+            zf.writestr(member, text)
+    return _sha(path)
+
+
+INSTALL_FUNCS = ("pin_release", "pin_version", "ver_arg", "at_pin", "sha256_of", "is_checked",
+                 "note_install", "leave_alone", "runs_at_pin", "install_release",
+                 "install_pinned")
 
 
 def _bash(script: str) -> "subprocess.CompletedProcess[str]":
@@ -824,6 +852,11 @@ def _bash(script: str) -> "subprocess.CompletedProcess[str]":
         pytest.skip("bash and tar are needed to run the installer's functions")
     return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
                           timeout=60)
+
+
+def _note(dest):
+    """Where the harness has the installer note what it installed."""
+    return dest.parent / "state" / "installed.txt"
 
 
 def _harness(dest, body: str, mode: str = "install", served: str = "",
@@ -839,9 +872,9 @@ def _harness(dest, body: str, mode: str = "install", served: str = "",
         "curl() { local out=''; while [ $# -gt 0 ]; do case \"$1\" in -o) out=\"$2\"; shift ;; "
         "http*|file*) echo \"fetch $1\" ;; esac; shift; done; cp %s \"$out\"; }\n"
         "MODE=%s; PRIV=none; SUDO=''; REL_OS=linux; REL_ARCH=arm64; REL_DIR=%s\n"
-        "PATH=%s/usr/bin:/bin\n%s\n%s\n"
-        % (served or "/dev/null", mode, dest, extra_path, _cut(_installer_src(), *INSTALL_FUNCS),
-           body))
+        "INSTALLED=%s\nPATH=%s/usr/bin:/bin\n%s\n%s\n"
+        % (served or "/dev/null", mode, dest, _note(dest), extra_path,
+           _cut(_installer_src(), *INSTALL_FUNCS), body))
 
 
 def _sha(p) -> str:
@@ -899,7 +932,6 @@ class TestTheReleaseInstaller:
     def test_a_binary_inside_a_checked_zip_is_installed(self, tmp_path):
         """nuclei ships a zip; a member that is not there is refused rather
         than installing something else."""
-        import zipfile
         if not shutil.which("unzip"):
             pytest.skip("unzip is needed to unpack nuclei's zip")
         payload = b"#!/bin/sh\necho 'Nuclei Engine Version: v9.9.9'\n"
@@ -933,8 +965,13 @@ class TestTheReleaseInstaller:
         said = _bash(_harness(dest, call, mode="update", served=str(new),
                               extra_path="%s:" % ahead)).stdout
         assert (dest / "hadolint").exists() and "ok hadolint" not in said, said
-        assert "!! hadolint — 9.9.9 is installed, and a scan still runs %s/hadolint" % ahead in said
+        assert "9.9.9 is installed in %s, and a scan still runs %s/hadolint" % (dest, ahead) in said
         assert '"at_pin":false' in said.replace("\\", "") and "rc 1" in said
+        # One of the same version in the way is another copy all the same.
+        (ahead / "hadolint").write_text("#!/bin/sh\necho 'Haskell Dockerfile Linter 9.9.9'\n")
+        said = _bash(_harness(dest, call, mode="update", served=str(new),
+                              extra_path="%s:" % ahead)).stdout
+        assert "a scan still runs %s/hadolint" % ahead in said and "rc 1" in said, said
         # And with nothing in the way, over an older copy in the same folder.
         (ahead / "hadolint").unlink()
         (dest / "hadolint").write_text("#!/bin/sh\necho 1.0.0\n")
@@ -942,17 +979,135 @@ class TestTheReleaseInstaller:
                               extra_path="%s:" % dest)).stdout
         assert "ok hadolint" in said and "!!" not in said and "rc 0" in said, said
 
+    @pytest.mark.parametrize("known", [True, False])
+    def test_the_key_that_signs_gh_has_to_be_the_pinned_one(self, tmp_path, known):
+        key = tmp_path / "key.gpg"
+        key.write_text("a key")
+        step = re.search(r'(?ms)^  GHKEY="\$\(mktemp\)"\n.*?^  fi\n', _installer_src()).group(0)
+        call = ("pin_version() { echo %s; }\ndpkg() { echo arm64; }\n"
+                "SUDO=run\nrun() { echo \"root: $*\"; }\n"
+                "pm_refresh() { :; }\npm_install() { :; }\n%s") % (
+            _sha(key) if known else "0" * 64, step)
+        said = _bash(_harness(tmp_path / "bin", call, served=str(key))).stdout
+        assert ("root: install -D -m 0644" in said) is known, said
+        assert ("not the pinned one; nothing was added" in said) is not known
+
     def test_a_pipx_install_is_held_to_the_copy_a_scan_runs(self, tmp_path):
         """pipx says it worked; the copy on PATH is another one."""
         ahead = tmp_path / "ahead"
         ahead.mkdir()
         (ahead / "bandit").write_text("#!/bin/sh\necho bandit 1.0.0\n")
         (ahead / "bandit").chmod(0o755)
-        call = "pipx() { return 0; }\n%s\npipx_pinned bandit; echo \"rc $?\"" % (
-            _cut(_installer_src(), "pipx_pinned"))
+        call = ("pipx() { return 0; }\nHOME=%s\nLOCKS=%s\n%s\n"
+                "pipx_pinned bandit; echo \"rc $?\"") % (
+            tmp_path, _locks(), _cut(_installer_src(), "pipx_pinned"))
         said = _bash(_harness(tmp_path / "bin", call, mode="update",
                               extra_path="%s:" % ahead)).stdout
         assert "a scan still runs %s/bandit" % ahead in said and "rc 1" in said, said
+
+    def test_a_changed_lock_installs_the_tool_again(self, tmp_path):
+        """A dependency was fixed in the lock and the tool's own version stayed: no machine
+        that had the tool got the fix."""
+        bins, locks, home = tmp_path / "bin", tmp_path / "locks", tmp_path / "home"
+        for folder in (bins, locks):
+            folder.mkdir()
+        (locks / "bandit.txt").write_text("one\n")
+        tool = "#!/bin/sh\\necho bandit %s\\n" % _pinned("bandit")
+        call = ("pipx() { case $1 in install) echo INSTALL >> %s; printf '%s' > %s/bandit; "
+                "chmod +x %s/bandit;; environment) echo %s;; upgrade-shared) echo \"$2\" >> %s;; "
+                "esac; }\nLOCKS=%s\nHOME=%s\n%s\n%s\n" % (
+                    tmp_path / "log", tool, bins, bins, bins, tmp_path / "log", locks, home,
+                    _cut(_installer_src(), "pipx_pinned"),
+                    "MODE=%s; pipx_pinned bandit; echo rc $?"))
+
+        def run(mode):
+            return _bash(_harness(bins, call.replace("MODE=%s", "MODE=" + mode),
+                                  extra_path="%s:" % bins)).stdout
+        assert "rc 0" in run("install") and "installs it again" not in run("update")
+        (locks / "bandit.txt").write_text("two\n")
+        assert "--update installs it again" in run("install")
+        assert "Installing it again" in run("update") and "Installing" not in run("update")
+        log = (tmp_path / "log").read_text().splitlines()
+        assert log.count("INSTALL") == 2
+        assert log[0].startswith("--pip-args=--constraint /"), "pipx's own pip is held too"
+
+    @pytest.mark.parametrize("said,why", [
+        ("ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM", "refused: a package does not have"),
+        ("  x Hash mismatch for `pyyaml`", "refused: a package does not have"),
+        ("ERROR: Hashes are required in --require-hashes mode", "Run: pipx upgrade-shared"),
+        ("noise\nERROR: no matching distribution\n", "ERROR: no matching distribution"),
+        ("", "pipx gave no reason")])
+    def test_a_refused_pipx_install_says_why(self, tmp_path, said, why):
+        """It said "failed", and the advice was about the Python version."""
+        call = ("pipx() { [ \"$1\" = install ] && { printf '%%s' '%s'; return 1; }; return 0; }\n"
+                "LOCKS=%s\n%s\npipx_pinned bandit; echo \"rc $?\"" % (
+                    said, _locks(), _cut(_installer_src(), "pipx_pinned")))
+        out = _bash(_harness(tmp_path / "bin", call)).stdout
+        assert "!! bandit" in out and why in out and "rc 1" in out, out
+
+    def test_no_lock_and_nothing_is_installed(self, tmp_path):
+        call = "pipx() { echo CALLED; }\nLOCKS=%s\n%s\npipx_pinned bandit; echo \"rc $?\"" % (
+            tmp_path, _cut(_installer_src(), "pipx_pinned"))
+        out = _bash(_harness(tmp_path / "bin", call)).stdout
+        assert "its lock file is missing" in out and "rc 1" in out and "CALLED" not in out, out
+
+    def test_pipx_is_handed_a_lock_whose_path_needs_no_quotes(self, tmp_path):
+        """pipx 1.7.1 stops with "No closing quotation" at a path in quotes."""
+        locks, temp = tmp_path / "a folder", tmp_path / "tmp"
+        locks.mkdir()
+        temp.mkdir()
+        (locks / "bandit.txt").write_text("the lock\n")
+        call = ("export TMPDIR=%s\npipx() { [ \"$1\" = install ] || return 0\n"
+                "  echo \"<$4>\" > %s; cat \"${4#--pip-args=--constraint }\" >> %s; }\n"
+                "LOCKS='%s'\n%s\npipx_pinned bandit" % (
+                    temp, tmp_path / "said", tmp_path / "said", locks,
+                    _cut(_installer_src(), "pipx_pinned")))
+        _bash(_harness(tmp_path / "bin", call))
+        first, lock = (tmp_path / "said").read_text().splitlines()
+        assert re.fullmatch(r"<--pip-args=--constraint [\w./-]+>", first), first
+        assert lock == "the lock"
+        assert not list(temp.iterdir()), "the copy is left behind"
+
+    @pytest.mark.parametrize("fault,code", [
+        (None, 0), ("tool", 1), ("library", 1), ("missing", 1)])
+    def test_the_real_pipx_refuses_a_package_that_is_not_the_locked_one(
+            self, tmp_path, fault, code):
+        """Offline, with two packages made here: a scanner and the library it needs."""
+        if not shutil.which("pipx"):
+            pytest.skip("pipx is not installed here")
+        shelf, locks, home = (tmp_path / n for n in ("shelf", "locks", "home"))
+        shelf.mkdir()
+        locks.mkdir()
+        lines = []
+        for name, version, needs in (("bandit", _pinned("bandit"), "Requires-Dist: squawklib\n"),
+                                     ("squawklib", "1.0", "")):
+            sha = _wheel(shelf, name, version, needs)
+            if fault == {"bandit": "tool", "squawklib": "library"}[name]:
+                sha = "0" * 64
+            if not (fault == "missing" and name == "squawklib"):
+                lines.append("%s==%s --hash=sha256:%s\n" % (name, version, sha))
+        (locks / "bandit.txt").write_text("".join(lines))
+        shared = subprocess.run(["pipx", "environment", "--value", "PIPX_SHARED_LIBS"],
+                                capture_output=True, text=True).stdout.strip()
+        if not os.path.isabs(shared) or not os.path.isdir(shared):
+            # An empty one means the current folder to pipx, which clears it first.
+            pytest.skip("pipx has no shared libraries yet, and offline it cannot make them")
+        env = dict(os.environ, PIPX_HOME=str(home), PIPX_BIN_DIR=str(tmp_path / "bin"),
+                   PIPX_MAN_DIR=str(tmp_path / "man"), PIPX_SHARED_LIBS=shared,
+                   PIP_NO_INDEX="1", PIP_FIND_LINKS=str(shelf), UV_NO_INDEX="1",
+                   UV_FIND_LINKS=str(shelf), UV_CACHE_DIR=str(tmp_path / "uv"))
+        call = "LOCKS=%s\n%s\npipx_pinned bandit; echo \"rc $?\"" % (
+            locks, _cut(_installer_src(), "pipx_pinned"))
+        ahead = "%s:%s:" % (tmp_path / "bin", os.path.dirname(shutil.which("pipx") or ""))
+        script = _harness(tmp_path / "rel", call, mode="install", extra_path=ahead)
+        # The bandit of this machine must not stand in for the one made here.
+        script = script.replace('have() { ', 'have() { [ "$1" != bandit ] || return 1; ', 1)
+        out = subprocess.run(["bash", "-c", script], env=env, cwd=str(tmp_path),
+                             capture_output=True, text=True, timeout=60).stdout
+        assert "rc %d" % code in out, out
+        assert (tmp_path / "bin" / "bandit").exists() is (code == 0), out
+        if fault in ("tool", "library"):
+            assert "refused: a package does not have the sha256" in out, out
 
     def test_the_installer_fetches_nuclei_templates(self):
         src = _installer_src()
@@ -1042,12 +1197,34 @@ class TestTheToolbenchIsPinned:
         assert words.index(counted.group(1)) == len(self._tools("RELEASE_TOOLS"))
         assert words.index(counted.group(2)) == len(self._tools("PIPX_TOOLS"))
 
+    @staticmethod
+    def _lock(tool):
+        path = os.path.join(os.path.dirname(squawk.__file__), "locks", tool + ".txt")
+        with open(path, encoding="utf-8") as fh:
+            return [e.split() for e in re.split(r"(?m)^(?=\S)", re.sub(
+                r"(?m)^\s*#.*\n", "", fh.read()).replace("\\\n", " ")) if e.strip()]
+
+    def test_every_pipx_scanner_has_a_lock_with_a_hash_for_each_package(self):
+        """`dev/lock.sh` writes them. A pin moved without its lock fails here."""
+        tools = self._tools("PIPX_TOOLS")
+        assert tuple(tools) == squawk.installer.PIPX_TOOLS
+        here = os.path.join(os.path.dirname(squawk.__file__), "locks")
+        assert sorted(os.listdir(here)) == sorted("%s.txt" % t for t in tools)
+        for _kind, tool, version in self._rows("pipx"):
+            entries = self._lock(tool)
+            assert "%s==%s" % (tool, version) in [e[0] for e in entries]
+            for entry in entries:
+                assert re.fullmatch(r"[\w.-]+==[\w.!+-]+", entry[0]), entry[0]
+                hashes = [w for w in entry if w.startswith("--hash")]
+                assert hashes and all(re.fullmatch(r"--hash=sha256:[0-9a-f]{64}", h)
+                                      for h in hashes), entry[0]
+
     def test_the_shell_lookup_reads_the_table_as_python_does(self):
         """The oracle for the awk lookups: every row, read back through the
         script's own pin_release and pin_version, as split() reads it."""
         calls = ["pin_release %s %s" % (r[1], r[4]) for r in self._rows("release")]
         tools = self._tools("RELEASE_TOOLS") + self._tools("PIPX_TOOLS")
-        calls += ["pin_version %s" % t for t in tools] + ["pin_image zap"]
+        calls += ["pin_version %s" % t for t in (*tools, "pip", "gh")] + ["pin_image zap"]
         src = _installer_src()
         proc = _bash(_cut(src, "pin_release", "pin_version", "pin_image") + "\n".join(calls))
         assert proc.returncode == 0, proc.stderr
@@ -1056,7 +1233,7 @@ class TestTheToolbenchIsPinned:
                  for t in self._tools("RELEASE_TOOLS")]
         want += [next(r[2] for r in self._rows("pipx") if r[1] == t)
                  for t in self._tools("PIPX_TOOLS")]
-        want += [self._rows("image")[0][2]]
+        want += [self._rows("pip")[0][2], self._rows("key")[0][2], self._rows("image")[0][2]]
         assert proc.stdout.splitlines() == want
 
     def test_the_image_pin_is_the_image_squawk_runs(self):
@@ -1073,6 +1250,8 @@ class TestTheToolbenchIsPinned:
         (r"\bsh \"\$tmp\"|\| *(sudo )?(ba)?sh\b", "a downloaded script run"),
         (r"pipx install [^\n]*\"\$1\"(?!==)", "a pipx install with no version"),
         (r"zaproxy:stable", "the ZAP image by its tag"),
+        (r"\n *pipx upgrade-shared(?! --pip-args=.--constraint)", "pipx's own pip at any version"),
+        (r"archive-keyring\.gpg *\\?\n *\|", "a signing key put in place unread"),
     ])
     def test_nothing_is_fetched_unpinned(self, pattern, what):
         code = "\n".join(line for line in _installer_src().splitlines()
@@ -1089,10 +1268,12 @@ class TestTheToolbenchIsPinned:
         ("syft 1.58.0.1", "1.58.0", False),
         ("Version: dev", "0.77.0", False),
         ("syft 1x58y0", "1.58.0", False),
+        ("Application: syft\\nVersion:  1.58.0\\nSchema: 16.1.0", "1.58.0", True),
+        ("syft 1.40.0\\nupdate to 1.58.0", "1.58.0", False),
     ])
     def test_at_pin_matches_the_version_whole(self, tmp_path, output, version, at):
         tool = tmp_path / "faketool"
-        tool.write_text("#!/bin/sh\necho '%s'\n" % output)
+        tool.write_text("#!/bin/sh\nprintf '%%b\\n' '%s'\n" % output)
         tool.chmod(0o755)
         proc = _bash(_cut(_installer_src(), "ver_arg", "at_pin")
                      + "at_pin %s %s && echo AT || echo OFF" % (tool, version))
@@ -1111,12 +1292,49 @@ class TestTheToolbenchIsPinned:
                     if r[1] == "dockle" and r[4] == "linux-arm64")
 
     @pytest.mark.parametrize("mode", ["install", "update"])
-    def test_a_tool_at_its_pin_is_left_alone(self, tmp_path, mode):
-        have = self._fake_tool(tmp_path, self._pinned_dockle()[3])
-        proc = _bash(_harness(tmp_path / "bin", "install_pinned dockle", mode=mode,
-                              extra_path="%s:" % have))
+    def test_a_tool_installed_from_here_is_left_alone(self, tmp_path, mode):
+        row, have = self._pinned_dockle(), self._fake_tool(tmp_path, self._pinned_dockle()[3])
+        proc = _bash(_harness(tmp_path / "bin", "note_install dockle %s %s\ninstall_pinned dockle"
+                              % (row[5], have / "dockle"), mode=mode, extra_path="%s:" % have))
         assert proc.returncode == 0, proc.stdout + proc.stderr
-        assert "fetch" not in proc.stdout and proc.stdout.startswith("ok dockle")
+        assert proc.stdout == "ok dockle\n"
+
+    def test_one_that_only_prints_the_version_is_installed_again(self, tmp_path):
+        """A stand-in that says the right version was called ok, with no download."""
+        have = self._fake_tool(tmp_path, self._pinned_dockle()[3])
+        wrong = tmp_path / "wrong"
+        wrong.write_bytes(b"x")
+        said = _bash(_harness(tmp_path / "bin", "install_pinned dockle", mode="install",
+                              extra_path="%s:" % have)).stdout
+        assert "fetch" not in said and "nothing shows this copy came from a checked" in said
+        assert '"at_pin":true,"checked":false' in said
+        said = _bash(_harness(tmp_path / "bin", "install_pinned dockle; echo rc $?", mode="update",
+                              served=str(wrong), extra_path="%s:" % have)).stdout
+        assert "fetch https" in said and "ok dockle" not in said and "rc 1" in said, said
+
+    @pytest.mark.parametrize("change", ["the program", "the source", "the place"])
+    def test_a_note_holds_for_one_file_from_one_source(self, tmp_path, change):
+        have, source = self._fake_tool(tmp_path, "1.2.3"), "a" * 64
+        other = tmp_path / "other"
+        other.mkdir()
+        body = "note_install dockle %s %s\nis_checked dockle %s || echo NO\n" % (
+            source, have / "dockle", source)
+        body += {"the program": "echo '# more' >> %s\n" % (have / "dockle"),
+                 "the source": "", "the place": "cp %s %s\nPATH=%s:$PATH\n" % (
+                     have / "dockle", other, other)}[change]
+        body += "is_checked dockle %s && echo STILL" % (
+            "b" * 64 if change == "the source" else source)
+        proc = _bash(_harness(tmp_path / "bin", body, extra_path="%s:" % have))
+        assert proc.stdout == "", proc.stdout + proc.stderr
+
+    def test_a_note_replaces_the_one_before_and_keeps_the_others(self, tmp_path):
+        have = self._fake_tool(tmp_path, "1.2.3") / "dockle"
+        _bash(_harness(tmp_path / "bin", "".join(
+            "note_install %s %s\n" % (what, have) for what in
+            ("dockle one", "syft two", "dockle three"))))
+        lines = [x.split(" ") for x in _note(tmp_path / "bin").read_text().splitlines()]
+        assert [(x[0], x[2]) for x in lines] == [("syft", "two"), ("dockle", "three")]
+        assert os.listdir(str(_note(tmp_path / "bin").parent)) == ["installed.txt"]
 
     def test_install_names_a_tool_off_its_pin_and_leaves_it(self, tmp_path):
         have = self._fake_tool(tmp_path, "0.0.1")

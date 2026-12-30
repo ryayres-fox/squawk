@@ -1,5 +1,6 @@
 """The toolbench: what is installed, what an update changed, and the install record."""
 
+import contextlib
 import json
 import os
 import pkgutil
@@ -379,6 +380,8 @@ def last_install_record(evidence_root: str) -> Optional[dict]:
 
 
 INSTALLER_NAME = "install-tools.sh"
+#: The scanners it installs with pipx, each with a lock file in `squawk/locks/`.
+PIPX_TOOLS = ("semgrep", "bandit", "checkov", "zizmor", "schemathesis")
 
 
 def installer_script() -> "Tuple[str, str]":
@@ -394,7 +397,8 @@ def installer_script() -> "Tuple[str, str]":
     So the build copies the script into the package and this reads it back out
     with `pkgutil.get_data`, which works the same for a directory package and
     for one inside a zip. The extracted copy goes to a directory this process
-    owns, mode 0700, and is removed when the installer returns.
+    owns, mode 0700, and is removed when the installer returns. The lock files
+    of the pipx scanners go with it, to where the script looks for them.
     """
     beside = os.path.join(APP_DIR, INSTALLER_NAME)
     if os.path.isfile(beside):
@@ -411,6 +415,14 @@ def installer_script() -> "Tuple[str, str]":
     with open(path, "wb") as fh:
         fh.write(blob)
     os.chmod(path, 0o700)
+    locks = os.path.join(tmp, "squawk", "locks")
+    os.makedirs(locks)
+    for tool in PIPX_TOOLS:         # the script refuses to install one without its lock
+        with contextlib.suppress(OSError, ImportError):
+            lock = pkgutil.get_data("squawk", "locks/%s.txt" % tool)
+            if lock:
+                with open(os.path.join(locks, tool + ".txt"), "wb") as fh:
+                    fh.write(lock)
     return path, "carried inside the app"
 
 
@@ -574,6 +586,7 @@ __all__ = [
     'APT_TRACKED',
     'INSTALLER_NAME',
     'KNOWN_IMAGES',
+    'PIPX_TOOLS',
     'apt_versions',
     'host_facts',
     'image_digests',

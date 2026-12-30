@@ -21,6 +21,10 @@ script inside ZAP wrote down (`zap_hook`):
 - anything else, a page that now answers with a login or an error among it: it stays open in
   this run, marked `not_seen` with the reason.
 
+A finding is one row for a page, and it can be there for `?page=a` and not for `?page=b`. Each
+scan lists some of its addresses. The others are kept beside them (`also_at`) while they still
+give the page, up to a limit, and the finding closes when all of them were asked for.
+
 An alert on another host is no finding of the target. The crawl's browser loads what a page
 loads, and ZAP reports on that too. The report keeps those alerts, and the run does not. A
 finding keeps the names it was found under (`hosts`). One of them that is no longer known to
@@ -46,11 +50,22 @@ ALONE = "alone"
 GONE = "gone"
 #: The names of the target that a finding was found under.
 HOSTS = "hosts"
+#: Addresses an earlier scan listed a finding at, and the last one did not.
+ALSO = "also_at"
+#: How many of them are kept, the newest first: in all, and with the same parameters. A
+#: Socket.IO client makes up a new address for each request, 33 of them in three scans of
+#: Juice Shop. ZAP itself lists five.
+_MOST_ALSO, _MOST_ALIKE = 20, 5
+#: How many were left out for it, in all scans since the finding was opened. The fault may be
+#: at one of them, so a finding that has any is closed by a person.
+LEFT = "also_at_left_out"
 #: What refused the attack's requests in the scan that listed the finding.
 REFUSED = "attack_refused"
 
 #: Answers that say there is no such page.
 _NO_PAGE = frozenset({404, 410})
+#: What an address answers whose session has ended.
+_OVER = 400
 #: Answers that are not the page: a redirect, most often to a login, a refusal, or an error.
 _NOT_THE_PAGE = frozenset(range(300, 600)) - _NO_PAGE
 #: How many of the attack's requests to its page got an answer in that scan. A firewall can
@@ -85,6 +100,8 @@ CUT_OFF = ("%d attack requests to its page got an answer, and %d did when it was
            "something may have cut them off")
 STRANGER = ("the crawl did not come by its page, and ZAP never listed it for whoever asks "
             "without the crawl's cookie")
+NOT_KEPT = ("it was at %d more address(es) than are kept, so not each of them could be asked for "
+            "again")
 API_OPEN = "ZAP's own API was open to the network while it scanned"
 RULE_STOPPED = "ZAP had stopped listing this rule: it had reached its limit"
 
@@ -167,6 +184,11 @@ def _seen_at(f: dict) -> List[str]:
     return [u for u in held if isinstance(u, str) and u] if isinstance(held, list) else []
 
 
+def _also_at(f: dict) -> List[str]:
+    held = (f.get("detail") or {}).get(ALSO)
+    return [u for u in held if isinstance(u, str) and u] if isinstance(held, list) else []
+
+
 def _elsewhere(f: dict, target: _Target) -> bool:
     """Whether a finding is on other hosts only. One that names no host is not."""
     urls = _seen_at(f)
@@ -190,10 +212,13 @@ def _addresses(f: dict, target: _Target) -> List[str]:
     detail = f.get("detail") or {}
     if str(detail.get("method") or "GET").upper() != "GET":
         return []
-    urls = _seen_at(f) or [target.root + str(f.get("path") or "/")]
-    asked = [quote(u.partition("#")[0], safe="%/:?#[]@!$&'()*+,;=~") for u in urls
-             if target.holds(u)]
-    return list(dict.fromkeys(asked))
+    urls = [*(_seen_at(f) or [target.root + str(f.get("path") or "/")]), *_also_at(f)]
+    return list(dict.fromkeys(_as_asked(u) for u in urls if target.holds(u)))
+
+
+def _as_asked(url: str) -> str:
+    """An address as the script in ZAP is given it, and writes it down."""
+    return quote(url.partition("#")[0], safe="%/:?#[]@!$&'()*+,;=~")
 
 
 def _to_attack(f: dict, url: str) -> str:
@@ -407,7 +432,7 @@ def _after_asking(f: dict, urls: List[str], asked: Asked) -> str:
         return NOT_ASKED
     gone = _gone([asked.answered(u) for u in urls], f, asked)
     if gone is not None:
-        return gone
+        return gone or next(filter(None, (_turned_away(asked.answered(u), f) for u in urls)), "")
     detail = f.get("detail") or {}
     if not detail.get(REPEATS):
         return next(filter(None, (_turned_away(asked.answered(u), f) for u in urls)), NOT_ALONE)
@@ -437,7 +462,9 @@ def _why_open(f: dict, scans: int, asked: Asked, target: _Target) -> str:
         if not sent or any("#" in u for u in _seen_at(f)):
             return ONLY_A_BROWSER
     elif method == "GET":
-        return _after_asking(f, _addresses(f, target), asked)
+        left = int(detail.get(LEFT) or 0)
+        return (_after_asking(f, _addresses(f, target), asked)
+                or (NOT_KEPT % left if left else ""))
     if not sent:
         return NOT_SENT % method
     statuses = [r["status"] for r in sent]
@@ -458,13 +485,47 @@ def _key(f: dict) -> Tuple[str, str, str]:
             str((f.get("detail") or {}).get("param") or ""))
 
 
+def _still_there(now: dict, was: dict, asked: Optional[Asked], target: _Target
+                 ) -> Tuple[List[str], int]:
+    """The older addresses of a finding that this scan did not list it at, and how many were
+    ever left out for the limit. One whose session has ended is dropped. One that gave no
+    answer, or a login or an error, is kept, since the fault may still be there: a page that is
+    gone has a rule of its own (`_gone`). An attack is judged by page and parameter, whatever
+    the address, so its finding keeps none."""
+    if (now.get("detail") or {}).get("attack") or _method(now) != "GET":
+        return [], 0
+    listed = {_as_asked(u) for u in _seen_at(now)}
+    kept: Dict[str, str] = {}
+    alike: Dict[Tuple[str, ...], int] = {}
+    left = int((was.get("detail") or {}).get(LEFT) or 0)
+    for url in (*_seen_at(was), *_also_at(was)):
+        at = _as_asked(url)
+        if at in listed or at in kept or not target.holds(url):
+            continue
+        if asked and set(asked.answered(at)) == {_OVER} and _OVER not in _was(was):
+            continue
+        names = tuple(sorted({k for k, _v in parse_qsl(urlsplit(at).query, True)}))
+        if len(kept) == _MOST_ALSO or alike.get(names, 0) == _MOST_ALIKE:
+            left += 1
+            continue
+        kept[at], alike[names] = url, alike.get(names, 0) + 1
+    return list(kept.values()), left
+
+
 def _for_the_next(f: Finding, was: dict, asked: Optional[Asked], target: _Target) -> Finding:
     """The finding with what the scan that will not list it has to know: the names it was
     found under, what its page and the attack on it were answered, and whether ZAP lists it
     for that page by itself, and for whom. One that was not asked for keeps what an earlier
     scan found out."""
-    now, detail, before = f._asdict(), dict(f.detail or {}), was.get("detail") or {}
-    detail[HOSTS] = sorted({_host_of(u) for u in _seen_at(now) if target.holds(u)})
+    detail, before = dict(f.detail or {}), was.get("detail") or {}
+    also, left = _still_there(f._asdict(), was, asked, target)
+    for key, value in ((ALSO, also), (LEFT, left)):
+        detail.pop(key, None)
+        if value:
+            detail[key] = value
+    f = f._replace(detail=detail)
+    now = f._asdict()
+    detail[HOSTS] = sorted({_host_of(u) for u in _seen_at(now) + also if target.holds(u)})
     if asked is None:
         return f._replace(detail=detail)
     got = _statuses(asked, now, target)
@@ -556,6 +617,7 @@ def _notes(record: Dict[str, Any]) -> List[str]:
 __all__ = [
     'ALL_GONE',
     'ALONE',
+    'ALSO',
     'ANSWERED',
     'API_OPEN',
     'CUT_OFF',
@@ -563,9 +625,11 @@ __all__ = [
     'GONE_NOW',
     'HOSTS',
     'HOST_UNKNOWN',
+    'LEFT',
     'NOT_ALONE',
     'NOT_ASKED',
     'NOT_ATTACKED',
+    'NOT_KEPT',
     'NOT_SENT',
     'NOT_WRITTEN',
     'NO_ANSWER',

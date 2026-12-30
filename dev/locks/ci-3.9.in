@@ -1,0 +1,5 @@
+# What the gate installs on Python 3.9, the floor. `dev/lock.sh` writes the .txt beside this
+# file. pytest 9 needs Python 3.10, so this is the newest release that installs here.
+pytest==8.4.2
+hypothesis==6.131.0
+pyyaml==6.0.3

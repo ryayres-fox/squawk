@@ -54,6 +54,7 @@ from squawk.markup import E, script_json
 from squawk.proc import run_cmd
 from squawk.settings import Settings, narrowed
 from squawk.stages import DISPOSITION_SERVICE
+from squawk.unread import HeldBack
 
 __all__ = [
     'ABILITIES',
@@ -1011,7 +1012,7 @@ def _answers_for(man: dict, f: dict, seen_in: dict) -> bool:
     what the scanner had found."""
     tool = str(f.get("scanner") or "")
     return (tool in man.get("_ok_tools", ()) and tool not in man.get("_untested", ())
-            and str(f.get("path") or "") not in man.get("_unread", {}).get(tool, ())
+            and not man.get("_unread", {}).get(tool, HeldBack()).holds(f)
             and not _left_out(man, f, seen_in)[0])
 
 

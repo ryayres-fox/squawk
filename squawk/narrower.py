@@ -18,7 +18,16 @@ import os
 import time
 from typing import Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 
-from squawk.core import LOG, Finding, RunContext, append_chained, walk_chain, writable
+from squawk.core import (
+    LOG,
+    Finding,
+    RunContext,
+    append_chained,
+    contaminated_dirs,
+    is_contaminated,
+    walk_chain,
+    writable,
+)
 from squawk.decisions import NOTE_CAP, who
 from squawk.evidence import (
     SETTINGS_ACCEPTED,
@@ -26,8 +35,13 @@ from squawk.evidence import (
     not_answered,
     sightings,
 )
+from squawk.first_bytes import leaves_out
 from squawk.replays import carried, open_before
 from squawk.settings import Held, Settings, change_in, narrowed, run_settings
+from squawk.unread import HeldBack, is_configuration, places_of
+
+#: In a stage's record: files of a kind its scanner lists only at times, and did not.
+PERHAPS_UNREAD = "perhaps_unread"
 
 SETTINGS_STATES = ("accepted", "withdrawn")
 
@@ -38,8 +52,10 @@ def accepted_settings_path(evidence_root: str) -> str:
 
 
 def settings_digest(held: Settings) -> str:
-    """One hash over a stage's settings."""
-    return hashlib.sha256(json.dumps(held._asdict(), sort_keys=True).encode("utf-8")).hexdigest()
+    """One hash over a stage's settings. Files that were not hashed are left out of it, so
+    that what was accepted before they were still holds."""
+    said = {k: v for k, v in held._asdict().items() if k != "given" or v}
+    return hashlib.sha256(json.dumps(said, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def _is_line(ev: object) -> bool:
@@ -94,27 +110,52 @@ def acceptance_of(ctx: RunContext, stage: str, held: Settings) -> Optional[dict]
     return {k: ev[k] for k in ("by", "reason", "at", "who")} if ev else None
 
 
-def left_out(tool: str, found: Iterable[Finding], rows: List[dict], unread: Iterable[str],
-             ctx: RunContext) -> LeftOut:
+def _out_of_sight(finding: dict, rows: List[dict], ctx: RunContext) -> str:
+    """Why this run would not have held an open finding whatever its settings, or ""."""
+    places = [p for p in places_of(finding) if p]
+    tool = str(finding.get("scanner"))
+    for place in places:
+        if is_contaminated(place) and ((tool, str(finding.get("identity"))) in ctx.dropped
+                                       or os.path.lexists(os.path.join(ctx.base, place))):
+            return ("no finding is kept in %s, which git no longer tracks"
+                    % contaminated_dirs(place)[0])
+        if leaves_out(tool, os.path.join(ctx.base, place)) and not any(
+                r["tool"] == tool and "--log-opts" in (r["ran"] or {}).get("command", ())
+                for r in rows):
+            return "%s now starts like a file %s does not read" % (place, tool)
+    if is_configuration(finding):
+        for row in rows:
+            unsaid = (row["ran"] or {}).get(PERHAPS_UNREAD) or []
+            if row["tool"] == tool and set(places) & {*unsaid, *(     # as some checks have it
+                    os.path.join(ctx.base, u).lstrip(os.sep) for u in unsaid)}:
+                return "%s did not say whether it read %s" % (tool, places[0])
+    return ""
+
+
+def left_out(tool: str, found: Iterable[Finding], rows: List[dict],
+             unread: HeldBack, ctx: RunContext) -> LeftOut:
     """The open findings of `tool` that this run's scans do not hold and would not have
-    reported. `rows` are the run's stages so far. A finding in a file the scanner did not
-    read in full is left to that rule."""
+    reported, or could not have (`_out_of_sight`). `rows` are the run's stages so far. A
+    finding in a file the scanner did not read in full is left to that rule."""
     out = LeftOut([], {}, {})
     me = {"run_id": os.path.basename(os.path.abspath(ctx.run_dir)), "service": ctx.service,
           "scope": ctx.scope, "target": ctx.target}
     now = {"_settings": run_settings({"ledger": rows}), "_accepted": frozenset(
         "%s %s" % (r["tool"], r["mode"]) for r in rows if (r["ran"] or {}).get(SETTINGS_ACCEPTED))}
     seen = sightings(ctx.evidence_root, me)
-    here, skip = {f.identity for f in found}, set(unread)
+    here = {f.identity for f in found}
     before = open_before(ctx.evidence_root, me, tool)
     for ident in sorted(set(before) - here):
         was = seen.get((tool, ident), [])
         why, accepted = not_answered(was, now, tool, ident)
-        if not why or accepted or before[ident].finding.get("path") in skip:
+        if not why or accepted:
+            why = _out_of_sight(before[ident].finding, rows, ctx)
+        if not why or unread.holds(before[ident].finding):
             continue
         out.kept.append(carried(before[ident], why))
         out.not_seen[ident] = why
-        out.seen_with[ident] = was[0]
+        if was:
+            out.seen_with[ident] = was[0]
     return out
 
 
@@ -166,6 +207,7 @@ def record_accepted_settings(evidence_root: str, target: str, stages: Iterable[T
 
 
 __all__ = [
+    'PERHAPS_UNREAD',
     'SETTINGS_STATES',
     'Change',
     'LeftOut',

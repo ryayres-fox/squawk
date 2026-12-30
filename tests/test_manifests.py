@@ -13,7 +13,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import squawk
-from squawk import core, engine, evidence, manifests, scanners
+from squawk import core, engine, evidence, manifests, scanners, unlisted
 
 SPEC = "spec: {containers: [{name: a, image: nginx, securityContext: {privileged: true}}]}\n"
 POD = "apiVersion: v1\nkind: Pod\nmetadata: {name: z}\n" + SPEC
@@ -72,50 +72,82 @@ def add(root, name, text):
 class TestWhatWasNotRead:
     def test_trivy(self, tree):
         """It lists a manifest that holds a list, and looks at nothing in it."""
-        got = manifests.not_read("trivy", "config", trivy_report(TRIVY), str(tree), [])
+        got = unlisted.not_read("trivy", "config", trivy_report(TRIVY), str(tree), [])
         assert got.files == ["SHOUT.YAML", "directive.yaml", "flow.yaml", "half.yaml",
                              "list.yaml", "listmeta.yaml", "podlist.yaml", "template.yaml"]
 
     def test_checkov(self, tree):
         """`crd.yaml` and `netpol.yaml` are of kinds it has no check for, so nothing tells
         whether it read them."""
-        got = manifests.not_read("checkov", "directory", checkov_report(CHECKOV), str(tree), [])
+        got = unlisted.not_read("checkov", "directory", checkov_report(CHECKOV), str(tree), [])
         assert got.files == ["SHOUT.YAML", "half.yaml", "podlist.yaml", "template.yaml"]
 
     def test_another_mode_of_trivy_is_not_asked(self, tree):
-        assert manifests.not_read("trivy", "fs", trivy_report([]), str(tree), []).files == []
+        assert unlisted.not_read("trivy", "fs", trivy_report([]), str(tree), []).files == []
 
-    @pytest.mark.parametrize("tool, mode, option", [
-        ("trivy", "config", "--skip-files=x.yaml"), ("checkov", "directory", "--framework"),
-        ("checkov", "directory", "--quiet")])
-    def test_an_option_that_picks_files_is_not_judged_and_is_said(self, tree, tool, mode, option):
-        report = trivy_report([]) if tool == "trivy" else checkov_report([])
-        got = manifests.not_read(tool, mode, report, str(tree), [option])
-        assert got.files == [] and option.split("=")[0] in got.not_known
+    @pytest.mark.parametrize("option", [["--check", "CKV_K8S_1"], ["-c=CKV_K8S_1"], ["--quiet"]])
+    def test_an_option_that_picks_checks_hides_whether_a_file_was_read(self, tree, option):
+        """Then the files that are not listed count as not read."""
+        got = unlisted.not_read("checkov", "directory", checkov_report(["plain.yaml"]),
+                                str(tree), option)
+        assert got.option == option[0].partition("=")[0]
+        assert "pod.json" in got.files and "plain.yaml" not in got.files
 
-    def test_an_option_that_picks_files_over_none_says_nothing(self, tmp_path):
-        got = manifests.not_read("trivy", "config", trivy_report([]), str(tmp_path),
-                                 ["--skip-files=x.yaml"])
-        assert got == manifests.Missed([])
+    @pytest.mark.parametrize("tool, option, left", [
+        ("trivy", ["--skip-files=a/x.yaml"], ["a/b/y.yaml", "z.yaml"]),
+        ("trivy", ["--skip-files", "*.yaml,a/*/y.yaml"], ["a/x.yaml"]),
+        ("trivy", ["--skip-files", "**/*.yaml"], []),
+        ("trivy", ["--skip-dirs", "./a"], ["z.yaml"]),
+        ("trivy", ["--skip-dirs", "**/b", "--skip-files", "z.yaml"], ["a/x.yaml"]),
+        ("trivy", ["--skip-dirs", "b"], ["a/b/y.yaml", "a/x.yaml", "z.yaml"]),
+        ("trivy", ["--misconfig-scanners", "helm,terraform"], []),
+        ("trivy", ["--misconfig-scanners", "helm,kubernetes"],
+         ["a/b/y.yaml", "a/x.yaml", "z.yaml"]),
+        ("trivy", ["--skip-check-update"], ["a/b/y.yaml", "a/x.yaml", "z.yaml"]),
+        ("checkov", ["--skip-path", "a/b"], ["a/x.yaml", "z.yaml"]),
+        ("checkov", ["--skip-path", "/a$", "--skip-path=[z"], ["z.yaml"]),
+        ("checkov", ["--framework", "terraform", "helm"], []),
+        ("checkov", ["--framework", "all"], ["a/b/y.yaml", "a/x.yaml", "z.yaml"]),
+        ("checkov", ["--skip-framework=kubernetes"], []),
+        ("checkov", ["--skip-check", "CKV_K8S_1"], ["a/b/y.yaml", "a/x.yaml", "z.yaml"])])
+    def test_an_option_that_leaves_files_out_is_followed(self, tmp_path, tool, option, left):
+        """Its files were left out on purpose, and the others were not."""
+        for name in ("a/x.yaml", "a/b/y.yaml", "z.yaml"):
+            add(tmp_path, name, POD)
+        mode, report = (("config", trivy_report([])) if tool == "trivy" else
+                        ("directory", checkov_report([])))
+        got = unlisted.not_read(tool, mode, report, str(tmp_path), option)
+        assert got == unlisted.Missed(left), got
+
+    def test_an_absolute_path_is_followed_too(self, tmp_path):
+        add(tmp_path, "a/x.yaml", POD)
+        assert unlisted.not_read("trivy", "config", trivy_report([]), str(tmp_path),
+                                 ["--skip-dirs", str(tmp_path / "a")]).files == []
 
     def test_a_kind_of_somebody_elses_with_a_known_name(self, tmp_path):
         """Knative has a `Service` too, and checkov has no check for it."""
         add(tmp_path, "a.yaml", "apiVersion: serving.knative.dev/v1\nkind: Service\nmetadata: {}\n")
-        assert manifests.not_read("checkov", "directory", checkov_report([]), str(tmp_path),
+        assert unlisted.not_read("checkov", "directory", checkov_report([]), str(tmp_path),
                                   []).files == []
 
     def test_what_a_tool_downloaded_is_left_out(self, tmp_path):
         add(tmp_path, ".terraform/modules/m/a.yaml", POD)
-        assert manifests.manifests_in(str(tmp_path)) == {}
+        assert unlisted.not_read("trivy", "config", trivy_report([]), str(tmp_path), []).files == []
 
     def test_a_file_whose_checks_were_all_skipped_was_read(self):
         report = json.dumps({"results": {"skipped_checks": [{"file_path": "/a.yaml"}]}})
         assert scanners.checkov_files(report) == {"a.yaml"}
 
     def test_other_options_change_nothing(self, tree):
-        got = manifests.not_read("trivy", "config", trivy_report(TRIVY), str(tree),
+        got = unlisted.not_read("trivy", "config", trivy_report(TRIVY), str(tree),
                                  ["--severity", "CRITICAL"])
-        assert len(got.files) == 8 and not got.not_known
+        assert len(got.files) == 8 and not got.option
+
+    def test_an_option_that_could_have_hidden_a_file_hid_none(self, tmp_path):
+        add(tmp_path, "a.yaml", POD)
+        got = unlisted.not_read("trivy", "config", trivy_report(["a.yaml"]), str(tmp_path),
+                                ["--config", "x.yaml"])
+        assert got == unlisted.Missed([])
 
     def test_a_template_of_a_chart_is_left_to_the_chart(self, tmp_path):
         """And one in a folder of that name with no chart is not."""
@@ -123,7 +155,7 @@ class TestWhatWasNotRead:
         add(tmp_path, "c/templates/a.yaml", MANIFESTS["template.yaml"])
         add(tmp_path, "c/templates/deep/b.yaml", MANIFESTS["template.yaml"])
         add(tmp_path, "d/templates/a.yaml", MANIFESTS["template.yaml"])
-        got = manifests.not_read("trivy", "config", trivy_report([]), str(tmp_path), [])
+        got = unlisted.not_read("trivy", "config", trivy_report([]), str(tmp_path), [])
         assert got.files == ["d/templates/a.yaml"]
 
     def test_what_checkov_never_enters_is_not_its_loss(self, tmp_path):
@@ -131,13 +163,14 @@ class TestWhatWasNotRead:
         for tool, mode, report, want in (
                 ("checkov", "directory", checkov_report([]), []),
                 ("trivy", "config", trivy_report([]), ["node_modules/p/a.yaml"])):
-            assert manifests.not_read(tool, mode, report, str(tmp_path), []).files == want
+            assert unlisted.not_read(tool, mode, report, str(tmp_path), []).files == want
 
     def test_a_link_and_a_pipe_are_left_out(self, tmp_path):
         add(tmp_path, "a.yaml", POD)
         (tmp_path / "link.yaml").symlink_to(tmp_path / "a.yaml")
         os.mkfifo(str(tmp_path / "pipe.yaml"))
-        assert list(manifests.manifests_in(str(tmp_path))) == ["a.yaml"]
+        assert unlisted.not_read("trivy", "config", trivy_report([]), str(tmp_path),
+                                 []).files == ["a.yaml"]
 
 
 class TestWhatIsAManifest:
@@ -226,30 +259,58 @@ class TestTheRunSaysSo:
         assert res.status == "gap" and "SHOUT.YAML" in res.detail, res.detail
         ok, held = evidence.tools_and_unread([(res.tool, res.status, res.ran)])
         assert ok == {"trivy"}
-        assert "flow.yaml" in held["trivy"] and "plain.yaml" not in held["trivy"]
+        assert "flow.yaml" in held["trivy"].files and "plain.yaml" not in held["trivy"].files
+        assert not held["trivy"].kinds
 
-    def test_checkov_is_a_gap_and_closes_nothing(self, tree, tmp_path, monkeypatch):
+    def test_a_broken_plan_holds_the_terraform_files_too(self, tmp_path, monkeypatch):
+        """What trivy finds in a plan it reports in the files the plan was made from."""
+        add(tmp_path / "t", "plan.json", '{"terraform_version": "1", "resource_changes": [')
+        res = self.row(tmp_path / "t", tmp_path, monkeypatch, "trivy", trivy_report(["main.tf"]))
+        _ok, held = evidence.tools_and_unread([(res.tool, res.status, res.ran)])
+        assert held["trivy"].holds({"path": "main.tf"}), res.ran
+
+    def test_the_folders_checkov_never_enters_are_named(self, tmp_path, monkeypatch):
+        """It says nothing of them. They are other people's code, so it is no gap."""
+        home = tmp_path / "code"
+        for folder in ("a/node_modules/b/node_modules", ".terraform/x", ".serverless",
+                       ".external_modules", ".git/node_modules", "vendor", ".idea"):
+            (home / folder).mkdir(parents=True)
+        res = self.row(home, tmp_path, monkeypatch, "checkov", checkov_report([]))
+        assert res.ran["folders_left_out"] == [
+            ".external_modules", ".serverless", ".terraform", os.path.join("a", "node_modules")]
+        assert "checkov never enters 4 folder(s) here (.external_modules, " in res.detail
+        res = self.row(home, tmp_path / "2", monkeypatch, "trivy", trivy_report([]))
+        assert "folders_left_out" not in res.ran
+
+    def test_checkov_is_a_gap_and_closes_no_manifest(self, tree, tmp_path, monkeypatch):
         """Some of its checks read several manifests together."""
         res = self.row(tree, tmp_path, monkeypatch, "checkov", checkov_report(CHECKOV))
         assert res.status == "gap" and "half.yaml" in res.detail
-        assert evidence.tools_and_unread([(res.tool, res.status, res.ran)])[0] == set()
+        held = evidence.tools_and_unread([(res.tool, res.status, res.ran)])[1]["checkov"]
+        assert held.holds({"path": "another.yaml"}) and not held.holds({"path": "Dockerfile"})
 
-    def test_with_another_file_unread_too_trivy_closes_nothing(self, tree, tmp_path, monkeypatch):
+    def test_with_a_terraform_file_unread_too_trivy_closes_neither(self, tree, tmp_path,
+                                                                   monkeypatch):
         """trivy judges a Terraform folder as one."""
         err = '2026-12-29T00:00:00Z\tERROR\tWalk error\tfile_path="main.tf"\terr="x"\n'
         res = self.row(tree, tmp_path, monkeypatch, "trivy", trivy_report(TRIVY), err)
         assert "main.tf" in res.ran["unparsed"] and "flow.yaml" in res.ran["unparsed"]
-        assert evidence.tools_and_unread([(res.tool, res.status, res.ran)])[0] == set()
+        held = evidence.tools_and_unread([(res.tool, res.status, res.ran)])[1]["trivy"]
+        assert held.holds({"path": "another.yaml"}) and held.holds({"path": "mod/b.tf"})
+        assert not held.holds({"path": "Dockerfile"})
 
     def test_a_report_that_is_none_names_no_file(self, tree, tmp_path, monkeypatch):
         """The stage has failed already, and all the files would be named beside it."""
         res = self.row(tree, tmp_path, monkeypatch, "trivy", '{"error": "x"}')
         assert res.status != "ok" and "manifests_unread" not in res.ran
 
-    def test_what_is_not_known_is_said(self, tree, tmp_path, monkeypatch):
-        monkeypatch.setattr(engine, "not_read", lambda *_a: manifests.Missed([], "not known here"))
+    def test_what_is_not_known_is_a_gap(self, tree, tmp_path, monkeypatch):
+        monkeypatch.setattr(engine, "not_read", lambda *_a: unlisted.Missed(["plain.yaml"], "--x"))
         res = self.row(tree, tmp_path, monkeypatch, "trivy", trivy_report(TRIVY))
-        assert res.status == "ok" and res.detail.endswith("  ·  not known here")
+        assert res.status == "gap", res
+        assert "1 of them may have been read, which cannot be told with --x" in res.detail
+        held = evidence.tools_and_unread([(res.tool, res.status, res.ran)])[1]["trivy"]
+        assert held.holds({"path": "plain.yaml"}) and not held.holds({"path": "b.yaml"})
 
     def test_all_of_them_read_is_ok(self, tmp_path, monkeypatch):
         root = tmp_path / "t"

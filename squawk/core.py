@@ -29,6 +29,7 @@ from typing import (
     NamedTuple,
     Optional,
     Pattern,
+    Set,
     Tuple,
 )
 
@@ -1056,7 +1057,7 @@ SUPPORTING = {
 
 DB_STALE_DAYS = 7          # vulnerability data is published daily
 STALE_SCAN_DAYS = 7        # the overview's own words: a week with no scan is a gap
-__version__ = "0.21.0"
+__version__ = "0.22.0"
 PID_FILENAME = "squawk.pid"      # under the evidence root; who is serving, where
 SERVE_LOG = "squawk-serve.log"   # stdout/stderr of a background (--daemon) server
 ABORT_SWEEP_AGE = 3 * 3600       # an unfinished run older than this is recorded aborted
@@ -1592,6 +1593,17 @@ def checkov_config_narrowing(home: Optional[str] = None) -> List[str]:
             for keys in [sorted(_top_level_keys(os.path.join(base, name)))] if keys]
 
 
+def own_config_files(tool: str, home: Optional[str] = None) -> List[str]:
+    """The files in the home folder this scanner takes settings from, whatever it is told."""
+    if tool == "nuclei":
+        return [os.path.join(_nuclei_config_dir(home), name)
+                for name in ("config.yaml", ".nuclei-ignore")]
+    if tool == "checkov":
+        return [os.path.join(home or os.path.expanduser("~"), name)
+                for name in TREE_CONFIG_FILES["checkov"][0]]
+    return []
+
+
 #: Per tool, what its own configuration changes about the run, read when the
 #: stage starts and recorded with it.
 TOOL_CONFIG_NOTES: Dict[str, Callable[[], List[str]]] = {
@@ -1981,6 +1993,8 @@ class RunContext:
         # What in the target this user may not read, looked up once per run by
         # the first stage that scans a tree.
         self.unread: "Optional[Unread]" = None
+        # (scanner, identity) of what was reported in a folder no run keeps findings of.
+        self.dropped: Set[Tuple[str, str]] = set()
         # Whether a web target has answered in this run (engine, after each stage).
         self.target_answered = False
 
@@ -2949,6 +2963,7 @@ __all__ = [
     'nuclei_config_narrowing',
     'nuclei_config_refusal',
     'open_regular',
+    'own_config_files',
     'parse_note',
     'parse_toml',
     'profile_path',

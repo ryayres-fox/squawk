@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sys
 
 import pytest
@@ -201,7 +202,90 @@ class TestSarif:
     def test_every_run_carries_the_squawk_run_id_so_they_regroup(self):
         doc = squawk.sarif.sarif_document(self._man(), [self._finding()])
         for r in doc["runs"]:
-            assert r["automationDetails"]["id"].startswith("20260101T000000Z/")
+            assert r["automationDetails"]["id"].endswith("/20260101T000000Z")
+
+    @staticmethod
+    def _categories(man, *findings):
+        """All before the last slash of each id, which is what GitHub files the alerts under."""
+        return [r["automationDetails"]["id"].rpartition("/")[0]
+                for r in squawk.sarif.sarif_document(man, list(findings))["runs"]]
+
+    def test_a_finding_a_person_let_go_is_not_carried(self, tmp_path, monkeypatch):
+        """Its scan looks for less, and somebody accepted that."""
+        _write_run(str(tmp_path), "20260101T000000Z", [self._finding()])
+        man = dict(self._man(run_id="20260102T000000Z"))
+        name = ("gitleaks", self._finding()["identity"])
+        held = {"open": 1, "unchecked": 0, "renamed": 0, "resolved": 0}
+        for status, want in held.items():
+            monkeypatch.setattr(squawk.sarif, "remediation_timeline",
+                                lambda *_a, s=status: {name: {"status": s}})
+            monkeypatch.setattr(squawk.sarif, "open_before", lambda *_a: {
+                name[1]: squawk.replays.Open(self._finding(), "20260101T000000Z", [], 1)})
+            assert len(squawk.sarif.still_open(str(tmp_path), man, [])) == want, status
+
+    def test_the_next_scan_replaces_this_one(self):
+        """The run id stood first, so each scan was a category of its own and no alert of the
+        last one was ever closed."""
+        first, second = (self._categories(self._man(run_id=r, target=t), self._finding())
+                         for r, t in (("20260101T000000Z", "/w/app"), ("20260102T000000Z", "/x")))
+        assert first == second == ["squawk/preflight/gitleaks-detect",
+                                   "squawk/preflight/checkov-directory"]
+
+    def test_and_no_other_stage_service_or_target(self):
+        row = self._man()["ledger"][0]
+        twice = self._man(ledger=[dict(row, tool="trivy", mode=m) for m in ("fs", "config")])
+        assert len(set(self._categories(twice))) == 2
+        assert self._categories(self._man(service="customs")) != self._categories(self._man())
+        apps = [self._categories(self._man(scope="url", target="http://%s.example" % n))[0]
+                for n in "ab"]
+        assert len(set(apps)) == 2 and all(a.startswith("squawk/preflight-") for a in apps)
+        accounts = [self._categories(self._man(scope="aws", target=n + "11111112222"))[0]
+                    for n in "13"]
+        assert len(set(accounts)) == 1, "the hash says no more than the masked number does"
+
+    def test_the_fingerprint_is_under_the_name_github_reads(self):
+        def print_of(**over):
+            [res] = squawk.sarif.sarif_document(
+                self._man(), [self._finding(**over)])["runs"][0]["results"]
+            return res["partialFingerprints"]["primaryLocationLineHash"]
+        assert re.fullmatch(r"[0-9a-f]{16}:1", print_of())
+        assert print_of() == print_of(title="other") != print_of(identity="other")
+
+    def test_a_correlation_is_told_once_and_goes_when_put_right(self):
+        """It stood there twice, once as a finding of a stage "not in the ledger"."""
+        c = {"key": "k", "state": "fired", "title": "t", "why": "w", "severity": "high",
+             "resource": "a.tf:r", "members": ["a", "b"], "fix": "f"}
+        f = self._finding(scanner="correlation", identity="correlation:k:a.tf:r",
+                          detail={"rule": "k"})
+        row = {"tool": "correlation", "mode": "join", "status": "ok"}
+        man = self._man(ledger=[*self._man()["ledger"], row])
+        now = squawk.sarif.sarif_document(dict(man, correlations=[c]), [f])["runs"]
+        [res] = now[-1]["results"]
+        later = squawk.sarif.sarif_document(man, [f])["runs"]       # still open, not evaluated
+        fixed = squawk.sarif.sarif_document(man, [])["runs"]
+        assert [len(d) for d in (now, later, fixed)] == [3, 3, 3]
+        [open_still] = later[-1]["results"]
+        assert open_still["partialFingerprints"] == res["partialFingerprints"]
+        assert (open_still["ruleId"], fixed[-1]["results"]) == (res["ruleId"], [])
+        assert len({d[-1]["automationDetails"]["id"] for d in (now, later, fixed)}) == 1
+
+    @pytest.mark.parametrize("status,held", [("error", True), ("gap", True), ("ok", False)])
+    def test_a_scan_that_broke_does_not_close_the_alerts(self, tmp_path, capsys, status, held):
+        """GitHub closes what a new upload of the category does not hold."""
+        for day, found, state in ((1, [self._finding()], "ok"), (2, [], status)):
+            run = tmp_path / ("2026010%dT000000Z" % day)
+            _write_run(str(tmp_path), run.name, [])
+            ledger = [dict(self._man()["ledger"][0], status=state)]
+            path = run / "manifest.json"
+            path.write_text(json.dumps({**json.loads(path.read_text()), "ledger": ledger}))
+            (run / "findings.json").write_text(json.dumps(found))
+            (run / "identities.json").write_text(json.dumps(
+                {"gitleaks": [f["identity"] for f in found]} if state == "ok" else {}))
+        assert squawk.cli.main(["--sarif", "--evidence", str(tmp_path)]) == 0
+        results = json.loads(capsys.readouterr().out)["runs"][0]["results"]
+        assert [r["message"]["text"] for r in results] == ([
+            "secret: aws-access-key (not seen in this scan, still open: %s)"
+            % squawk.sarif.NOT_ANSWERED] if held else [])
 
     def test_the_document_is_json(self):
         doc = squawk.sarif.sarif_document(self._man(), [self._finding()])

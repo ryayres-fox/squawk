@@ -146,13 +146,15 @@ class TestAFileTheScannerDidNotReadInFull:
         assert run("z.py", broken=("x.py",))[1]["x.py"] == "open"
         assert run("z.py")[1]["x.py"] == "resolved"
 
-    def test_but_not_for_one_that_reads_a_folder_as_a_whole(self, scan, tree):
-        """A broken Terraform file changes what is found in the one beside it."""
+    def test_one_that_reads_a_kind_of_file_as_a_whole_is_compared_too(self, scan, tree):
+        """A broken Terraform file changes what is found in the one beside it, and only that
+        (`test_unread`)."""
         scan(tree, {"checkov": (json.dumps({
             "check_type": "terraform", "results": {"failed_checks": [], "parsing_errors": []},
             "summary": {"resource_count": 1}}), "")})
         scan(tree, {"checkov": (CHECKOV, "")})
-        assert squawk.diff_runs(*two(scan.root))["checkov"]["silent"] is True
+        assert squawk.diff_runs(*two(scan.root))["checkov"]["silent"] is False
+        assert two(scan.root)[1]["_unread"]["checkov"].kinds == {"manifest", "terraform"}
 
     def test_nor_for_one_that_missed_a_folder_too(self, scan, tree):
         ran = {"unread": ["secret"], "unparsed": ["x.py"]}

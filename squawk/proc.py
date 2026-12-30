@@ -423,7 +423,9 @@ SCANNER_ENV_SET: Dict[str, Dict[str, str]] = {
     "trivy": {"TRIVY_DISABLE_TELEMETRY": "true", "TRIVY_SKIP_VERSION_CHECK": "true"},
     # By default it reads no folder whose name starts with a dot and says nothing of it.
     # The same Terraform had 3 findings in `infra/` and none in `.infra/` (3.4.15, 2026-12-28).
-    "checkov": {"CKV_IGNORE_HIDDEN_DIRECTORIES": "False"},
+    # Its log names the charts it rendered at the level INFO only (`chart_guard`), and at
+    # ERROR it would not name the ones it could not.
+    "checkov": {"CKV_IGNORE_HIDDEN_DIRECTORIES": "False", "LOG_LEVEL": "INFO"},
 }
 
 

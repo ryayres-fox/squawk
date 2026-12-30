@@ -365,7 +365,7 @@ class TestNmapRecon:
             '</extraports></ports></host>\n<runstats><hosts up="1" down="0" total="1"/>'
             '</runstats></nmaprun>\n')
         cov = squawk.scanners._cov_nmap(dead)
-        assert cov.examined == 1000 and "no port answered" in cov.note
+        assert cov.examined == 0 and "no port answered: all 1000 filtered" in cov.note
 
     @pytest.mark.parametrize("value,ports", [("0", ["--top-ports", "1"]),
                                              ("-5", ["--top-ports", "1"]),

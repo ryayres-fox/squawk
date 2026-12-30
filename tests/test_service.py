@@ -591,7 +591,8 @@ class TestStopStopsTheScanner:
             cmd, _t = squawk.STAGES[key].build(ctx)
             if cmd and cmd[0] == "docker":
                 name = squawk.container_of(cmd)
-                assert name == "squawk-%s-20260907T000000Z-url" % key, cmd
+                assert name == squawk.stages.container_name(key, ctx), cmd
+                assert name.startswith("squawk-%s-20260907T000000Z-url-" % key), cmd
         assert squawk.container_of(["docker", "run", "--rm", "img"]) is None
         assert squawk.container_of(["zap-baseline.py", "-t", "x"]) is None
         assert squawk.container_of(["docker", "run", "--name"]) is None

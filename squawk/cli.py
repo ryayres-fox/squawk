@@ -139,7 +139,7 @@ from squawk.retention import (
     plan_prune,
 )
 from squawk.runtime import read_pid_file
-from squawk.sarif import sarif_document, why_no_scan
+from squawk.sarif import sarif_document, still_open, why_no_scan
 from squawk.service import cmd_install_service, cmd_status, cmd_stop, serve_web, start_daemon
 from squawk.stages import (
     DOMAINS,
@@ -1427,7 +1427,8 @@ def cmd_sarif(args: argparse.Namespace) -> int:
     else:
         man = runs[0]                  # list_runs is newest first
     run_dir = man.get("_dir") or os.path.join(root, man.get("run_id") or "")
-    doc = sarif_document(man, load_findings(run_dir))
+    found = load_findings(run_dir)
+    doc = sarif_document(man, found + still_open(root, man, found))
     json.dump(doc, sys.stdout, indent=2, sort_keys=True)
     sys.stdout.write("\n")
     stopped = why_no_scan(man)

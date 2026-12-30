@@ -49,13 +49,13 @@ is not a blocker — it is a thing that must be written down in the same commit.
 
 Everything below passes before a change is proposed. It is the set
 `.github/workflows/ci.yml` runs on Python 3.11, at the versions it pins, and a
-test fails when the two differ in a command or a pin. CI then runs the suite
+test fails when the two differ. CI then runs the suite
 again under Python 3.9, the floor, with pytest 8.4.2, the newest that installs
-there. From the root of a checkout, in a virtual environment:
+there. From the root of a checkout, in a virtual environment of Python 3.11 or newer:
 
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
-python3 -m pip install pytest==9.0.3 ruff==0.16.3 mypy==1.20.2 hypothesis==6.131.0 pyyaml==6.0.3 pytest-cov==7.1.0 coverage==7.18.0
+python3 -m pip install --require-hashes --only-binary=:all: -r dev/locks/ci-3.11.txt
 python3 -m ruff check .
 python3 -m mypy --python-version 3.9 --ignore-missing-imports squawk
 python3 -m pytest -q -rs --cov=squawk --cov-report=term-missing
@@ -150,7 +150,15 @@ read, and only by editing that table.
   ```
 
   Change the version, the sha256 and the asset name in all four rows.
-- **A pipx scanner.** Change its version.
+- **A pipx scanner.** Change its version, then write its lock file again (this needs
+  `uv`), and read what changed in it:
+
+  ```bash
+  dev/lock.sh semgrep
+  git diff squawk/locks/semgrep.txt
+  ```
+
+  `tests/test_installer.py` fails when the lock holds another version than the table.
 - **The ZAP image.** Pull the tag and read the digest it lands on:
 
   ```bash
@@ -161,7 +169,12 @@ read, and only by editing that table.
   Put the digest in the table's `image` row and in `ZAP_IMAGE` in
   `squawk/stages.py`. `tests/test_installer.py` fails when the two differ.
 
-Then run `./install-tools.sh --update`. It moves each tool to its new pin and
+The test tools are pinned in the same way, one lock file for each Python that CI uses.
+Change the version in `dev/locks/ci-3.11.in` or `dev/locks/ci-3.9.in`, and run
+`dev/lock.sh ci-3.11` or `dev/lock.sh ci-3.9`. pip refuses a package whose sha256 is not in
+the file.
+
+After a scanner's pin moved, run `./install-tools.sh --update`. It moves each tool to its new pin and
 refuses a download whose sha256 is not the pinned one. After that, run the gate:
 the tests in `tests/test_scanner_tools.py` that need a real scanner run against
 the tools that are installed.

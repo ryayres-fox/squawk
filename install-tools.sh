@@ -215,6 +215,9 @@ export PATH="$HOME/.local/bin:$PATH"   # pipx installs here
 # squawk.py --doctor" was printed either way (found 2026-12-20).
 NEXT="${SQUAWK_DOCTOR_COMMAND:-python3 \"$(cd "$(dirname "$0")" && pwd)/squawk.py\" --doctor}"
 
+# What each scanner from pipx brings along, by name, version and sha256.
+LOCKS="$(cd "$(dirname "$0")" && pwd)/squawk/locks"
+
 # --- pins -------------------------------------------------------------------
 # The toolbench Squawk is tested with. Nothing here fetches "latest": a
 # release or a script on a vendor's main branch changes under you, so two
@@ -222,11 +225,12 @@ NEXT="${SQUAWK_DOCTOR_COMMAND:-python3 \"$(cd "$(dirname "$0")" && pwd)/squawk.p
 # ran as root. Each release row names the version and the sha256 of the
 # asset for one platform, copied from that release's checksums file; the
 # download is checked against this line, not against a file from the same
-# server, and refused on a mismatch. pipx rows pin the tool, not its
-# dependencies. The image row is the ZAP image by digest, which
+# server, and refused on a mismatch. A pipx row pins the tool, and its file in
+# squawk/locks/ every package it brings along, each with its sha256
+# (dev/lock.sh writes them). The image row is the ZAP image by digest, which
 # `squawk/stages.py` runs (a test holds the two equal).
 #
-# Moving a pin is a reviewed change to these lines: CONTRIBUTING.md says how.
+# Moving a pin is a reviewed change to these lines and those files: CONTRIBUTING.md says how.
 #
 # Columns: release  tool repo version platform sha256 asset member
 #          pipx     tool version
@@ -273,6 +277,8 @@ pipx    bandit       1.9.4
 pipx    checkov      3.4.15
 pipx    zizmor       1.31.1
 pipx    schemathesis 4.36.3
+pip     pip          26.3.1
+key     gh           6084d5d7bd8e288441e0e94fc6275570895da18e6751f70f057485dc2d1a811b
 image   zap          ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c
 '
 RELEASE_TOOLS="gitleaks syft grype trivy trufflehog hadolint osv-scanner dockle nuclei"
@@ -288,9 +294,9 @@ pin_release() { # tool platform -> "repo version sha256 asset member", or nothin
     '$1 == "release" && $2 == t && $5 == p {print $3, $4, $6, $7, $8; exit}'
 }
 
-pin_version() { # tool -> its pinned version, release or pipx
+pin_version() { # tool -> its pinned version, release or pipx, or the sha256 of a key
   printf '%s\n' "$PINS" | awk -v t="$1" \
-    '$1 == "release" && $2 == t {print $4; exit} $1 == "pipx" && $2 == t {print $3; exit}'
+    '$1 == "release" && $2 == t {print $4; exit} $1 ~ /^(pipx|pip|key)$/ && $2 == t {print $3; exit}'
 }
 
 pin_image() { # name -> the image reference, by digest
@@ -299,18 +305,63 @@ pin_image() { # name -> the image reference, by digest
 
 ver_arg() { case "$1" in gitleaks|syft|grype) echo version ;; *) echo --version ;; esac; }
 
+# Only the first line with a version in it is the tool's own. The next can be a library's.
 at_pin() { # tool version: does the installed tool report this version?
   local v="${2//./\\.}"
-  "$1" "$(ver_arg "$1")" 2>&1 | grep -Eq "(^|[^0-9.])v?$v([^0-9.]|\$)"
+  "$1" "$(ver_arg "$1")" 2>&1 | grep -E '[0-9]+\.[0-9]+' | head -1 \
+    | grep -Eq "(^|[^0-9.])v?$v([^0-9.]|\$)"
+}
+
+sha256_of() {
+  if have sha256sum; then sha256sum "$1" | awk '{print $1}'
+  elif have shasum; then shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+# A version is what a program says of itself. So each install from here is noted down: the
+# file a scan runs, its sha256, and what it was made from (the sha256 of the release in the
+# table, or of the lock file). A tool that does not match its note is installed again.
+INSTALLED="${XDG_STATE_HOME:-$HOME/.local/state}/squawk/installed.txt"
+
+is_checked() { # tool source: is the copy a scan runs the one installed from this source?
+  local path
+  path="$(command -v "$1")" && [ -r "$INSTALLED" ] \
+    && grep -qxF "$1 $(sha256_of "$path") $2 $path" "$INSTALLED"
+}
+
+note_install() { # tool source file: write it down, in place of an older note
+  local new
+  mkdir -p "$(dirname "$INSTALLED")" && new="$(mktemp "$INSTALLED.XXXXXX")" || return 1
+  { [ -r "$INSTALLED" ] && grep -v "^$1 " "$INSTALLED"
+    echo "$1 $(sha256_of "$3") $2 $3"; } > "$new"
+  mv "$new" "$INSTALLED"
+}
+
+# A tool at its pinned version. True when it is to be left alone: it is the copy that was
+# installed from here, or this is no update.
+leave_alone() { # tool version source
+  at_pin "$1" "$2" || return 1
+  if is_checked "$1" "$3"; then okv "$1" "$(ver_arg "$1")"; return 0; fi
+  if [ "$MODE" = update ]; then
+    add "$1: $2 is here, and nothing shows it came from a checked download. Installing it again"
+    return 1
+  fi
+  okv "$1" "$(ver_arg "$1")"
+  add "$1: nothing shows this copy came from a checked download; --update installs it again"
+  fact "{\"kind\":\"pin\",\"tool\":\"$1\",\"pinned\":\"$2\",\"at_pin\":true,\"checked\":false}"
 }
 
 # Called after an install that worked. A scan runs the first copy on PATH, and an
 # older one ahead of the new one left the update saying ok while every scan ran
 # the old version. Leaving the older file alone is right: it may be somebody's.
-runs_at_pin() { # tool version: ok, or name the copy that is in the way
-  if at_pin "$1" "$2"; then okv "$1" "$(ver_arg "$1")"; return 0; fi
+runs_at_pin() { # tool version source folder: ok, or name the copy that is in the way
+  if at_pin "$1" "$2" && [ "$(command -v "$1")" -ef "$4/$1" ]; then
+    note_install "$1" "$3" "$(command -v "$1")" \
+      || add "$1: could not write $INSTALLED, so the next update installs it again"
+    okv "$1" "$(ver_arg "$1")"; return 0
+  fi
   fact "{\"kind\":\"pin\",\"tool\":\"$1\",\"pinned\":\"$2\",\"at_pin\":false}"
-  bad "$1 — $2 is installed, and a scan still runs $(command -v "$1" || echo 'no copy at all: it is not on PATH'), which does not report $2. Remove that copy, or put the new one first on PATH"
+  bad "$1 — $2 is installed in $4, and a scan still runs $(command -v "$1" || echo 'no copy at all: it is not on PATH'). Remove that copy, or put the new one first on PATH"
   return 1
 }
 
@@ -341,7 +392,10 @@ if [ "$MODE" = detect ]; then
   done
   for logical in $RELEASE_TOOLS; do
     if have "$logical" && at_pin "$logical" "$(pin_version "$logical")"; then
-      printf '  %-12s present   at the pin, %s\n' "$logical" "$(pin_version "$logical")"
+      note=""
+      is_checked "$logical" "$(pin_release "$logical" "$REL_OS-$REL_ARCH" | cut -d' ' -f3)" \
+        || note=", with no note of a checked download: --update installs it again"
+      printf '  %-12s present   at the pin, %s%s\n' "$logical" "$(pin_version "$logical")" "$note"
     elif have "$logical"; then
       printf '  %-12s present   not at the pin, %s: --update moves it\n' "$logical" \
         "$(pin_version "$logical")"
@@ -354,7 +408,10 @@ if [ "$MODE" = detect ]; then
   done
   for logical in $PIPX_TOOLS; do
     if have "$logical" && at_pin "$logical" "$(pin_version "$logical")"; then
-      printf '  %-12s present   at the pin, %s\n' "$logical" "$(pin_version "$logical")"
+      note=""
+      is_checked "$logical" "$(sha256_of "$LOCKS/$logical.txt" 2>/dev/null)" \
+        || note=", with no note of a checked download: --update installs it again"
+      printf '  %-12s present   at the pin, %s%s\n' "$logical" "$(pin_version "$logical")" "$note"
     elif have "$logical"; then
       printf '  %-12s present   not at the pin, %s: --update moves it\n' "$logical" \
         "$(pin_version "$logical")"
@@ -495,14 +552,20 @@ elif [ "$PRIV" = none ] && [ "$PM" != brew ]; then
   add "gh: skipped, needs privilege (optional; only used for baselines)"
 elif [ "$PM" = apt-get ]; then
   add "gh: adding the GitHub CLI apt repo"
-  $SUDO mkdir -p -m 755 /etc/apt/keyrings
-  curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
-    | $SUDO tee /etc/apt/keyrings/githubcli-archive-keyring.gpg >/dev/null 2>&1
-  $SUDO chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg 2>/dev/null
-  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
-    | $SUDO tee /etc/apt/sources.list.d/github-cli.list >/dev/null
-  pm_refresh >/dev/null 2>&1 && pm_install gh >/dev/null 2>&1 \
-    && okv gh || bad "gh — repo add or install failed (optional; only used for baselines)"
+  # Its key is trusted from here on, so it has to be the pinned one.
+  GHKEY="$(mktemp)"
+  curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o "$GHKEY"
+  if [ "$(sha256_of "$GHKEY")" != "$(pin_version gh)" ]; then
+    rm -f "$GHKEY"
+    bad "gh — GitHub's signing key could not be fetched or is not the pinned one; nothing was added (optional; only used for baselines)"
+  else
+    $SUDO install -D -m 0644 "$GHKEY" /etc/apt/keyrings/githubcli-archive-keyring.gpg
+    rm -f "$GHKEY"
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+      | $SUDO tee /etc/apt/sources.list.d/github-cli.list >/dev/null
+    pm_refresh >/dev/null 2>&1 && pm_install gh >/dev/null 2>&1 \
+      && okv gh || bad "gh — repo add or install failed (optional; only used for baselines)"
+  fi
 else
   ghpkg="$(pkg_name gh)"
   if [ -n "$ghpkg" ]; then
@@ -518,11 +581,17 @@ fi
 # Each at its pinned version. Update moves a tool that is off its pin to it,
 # and touches nothing else: it used to run `pipx upgrade-all`, which took
 # every pipx tool on the machine to whatever was newest that day.
+#
+# pip takes the lock as a constraint file: a package that is not in it, or whose
+# file does not have the sha256 it names, stops the install. uv, which newer
+# pipx versions use, has to be told so in its environment. Packages that would
+# be built here are refused, since no lock holds the tools that build them.
 pipx_pinned() { # tool
-  local want
+  local want lock said why copy bin
   want="$(pin_version "$1")"
+  lock="$LOCKS/$1.txt"
   if have "$1"; then
-    if at_pin "$1" "$want"; then okv "$1"; return 0; fi
+    if leave_alone "$1" "$want" "$(sha256_of "$lock" 2>/dev/null)"; then return 0; fi
     if [ "$MODE" = install ]; then
       add "$1: $(ver "$1") is not the pinned $want; --update moves it to the pin"
       fact "{\"kind\":\"pin\",\"tool\":\"$1\",\"pinned\":\"$want\",\"at_pin\":false}"
@@ -532,13 +601,34 @@ pipx_pinned() { # tool
     return 0                       # update does not add new tools
   fi
   if ! have pipx; then bad "$1 — pipx is not installed"; return 1; fi
-  add "pipx: $1==$want"
-  if pipx install --force "$1==$want" >/dev/null 2>&1; then
+  if [ ! -r "$lock" ]; then bad "$1 — its lock file is missing: $lock"; return 1; fi
+  add "pipx: $1==$want, each package held to its sha256"
+  # A copy, because pipx 1.7.1 cannot take a path in quotes, and this checkout
+  # may stand in a folder with a space in its name.
+  copy="$(mktemp -d)" && cp "$lock" "$copy/lock.txt" \
+    || { bad "$1 — its lock file could not be copied"; return 1; }
+  # pipx updates a pip of its own first, with the same options, and no lock has
+  # pip in it. Versions without this command do not need it. An older pip cannot
+  # check the sha256 of the new one, so it is held to its version.
+  echo "pip==$(pin_version pip)" > "$copy/pip.txt"
+  pipx upgrade-shared --pip-args="--constraint $copy/pip.txt" >/dev/null 2>&1 || true
+  if said="$(PIP_ONLY_BINARY=:all: UV_NO_BUILD=1 UV_REQUIRE_HASHES=1 pipx install --force \
+             "$1==$want" --pip-args="--constraint $copy/lock.txt" 2>&1)"; then
+    rm -r "$copy"
     fact "{\"kind\":\"pipx\",\"tool\":\"$1\",\"version\":\"$want\",\"ok\":true}"
-    runs_at_pin "$1" "$want"; return
+    bin="$(pipx environment --value PIPX_BIN_DIR 2>/dev/null)"
+    runs_at_pin "$1" "$want" "$(sha256_of "$lock")" "${bin:-$HOME/.local/bin}"; return
   fi
+  rm -r "$copy"
   fact "{\"kind\":\"pipx\",\"tool\":\"$1\",\"version\":\"$want\",\"ok\":false}"
-  bad "$1 — pipx install $1==$want failed (on Python 3.13+ try: pipx install --python python3.12 $1==$want)"
+  case "$said" in
+    *"DO NOT MATCH THE HASHES"*|*"Hash mismatch"*)
+      why="refused: a package does not have the sha256 that $lock names" ;;
+    *"Hashes are required"*)
+      why="its pip is older than 26.1 and cannot check a lock. Run: pipx upgrade-shared" ;;
+    *) why="$(printf '%s\n' "$said" | grep -iE 'error|no matching|requires' | head -2 | tr '\n' ' ')" ;;
+  esac
+  bad "$1 — pipx install $1==$want failed. ${why:-pipx gave no reason}"
   return 1
 }
 
@@ -553,12 +643,6 @@ for tool in $PIPX_TOOLS; do pipx_pinned "$tool"; done
 # dockle and nuclei from `latest`, checked against a checksum file from the
 # same server, which proves the download is whole, not that it is the
 # release this script was tested with.
-sha256_of() {
-  if have sha256sum; then sha256sum "$1" | awk '{print $1}'
-  elif have shasum; then shasum -a 256 "$1" | awk '{print $1}'
-  fi
-}
-
 install_release() { # name  url  sha256  [member in the archive, or -]
   local tmp got bytes xdir src asset member
   asset="${2##*/}"; member="${4:--}"
@@ -613,8 +697,14 @@ install_release() { # name  url  sha256  [member in the archive, or -]
 install_pinned() { # tool: install or move it to its pin, as MODE says
   local want row repo version sha asset member
   want="$(pin_version "$1")"
+  row="$(pin_release "$1" "$REL_OS-$REL_ARCH")"
+  read -r repo version sha asset member <<PINROW
+$row
+PINROW
   if have "$1"; then
-    if at_pin "$1" "$want"; then okv "$1" "$(ver_arg "$1")"; return 0; fi
+    # With no release for this platform there is nothing to hold a copy to.
+    if [ -z "$row" ] && at_pin "$1" "$want"; then okv "$1" "$(ver_arg "$1")"; return 0; fi
+    if [ -n "$row" ] && leave_alone "$1" "$want" "$sha"; then return 0; fi
     if [ "$MODE" = install ]; then
       add "$1: $(ver "$1" "$(ver_arg "$1")") is not the pinned $want; --update moves it to the pin"
       fact "{\"kind\":\"pin\",\"tool\":\"$1\",\"pinned\":\"$want\",\"at_pin\":false}"
@@ -623,16 +713,12 @@ install_pinned() { # tool: install or move it to its pin, as MODE says
   elif [ "$MODE" = update ]; then
     return 0                       # update does not add new tools
   fi
-  row="$(pin_release "$1" "$REL_OS-$REL_ARCH")"
   if [ -z "$row" ]; then
     add "$1: no pinned release for $(uname -s) $(uname -m) — install $want by hand"
     return 0
   fi
-  read -r repo version sha asset member <<PINROW
-$row
-PINROW
   install_release "$1" "https://github.com/$repo/releases/download/v$version/$asset" \
-    "$sha" "$member" && runs_at_pin "$1" "$want"
+    "$sha" "$member" && runs_at_pin "$1" "$want" "$sha" "$REL_DIR"
 }
 
 for tool in $RELEASE_TOOLS; do install_pinned "$tool"; done

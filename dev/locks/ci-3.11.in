@@ -1,0 +1,16 @@
+# What the gate installs on Python 3.11. `dev/lock.sh` writes the .txt beside this file.
+pytest==9.0.3
+ruff==0.16.3
+# mypy 2.x refuses `--python-version 3.9`. 1.20.2 is the newest release that accepts it, so
+# the type checker reasons about the floor the code claims while it runs on 3.11.
+mypy==1.20.2
+# Property-based tests. They fail, and do not skip, when CI is set and Hypothesis is missing.
+hypothesis==6.131.0
+# The real YAML parser that the workflow text scan is checked against. Squawk itself stays
+# stdlib only. 6.0.3 is the newest release that installs on 3.9.
+pyyaml==6.0.3
+# Coverage, report-only: the table prints each module's covered share and its missing lines.
+# It counts code the tests run in this process. A module driven through a subprocess (the
+# CLI, the server) reads low and is exercised by live-check and smoke-test.
+pytest-cov==7.1.0
+coverage==7.18.0

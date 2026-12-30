@@ -23,6 +23,97 @@ Where a decision looks arbitrary, one of four documents says why:
 [`CORRELATION-DESIGN.md`](docs/CORRELATION-DESIGN.md) for how findings are
 joined across layers.
 
+## 0.22.0 — 2026-12-30
+
+### Before you upgrade
+
+- **Run `./install-tools.sh --update` once.** It installs every scanner again, because the
+  installer has no note of the copies that are there now. `--install` only says so.
+- **A stage can be a gap where it was green.** hadolint, checkov, trivy, gitleaks, trufflehog
+  and nmap now name what they did not read. `docs/SETUP.md` has the list. If a file is meant to
+  be unreadable, accept it with `squawk accept-file`. A Helm chart is a gap for checkov on a
+  machine without `helm`.
+- **Accepted settings that name a file have to be accepted again**, because the file's content
+  now counts. Use `squawk accept-settings`. Until then the findings that are missing stay open.
+- **Findings stay open longer in three cases.** A package finding of an older run, while any
+  file is unread. A ZAP finding at more addresses than are kept. A finding in a file that a
+  scanner may not have read. The run gives the reason for each.
+- **Alerts on GitHub from older uploads stay** until you close them.
+- **semgrep does not install on a Mac with an Intel processor.** There is no ready-made package
+  of it, and the installer builds none.
+
+### Fixed
+
+- **`verify` of an older Squawk no longer calls a newer run altered.** A run in a format newer
+  than it can read is "unverifiable", with the reason. It still says so when that run's
+  digest was rewritten or removed after an earlier verify. Versions before this one cannot be
+  changed, so do not run them on a folder that this one has written to.
+- **Two ZAP scans that start in the same second no longer want the same container.** The
+  second one, with its own evidence folder, failed to start. The name of the container now
+  ends with a short mark of the folder.
+- **The folders checkov never enters are named.** They are `node_modules`, `.terraform`,
+  `.serverless` and `.external_modules`. The stage line now says which of them your target
+  has. That is no gap: they hold other people's code, and osv-scanner reads its lock files.
+- **A ZAP finding is not closed while it may still be at another address.** One finding stands
+  for a page, and `?page=a` and `?page=b` are two addresses of it. When a scan listed only the
+  first, the next one asked for that alone, and a fix there closed the finding for both. Now
+  the older addresses are asked for as well, while they still give the page: up to 20, and
+  five with the same parameters. A finding at more addresses than that is closed by a person.
+- **One broken file no longer keeps every finding of a scanner open.** This is about checkov,
+  trivy, grype and osv-scanner. A broken lock file held back a fix in a Dockerfile, in each
+  run, for as long as it stood there. Now a file that was not read holds the findings of its
+  own kind: Terraform, YAML and JSON, Dockerfiles, or the lock files of one language.
+- **A package finding names every file the package is in.** The report of a run had one of
+  them, and grype's had none. What an older run found with grype or osv-scanner, or trivy
+  found in a package, stays open while any file is unread, until a new scan finds it again.
+- **An alert on GitHub closes when its finding is fixed.** `squawk sarif` put the time of the
+  scan first in the id of each part, so GitHub filed each scan on its own and closed nothing.
+  It now files by service and scanner. The fingerprint has the name GitHub reads. A finding
+  that a scan could not look for is in the file too, or a scanner that failed would close its
+  alerts. Alerts from older uploads stay until you close them.
+- **`squawk sarif` lists a correlation once.** It was there twice, once under "unledgered".
+- **What a pipx scanner brings along is pinned too.** `--install` and `--update` held semgrep,
+  bandit, checkov, zizmor and schemathesis to a version, and took their dependencies as they
+  came that day. Each now has a lock file with the sha256 of every package. A package that is
+  not in it, or has another sha256, is refused, and the scanner is not installed.
+  Only ready-made packages are used. semgrep has none for a Mac with an Intel processor.
+- **CI installs its test tools from a lock file.** They were pinned by version. Now pip also
+  checks the sha256 of each package, and of all that they bring along (`dev/locks/`).
+- **The search for a free port tries 127.0.0.1 only.** ZAP listens there and nowhere else since
+  0.21.0. A port that a program held on another address was passed over for nothing.
+- **A Dockerfile that hadolint cannot parse no longer closes its findings.** hadolint reports
+  the syntax error as a finding (`DL1000`) and nothing else of that file. The stage read as
+  whole, and what it had found there before read as fixed. The file is named as not read now.
+- **A configuration file that checkov or trivy left out in silence is named.** Neither says so
+  when it cannot parse a CloudFormation file, a Terraform plan, an ARM template or another of
+  the kinds they read, and what was found there read as fixed. checkov also leaves out a sound
+  GitHub workflow with a permission that it does not know. Squawk looks for these files itself
+  and compares them with what the scanner lists. If a file may or may not be one of them, it is
+  no gap, but its findings stay open. An option that leaves files out, such as `--skip-files`,
+  is followed.
+- **A Helm chart that checkov did not render is named.** It leaves a chart with a broken
+  `Chart.yaml` out without a word, and every chart when `helm` is not installed. What it had
+  found in one read as fixed. A kustomize overlay that no longer builds did the same. Its
+  findings stay open now.
+- **A changed settings file closes nothing.** An argument such as `--ignorefile x.yaml` was
+  compared by its name. A line added to the file hid a finding, which then read as fixed. The
+  run now records the sha256 of each file that an argument names, and of `~/.checkov.yaml` and
+  nuclei's own files. When one changed, the findings stay open until you accept the change.
+- **A folder that git stopped tracking closes nothing.** Findings in a folder with the name of
+  a virtual environment or of vendored code are left out when git does not track it. When it
+  was tracked before, its findings read as fixed. They stay open now, with the reason.
+- **A secret in a file that starts like a program is not called fixed.** gitleaks and trufflehog
+  leave out a file whose first bytes are those of a picture, an archive or a program, and do not
+  say so. Two letters are enough: `MZ` starts a Windows program. Such a text file is a gap now.
+- **A host with every port filtered is a gap for nmap.** The stage said that the host may be
+  down, and all its open ports read as fixed.
+- **The installer no longer trusts what a program says of its version.** Another program that
+  printed the right number was left in place as checked. The installer notes the sha256 of
+  what it installs, and where it came from, in `~/.local/state/squawk/installed.txt`.
+- **pip and GitHub's signing key are pinned too.** pipx fetched the newest pip for itself, and
+  the key that signs the `gh` packages was taken as it came. pip is held to a version, and the
+  key to a sha256.
+
 ## 0.21.0 — 2026-12-29
 
 ### Before you upgrade

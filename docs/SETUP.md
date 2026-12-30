@@ -684,12 +684,31 @@ count:
   reads any file;
 - a file or folder in the target that your user cannot read, for each scanner
   that would have read it. The stage line names the first three;
-- a file the scanner opened and could not parse, or that one of its rules ran out
-  of time on, or a manifest whose indirect packages osv-scanner could not look up.
-  A Helm template does this to semgrep in every run. Findings in that
-  file are held as they were. With bandit, semgrep and zizmor the rest of the run
-  is compared as usual. With the others nothing of theirs is, since one broken
-  Terraform file changes what they find in the next;
+- a file the scanner opened and could not parse, or that one of its rules ran out of time
+  on, or a manifest whose indirect packages osv-scanner could not look up. A Helm template
+  does this to semgrep in every run. Findings in that file are held as they were, and with
+  bandit, gitleaks, hadolint, semgrep, trufflehog and zizmor the rest of the run is
+  compared as usual. checkov, trivy, grype and osv-scanner read files of one kind
+  together, and one broken Terraform file changes what they find in the next. With them,
+  findings in files of the same kind are held too. The kinds are Terraform; YAML and JSON;
+  Dockerfiles; and the lock files of each language. A file of no kind Squawk knows holds
+  all of that scanner's findings;
+- a configuration file that checkov or trivy should have read and does not list. Neither
+  says so when it cannot parse one. It does not have to be broken: checkov 3.4.15 leaves
+  out a GitHub workflow that has the permission `attestations: write`, which it does not
+  know. Squawk looks for these files itself, by name and by what is in them: Kubernetes,
+  CloudFormation, Helm charts, Terraform plans, ARM templates, and the others that the two
+  read. A file it is not sure of is no gap, but a finding in it stays open while the
+  scanner does not list it. Some options of the two make them list fewer files. The stage
+  line then says how many "may have been read, which cannot be told";
+- a Helm chart that checkov did not render. It needs `helm` for that, and leaves every chart
+  out without it. The stage line says so. A `kustomization.yaml` needs `kubectl` or
+  `kustomize`. One that was not built is no gap, because checkov reads the manifests it is
+  made of by themselves. What was found in it stays open;
+- a file whose first bytes look like a picture, an archive or a program, though its name says
+  text. gitleaks and trufflehog leave such a file out and do not say so. A key in it is still
+  a key: a script whose first letters are `MZ` or `BZh` still runs. A real PDF or RTF document
+  is left out too, and is not named;
 - a web target that stopped answering before the end of a stage, or a scanner that
   says it gave up on it;
 - a cloud read that ran out of time or met more items than its setting allows. The
@@ -701,6 +720,12 @@ count:
 
 Findings do not change the exit code. Read them from the run, or from
 `squawk sarif`.
+
+GitHub code scanning can show that file. Upload it after each scan. A new upload replaces
+the last one of the same service, so an alert closes when its finding is fixed. What this
+scan could not look at, because a scanner failed or could not read a file, is in the file
+as still open. Alerts that 0.21.0 or older uploaded do not close by themselves: each of
+those scans was filed on its own.
 
 **Verify:** in a folder that holds only one Python file, `run contraband
 --strict` exits 0 and `run compliance --strict` exits 3, with the four scanners
@@ -749,8 +774,9 @@ been edited, no acceptance counts and the next run raises the alarm again.
 A finding is closed only by a scan that would have reported it. Say you add
 `extra_args = ["--severity", "CRITICAL"]` for trivy. The next run no longer reports the
 high findings, and nobody fixed them. They stay open, marked as not seen this time, and
-Compare names the setting. The same goes for fewer ports, a shorter crawl and a rule file
-you took away. A higher limit is fine: 2,000 ports answer for 1,000.
+Compare names the setting. The same goes for fewer ports, a shorter crawl, a rule file
+you took away, and a changed line in a file that an argument names, such as trivy's
+`--ignorefile`. A higher limit is fine: 2,000 ports answer for 1,000.
 
 If you meant the change, list what is waiting and accept it:
 
@@ -785,8 +811,8 @@ not use them:
 | `~/.syft.yaml`, `~/.grype.yaml` | Not read |
 | The `.git` of the code you scan | gitleaks and semgrep run git, and a `.git/config` can name programs that git runs. They get a git directory that Squawk writes, with the repository's commits and none of its config, hooks, attributes or replaced objects |
 | The code you scan | gitleaks, bandit, semgrep, osv-scanner and `trivy config` obey a file or a comment there, so they run a second time without it. What it hid is reported and marked. The extra scan can take as long as the first. checkov never reads the one there |
-| `~/.checkov.yaml` | checkov reads this whatever it is told, so the stage line names the settings in it |
-| nuclei's `config.yaml` and `.nuclei-ignore` | Read, and the stage line says what they leave out |
+| `~/.checkov.yaml` | checkov reads this whatever it is told, so the stage line names the settings in it. A change of what is in it closes no finding |
+| nuclei's `config.yaml` and `.nuclei-ignore` | Read, and the stage line says what they leave out. A change of what is in them closes no finding |
 
 To use a setting on purpose, put it in the profile. The run then records it:
 
@@ -922,5 +948,6 @@ by that name and asks `docker ps` before it claims anything. Before this, `stop`
 recorded the run as aborted and the scanner it had started — an active DAST
 probe, say — kept attacking the target for up to ninety minutes more; and the
 first fix killed only the docker client, which detaches the container. The
-serve log says `killed container squawk-zap-baseline-<run id>`, or says loudly
+serve log says `killed container squawk-zap-baseline-<run id>-<mark>`, where the
+mark stands for the evidence folder, or says loudly
 that it could not; the interrupted run is recorded as aborted with that reason.
