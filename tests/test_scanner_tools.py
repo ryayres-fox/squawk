@@ -711,6 +711,52 @@ class TestHadolint:
         assert f.detail["remediation"] == "", "ShellCheck's message is not a fix"
         assert f.title == "Fix any mentioned problems and try again."
 
+    # hadolint 2.15.1 on a Dockerfile with `BOGUS {{` as its last line, whatever else is in it.
+    BROKEN: ClassVar[dict] = {"code": "DL1000", "column": 1, "level": "error", "line": 10,
+              "message": "unexpected 'B'\nexpecting '#', ADD, ARG, CMD"}
+
+    def _scan_twice(self, tmp_path, monkeypatch, second):
+        """Scan with REPORT as the answer, then with `second`; what each stage said, and the
+        state of every finding."""
+        repo = tmp_path / "repo"
+        (repo / "ok").mkdir(parents=True)
+        self._tree(repo)
+        (repo / "ok" / "Dockerfile").write_text("FROM scratch\n")
+        _patch_all(monkeypatch, "tool_path", lambda name: "/usr/bin/" + name)
+        stages = []
+        for rows in (json.loads(self.REPORT), second):
+            rows = [dict(r, file=str(repo / r.get("file", "bad/Dockerfile"))) for r in rows]
+            _patch_all(monkeypatch, "run_cmd", lambda *_a, rows=rows, **_k: (
+                0, json.dumps(rows), ""))
+            out = squawk.execute_service(self._service(), str(repo), str(tmp_path / "ev"),
+                                         str(repo))
+            stages.append(out["results"][0])
+        runs = squawk.evidence.list_runs(str(tmp_path / "ev"))
+        line = squawk.evidence.remediation_timeline(str(tmp_path / "ev"), runs[0])
+        return stages, {ident.split(":")[0]: row["status"] for (_t, ident), row in line.items()}
+
+    def test_a_dockerfile_it_cannot_parse_closes_nothing(self, tmp_path, monkeypatch):
+        """hadolint reports one row for a file it cannot parse and nothing else in it."""
+        (_one, two), states = self._scan_twice(tmp_path, monkeypatch, [self.BROKEN])
+        assert two.status == "gap", two
+        assert "across 1 Dockerfiles" in two.detail and "in full" in two.detail, two.detail
+        assert two.ran["unparsed"] == ["bad/Dockerfile"] and two.ran["rest_read"] is True
+        assert set(states.values()) == {"open"} and len(states) == 7, states
+
+    def test_a_dockerfile_it_did_parse_closes_what_is_gone(self, tmp_path, monkeypatch):
+        """The other direction: the same scan without the broken line."""
+        (_one, two), states = self._scan_twice(tmp_path, monkeypatch, [])
+        assert two.status == "ok" and set(states.values()) == {"resolved"}, (two, states)
+
+    @pytest.mark.skipif(not shutil.which("hadolint"), reason="hadolint is not installed")
+    def test_the_real_one_reports_a_broken_file_like_that(self, tmp_path):
+        base = self._tree(tmp_path, self.BAD + "BOGUS {{\n")
+        path = os.path.join(base, "bad", "Dockerfile")
+        got = subprocess.run(["hadolint", "--no-fail", "-f", "json", path],
+                             capture_output=True, text=True, timeout=60)
+        assert [r["code"] for r in json.loads(got.stdout)] == ["DL1000"], got.stdout
+        assert squawk.scanners._cov_hadolint(got.stdout).unparsed == (path,)
+
     # -- building the command ----------------------------------------------- #
 
     def test_the_builder_finds_every_dockerfile_name_and_skips_git_and_vendored(

@@ -12,25 +12,30 @@ reader of this output actually lives.
 One SARIF `run` per scanner, not one per Squawk run. A SARIF run has exactly
 one `tool.driver`, and collapsing five scanners into one driver is the same
 flattening that loses which tool read what — the thing the ledger exists to
-keep. The Squawk run id goes on every SARIF run as `automationDetails.id`, so
-they regroup.
+keep. `automationDetails.id` says which SARIF run of the last document each one
+replaces (`_id`), and ends with the Squawk run id, so they regroup.
 
 Nothing here reaches back into a scanner's raw output: it reads the manifest
 and the normalised findings, which are the two things already scrubbed of
 matched credentials.
 """
+import hashlib
 import re
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote, urlparse
 
 from squawk.core import __version__, mask_account, redact_identifiers
+from squawk.evidence import remediation_timeline
+from squawk.replays import carried, open_before
 
 __all__ = [
     'KIND_NOT_APPLICABLE',
     'LEVEL',
+    'NOT_ANSWERED',
     'SARIF_SCHEMA',
     'SARIF_VERSION',
     'sarif_document',
+    'still_open',
     'why_no_scan',
 ]
 
@@ -54,6 +59,9 @@ LEVEL = {
 #: to be "none" once `kind` is anything but "fail", which is exactly the shape
 #: this tool wants: counted, visible, and not a finding.
 KIND_NOT_APPLICABLE = "notApplicable"
+
+#: Why a result of an earlier run is in the document of this one.
+NOT_ANSWERED = "its scanner did not finish, or did not read its file"
 
 
 def _artifact_location(path: str) -> Dict[str, Any]:
@@ -95,7 +103,7 @@ def _result_for(finding: Dict[str, Any], rule_index: int) -> Dict[str, Any]:
         "message": {"text": redact_identifiers(finding.get("title") or "")},
         "locations": [{"physicalLocation": {
             "artifactLocation": _artifact_location(finding.get("path") or "")}}],
-        "partialFingerprints": {"squawkIdentity/v1": finding.get("identity") or ""},
+        "partialFingerprints": _fingerprints(str(finding.get("identity") or "")),
         "properties": {"severity": sev, "scanner": finding.get("scanner") or ""},
     }
     if detail.get("not_seen"):
@@ -105,6 +113,29 @@ def _result_for(finding: Dict[str, Any], rule_index: int) -> Dict[str, Any]:
     if isinstance(line, int) and line > 0:
         out["locations"][0]["physicalLocation"]["region"] = {"startLine": line}
     return out
+
+
+def _fingerprints(identity: str) -> Dict[str, str]:
+    """What the same result carries in each document. GitHub reads `primaryLocationLineHash`
+    and no other name, and without it one finding can become a new alert with each scan."""
+    return {"squawkIdentity/v1": identity,
+            "primaryLocationLineHash": "%s:1" % hashlib.sha256(
+                identity.encode("utf-8", "surrogateescape")).hexdigest()[:16]}
+
+
+def _id(man: Dict[str, Any], stage: str) -> Dict[str, str]:
+    """`squawk/SERVICE/STAGE/RUN`. GitHub takes all before the last slash as the category,
+    and a new upload closes the alerts of the last one in its category. The run id used to
+    stand first, so each scan had a category of its own and no alert ever closed.
+
+    Two targets of one service must not close each other's alerts, so a target that is not
+    a folder is in it, as a hash of what this document already shows of it. A folder is not:
+    a checkout may stand somewhere else tomorrow."""
+    service = str(man.get("service") or "scan")
+    if man.get("scope") not in ("repo", "dir", None):
+        shown = redact_identifiers(str(man.get("target") or ""))
+        service += "-" + hashlib.sha256(shown.encode("utf-8", "surrogateescape")).hexdigest()[:8]
+    return {"id": "squawk/%s/%s/%s" % (service, stage.replace("/", "-"), man.get("run_id") or "")}
 
 
 def _rules_for(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -173,6 +204,11 @@ def _driver(tool: str, rules: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def _name_of(corr: Dict[str, Any]) -> str:
+    """The identity a correlation has as a finding (`analysis.correlation_findings`)."""
+    return "correlation:%s:%s" % (corr.get("key"), corr.get("resource") or "")
+
+
 def _correlation_results(corrs: List[Dict[str, Any]],
                          rule_index: int) -> List[Dict[str, Any]]:
     """A correlation, including the ones that could not be evaluated.
@@ -197,6 +233,7 @@ def _correlation_results(corrs: List[Dict[str, Any]],
                 "%s — %s" % (c.get("title") or "", c.get("why") or ""))},
             "locations": [{"physicalLocation": {
                 "artifactLocation": _artifact_location("correlation")}}],
+            "partialFingerprints": _fingerprints(_name_of(c)),
             "properties": {
                 "squawkState": state,
                 "severity": sev,
@@ -227,7 +264,7 @@ def _stopped_run(man: Dict[str, Any], why: str) -> Dict[str, Any]:
             "toolExecutionNotifications": [{"level": "error", "message": {
                 "text": redact_identifiers("This run is not a finished scan: %s." % why)}}]}],
         "results": [],
-        "automationDetails": {"id": "%s/squawk" % (man.get("run_id") or "")},
+        "automationDetails": _id(man, "squawk"),
     }
 
 
@@ -254,12 +291,14 @@ def _scanner_runs(man: Dict[str, Any],
             "tool": {"driver": _driver(tool, rules)},
             "invocations": [_invocation(row)],
             "results": results,
-            "automationDetails": {"id": "%s/%s" % (man.get("run_id") or "", tool)},
+            # A scanner that runs twice in one service has two of these.
+            "automationDetails": _id(man, "-".join(filter(None, (tool, row.get("mode"))))),
             "properties": {"squawkService": man.get("service") or "",
                            "squawkScope": man.get("scope") or "",
                            "notCovered": man.get("not_covered") or ""},
         })
 
+    by_tool.pop("correlation", None)        # `_correlation_run` has them
     # Anything the ledger did not name, so a finding cannot vanish because its
     # stage row was missing. Silence is the failure mode this whole tool is
     # about; it would be absurd to reintroduce it in the exporter.
@@ -273,9 +312,49 @@ def _scanner_runs(man: Dict[str, Any],
             "results": [_result_for(
                 f, index.get((f.get("detail") or {}).get("rule")
                              or f.get("identity") or "squawk", 0)) for f in mine],
-            "automationDetails": {"id": "%s/%s" % (man.get("run_id") or "", tool)},
+            "automationDetails": _id(man, tool),
         })
     return runs
+
+
+def _correlation_run(man: Dict[str, Any], corrs: List[Dict[str, Any]],
+                     found: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """The correlations of this run, and those of an earlier one that are still open."""
+    told = {_name_of(c) for c in corrs}
+    earlier = [f for f in found if f.get("identity") not in told]
+    rules: List[Dict[str, Any]] = []
+    index: Dict[str, int] = {}
+    for rule in [*({"id": c.get("key") or "correlation", "name": c.get("key") or "correlation",
+                    "shortDescription": {"text": c.get("title") or ""},
+                    "help": {"text": c.get("fix") or ""}} for c in corrs), *_rules_for(earlier)]:
+        if str(rule["id"]) not in index:
+            index[str(rule["id"])] = len(rules)
+            rules.append(rule)
+    results: List[Dict[str, Any]] = []
+    for c in corrs:
+        results.extend(_correlation_results([c], index[str(c.get("key") or "correlation")]))
+    results.extend(_result_for(f, index[(f.get("detail") or {}).get("rule")
+                                        or f.get("identity") or "squawk"]) for f in earlier)
+    return {"tool": {"driver": _driver("squawk-correlation", rules)},
+            "invocations": [{"executionSuccessful": True}],
+            "results": results,
+            "automationDetails": _id(man, "correlation")}
+
+
+def still_open(root: str, man: Dict[str, Any],
+               found: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """What earlier runs found and this one says nothing about: its scanner failed, or could
+    not read the file. GitHub closes each alert that a new upload does not hold, so without
+    these a scan that broke would close them all."""
+    here = {(f.get("scanner"), f.get("identity")) for f in found}
+    open_now = {name for name, h in remediation_timeline(root, man).items()
+                if h["status"] == "open"} - here
+    out: List[Dict[str, Any]] = []
+    for tool in sorted({str(row.get("tool")) for row in man.get("ledger") or []}):
+        mine = sorted(i for t, i in open_now if t == tool)
+        before = open_before(root, man, tool) if mine else {}
+        out.extend(carried(before[i], NOT_ANSWERED)._asdict() for i in mine if i in before)
+    return out
 
 
 def sarif_document(man: Dict[str, Any],
@@ -289,29 +368,10 @@ def sarif_document(man: Dict[str, Any],
         runs.insert(0, _stopped_run(man, stopped))
 
     corrs = man.get("correlations") or []
-    if corrs:
-        rules = [{"id": c.get("key") or "correlation",
-                  "name": c.get("key") or "correlation",
-                  "shortDescription": {"text": c.get("title") or ""},
-                  "help": {"text": c.get("fix") or ""}} for c in corrs]
-        seen: Dict[str, int] = {}
-        uniq: List[Dict[str, Any]] = []
-        for r in rules:
-            rid = str(r["id"])
-            if rid not in seen:
-                seen[rid] = len(uniq)
-                uniq.append(r)
-        results = []
-        for c in corrs:
-            key = str(c.get("key") or "correlation")
-            results.extend(_correlation_results([c], seen.get(key, 0)))
-        runs.append({
-            "tool": {"driver": _driver("squawk-correlation", uniq)},
-            "invocations": [{"executionSuccessful": True}],
-            "results": results,
-            "automationDetails": {
-                "id": "%s/correlation" % (man.get("run_id") or "")},
-        })
+    joined = [f for f in findings if f.get("scanner") == "correlation"]
+    # Without a result too, or the alert of one that was put right would stay.
+    if corrs or joined or "correlation" in {r.get("tool") for r in man.get("ledger") or []}:
+        runs.append(_correlation_run(man, corrs, joined))
 
     return {
         "$schema": SARIF_SCHEMA,

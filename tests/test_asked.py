@@ -406,6 +406,9 @@ class TestAPage:
         assert asked._why_open(held, 1, now, target) == asked.GONE_NOW % 404
         held["detail"]["gone"] = True
         assert asked._why_open(held, 1, now, target) == ""
+        for status, why in ((500, "HTTP 500"), (0, asked.NO_ANSWER)):
+            now.again["http://127.0.0.1/a"][:] = [status]
+            assert why in asked._why_open(held, 1, now, target)
 
     def test_a_refusal_that_was_the_page_all_along(self, passive):
         """A header can be missing from an error page. Put right there, it is fixed."""
@@ -476,6 +479,128 @@ class TestAPage:
         passive.app.crawl = [("GET", "/", False)]
         assert passive.scan().status() == {name: "open"}
         assert passive.said["listed_again"] == [name] and passive.said["pages"] == 8
+
+    def view(self, lab, *queries, faulty=()):
+        """The crawl comes by `/view` with these queries, and the fault is there for some."""
+        lab.app.pages[("GET", "/view")] = {"status": 200, "faults": {(HEADER, "x")}}
+        lab.app.only["/view"] = list(faulty)
+        lab.app.crawl = [("GET", "/", False)] + [("GET", "/view?" + q, False) for q in queries]
+        return lab.scan()
+
+    def place(self, lab, key="also_at"):
+        [f] = [f for f in evidence.load_findings(lab.man["_dir"]) if f["path"] == "/view"]
+        held = f["detail"].get(key, [])
+        return held if key == asked.LEFT else [u.partition("?")[2] for u in held]
+
+    def test_the_addresses_a_scan_did_not_list_are_not_forgotten(self, passive):
+        """The second scan came by one of two. Put right there, the other read as fixed too."""
+        name = ident(HEADER, "/view", "x")
+        passive.app.page("/")
+        self.view(passive, "doc=1", "doc=2", faulty=["doc=1", "doc=2"])
+        self.view(passive, "doc=1", faulty=["doc=1", "doc=2"])
+        assert self.place(passive, "seen_at") == ["doc=1"] and self.place(passive) == ["doc=2"]
+        self.view(passive, faulty=["doc=2"])
+        assert passive.status()[name] == "open" and passive.said["listed_again"] == [name]
+        assert self.place(passive) == ["doc=2"]
+        self.view(passive, faulty=[])
+        assert passive.status()[name] == "resolved"
+
+    def test_one_that_no_longer_gives_the_page_is_dropped(self):
+        """A session that is over answers 400. Kept, it would hold the finding open for good."""
+        held, root = {"identity": ident(HEADER, "/s", "x"), "path": "/s"}, "http://127.0.0.1/s?"
+        was = {**held, "detail": {"answered": [200], "seen_at": [root + "sid=1", root + "sid=2"],
+                                  "also_at": [root + "sid=3", "http://192.0.2.10/s?sid=4"]}}
+        now = {**held, "detail": {"seen_at": [root + "sid=5"]}}
+        target = asked._Target("http://127.0.0.1")
+        answers = said(again={root + "sid=1": [400], root + "sid=2": [200]})
+        assert asked._still_there(now, was, answers, target) == (
+            [root + "sid=2", root + "sid=3"], 0)        # the third was not asked for in time
+        assert asked._still_there(now, was, None, target)[0] == [
+            root + "sid=1", root + "sid=2", root + "sid=3"]
+
+    @pytest.mark.parametrize("got", [[400], [400, 200], [404], [0], [], [500], [302], [401], [429]])
+    def test_only_an_address_whose_session_is_over_is_dropped(self, got):
+        """One slow answer took an address off, and the next scan closed the finding there."""
+        root = "http://127.0.0.1/s?a="
+        held = {"identity": ident(HEADER, "/s", "x"), "path": "/s"}
+        was = {**held, "detail": {"answered": [200], "seen_at": [root + "1", root + "2"]}}
+        now = {**held, "detail": {"seen_at": [root + "1"]}}
+        there, _left = asked._still_there(now, was, said(again={root + "2": got}),
+                                          asked._Target("http://127.0.0.1"))
+        assert there == ([] if got == [400] else [root + "2"])
+
+    def test_a_page_that_answered_400_all_along_is_kept(self):
+        root = "http://127.0.0.1/s?a="
+        held = {"identity": ident(HEADER, "/s", "x"), "path": "/s"}
+        was = {**held, "detail": {"answered": [400], "seen_at": [root + "1", root + "2"]}}
+        there, _left = asked._still_there(
+            {**held, "detail": {"seen_at": [root + "1"]}}, was, said(again={root + "2": [400]}),
+            asked._Target("http://127.0.0.1"))
+        assert there == [root + "2"]
+
+    def test_an_address_that_timed_out_once_is_asked_for_again(self, passive, monkeypatch):
+        name, both = ident(HEADER, "/view", "x"), ["doc=1", "doc=2"]
+        passive.app.page("/")
+        self.view(passive, *both, faulty=both)
+        real = StandIn._send
+        with monkeypatch.context() as patch:
+            patch.setattr(StandIn, "_send", lambda zap, raw, follow: (
+                "internal_error" if "doc=2 " in raw.split("\r\n")[0] else real(zap, raw, follow)))
+            self.view(passive, "doc=1", faulty=both)
+        assert self.place(passive) == ["doc=2"]
+        self.view(passive, faulty=["doc=2"])
+        assert passive.status()[name] == "open"
+        self.view(passive, faulty=[])
+        assert passive.status()[name] == "resolved"
+
+    def test_a_finding_at_more_addresses_than_are_kept_is_closed_by_a_person(self, passive):
+        name, many = ident(HEADER, "/view", "x"), ["t=%d" % n for n in range(8)]
+        passive.app.page("/")
+        self.view(passive, *many[:5], faulty=many)
+        self.view(passive, *many[5:], faulty=many)
+        self.view(passive, "t=7", faulty=many)
+        assert self.place(passive, asked.LEFT) >= 1
+        self.view(passive, faulty=[])
+        assert passive.status()[name] == "open"
+        assert "more address(es) than are kept" in passive.why(name)
+
+    def test_there_is_a_limit_and_the_finding_says_so(self, passive):
+        passive.app.page("/")
+        many = ["t=%d" % n for n in range(8)]
+        for came_by in (many[:5], many[5:], ["u=1"], ["u=1"]):      # ZAP lists five of each
+            self.view(passive, *came_by, faulty=[*many, "u=1"])
+        assert self.place(passive) == [*many[5:], *many[:2]]
+        assert self.place(passive, asked.LEFT) == 3
+        was = {"identity": "1:/", "path": "/", "detail": {
+            "seen_at": ["http://127.0.0.1/?p%d=1" % n for n in range(30)]}}
+        now = {"identity": "1:/", "path": "/", "detail": {"seen_at": ["http://127.0.0.1/"]}}
+        kept, left = asked._still_there(now, was, None, asked._Target("http://127.0.0.1"))
+        assert (len(kept), left) == (20, 10)
+        was["detail"]["seen_at"] = ["http://127.0.0.1/?p=1"] * 9 + ["http://127.0.0.1/?p=2"]
+        kept, left = asked._still_there(now, was, None, asked._Target("http://127.0.0.1"))
+        assert (len(kept), left) == (2, 0)
+
+    def test_what_the_next_scan_is_told_of_them(self, monkeypatch):
+        """The names of the target they are under, and nothing once none is left."""
+        monkeypatch.setattr(asked._Target, "has",
+                            lambda _self, host: host in ("app.example", "b.example"))
+        target = asked._Target("http://app.example")
+        was = {"detail": {"seen_at": ["http://b.example/s?a=1"], "answered": [200]}}
+        f = core.Finding("zap", "low", "t", "1:/s", "/s", detail={
+            "seen_at": ["http://app.example/s"], "also_at": ["http://b.example/s?a=1"]})
+        told = asked._for_the_next(f, was, said(), target).detail
+        assert told["also_at"] == ["http://b.example/s?a=1"]
+        assert told["hosts"] == ["app.example", "b.example"]
+        over = said(again={"http://b.example/s?a=1": [400]})
+        told = asked._for_the_next(f, was, over, target).detail
+        assert "also_at" not in told and told["hosts"] == ["app.example"]
+
+    @pytest.mark.parametrize("what", [{"attack": "'("}, {"method": "POST"}])
+    def test_an_attack_and_a_form_keep_none(self, what):
+        """An attack is judged by its page and parameter, and a form is not sent again."""
+        now = {"identity": "1:/", "path": "/", "detail": {"seen_at": [], **what}}
+        was = {"detail": {"seen_at": ["http://127.0.0.1/?a=1"]}}
+        assert asked._still_there(now, was, None, asked._Target("http://127.0.0.1")) == ([], 0)
 
     def test_each_finding_has_its_first_address_asked_before_any_has_its_second(
             self, passive, monkeypatch):

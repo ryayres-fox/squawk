@@ -20,6 +20,7 @@ from typing import (
 )
 from urllib.parse import urljoin, urlparse
 
+from squawk.chart_guard import checkov_log
 from squawk.core import (
     NO_COVERAGE,
     SEVERITY_ORDER,
@@ -44,6 +45,7 @@ from squawk.identities import (
     operation_place,
 )
 from squawk.probes import AST10
+from squawk.unread import FOUND_IN
 
 # What a report from each scanner looks like when it is the report we think it
 # is. One of these fields is present in any version of the format we can read.
@@ -213,6 +215,15 @@ def _cov_zizmor(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
                     paths)
 
 
+def _cov_hadolint(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
+    """The Dockerfiles hadolint could not parse. For one of those it reports `DL1000` and
+    nothing else (2.15.1). How many it read is not in its report: the count the stage handed
+    it stands (engine._apply_coverage)."""
+    broken = _named(r.get("file") for r in _rows(_report(raw, list))
+                    if r.get("code") == "DL1000")
+    return Coverage(None, "", 0, len(broken), "", unparsed=broken)
+
+
 def _cov_bandit(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
     d = _report(raw, dict)
     metrics = d.get("metrics") if isinstance(d.get("metrics"), dict) else {}
@@ -224,10 +235,11 @@ def _cov_bandit(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
 
 
 #: The scanners that judge each file on its own. When one of these did not read
-#: a file, what it said of the others still stands. checkov and trivy are not
-#: here: they read a Terraform folder as one, so a broken file changes what they
-#: find beside it.
-FILE_BY_FILE = frozenset({"bandit", "semgrep", "zizmor"})
+#: a file, what it said of the others still stands.
+FILE_BY_FILE = frozenset({"bandit", "gitleaks", "hadolint", "semgrep", "trufflehog", "zizmor"})
+#: Those that read files of one kind together, such as a Terraform folder, so that a
+#: broken file changes what they find in the others of its kind (`unread`).
+KIND_BY_KIND = frozenset({"checkov", "trivy", "syft", "grype", "osv-scanner"})
 
 #: What a file must hold to be one of these. checkov tries CloudFormation on any
 #: YAML or JSON with the word `Resources` somewhere in it, and a Terraform plan
@@ -279,7 +291,7 @@ def _cov_checkov(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
 _TRIVY_UNPARSED = (
     re.compile(r'\tERROR\t.*?\bfile_path="([^"]+)"'),            # config
     re.compile(r'\bWalk error\tfile_path="([^"]+)"'),            # fs, image
-    re.compile(r'\bAnalysis error\terr="(?:failed to parse )?([^":]+)'))  # image
+    re.compile(r'\bAnalysis error\terr="(?:failed to parse )?([^":]+?)(?: parse error)?[":]'))
 #: How it logs a chart it could not render, by the chart's folder.
 _TRIVY_NO_CHART = re.compile(r'\tWARN\t.*?\bSkipping chart\tfile_path="([^"]+)"')
 
@@ -305,7 +317,7 @@ def trivy_log(err: str) -> str:
 
 #: Scanner -> what of its stderr is kept, for one that must be run louder than
 #: a reader wants. Applied before anything reads it or writes it down.
-STDERR_KEEPS: Dict[str, Callable[[str], str]] = {"trivy": trivy_log}
+STDERR_KEEPS: Dict[str, Callable[[str], str]] = {"trivy": trivy_log, "checkov": checkov_log}
 
 
 def _cov_trivy(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
@@ -527,8 +539,9 @@ def _cov_nmap(raw: str, stdout: str = "", stderr: str = "") -> Coverage:
         return Coverage(0, "ports", 0, 0, "the host did not answer")
     if not rep["ports"] and not rep["closed"] and rep["filtered"]:
         # With -Pn nmap calls every host up; a host that answered on no port
-        # shows as every port filtered. Said as what it is.
-        return Coverage(rep["scanned"], "ports", 0, 0,
+        # shows as every port filtered. That says nothing about any port, so none
+        # was examined, and a port found open before is not closed.
+        return Coverage(0, "ports", 0, 0,
                         "no port answered: all %d filtered (the host may be down or "
                         "behind a firewall that drops everything)" % rep["filtered"])
     return Coverage(rep["scanned"], "ports", 0, 0, "%d open, %d closed, %d filtered" % (
@@ -1604,6 +1617,7 @@ COVERAGE: Dict[str, Callable[..., Coverage]] = {
     "clouddata": _cov_clouddata,
     "semgrep": _cov_semgrep,
     "bandit": _cov_bandit,
+    "hadolint": _cov_hadolint,
     "checkov": _cov_checkov,
     "trivy": _cov_trivy,
     "syft": _cov_syft,
@@ -2243,7 +2257,7 @@ def norm_osv_scanner(raw: str, base: str) -> List[Finding]:
     appears both in a manifest and in its resolved dependencies is reported
     once."""
     out: List[Finding] = []
-    seen = set()
+    files: Dict[str, List[str]] = {}        # by identity
     for res in _rows(_report(raw, dict).get("results")):
         src = _obj(res.get("source"))
         rel = _rel(str(src.get("path") or ""), base)
@@ -2261,9 +2275,10 @@ def norm_osv_scanner(raw: str, base: str) -> List[Finding]:
                 cves = sorted(a for a in aliases + ids if a.upper().startswith("CVE-"))
                 vid = cves[0] if cves else ids[0]
                 ident = "%s:%s:%s:%s" % (vid, eco, name, ver)
-                if ident in seen:
+                if ident in files:
+                    files[ident].extend([rel] if rel not in files[ident] else [])
                     continue
-                seen.add(ident)
+                files[ident] = [rel]
                 vuln = next((vulns[i] for i in ids if i in vulns), {})
                 fixed = _osv_fixed(vuln, name)
                 summary = " ".join(str(vuln.get("summary") or "").split())
@@ -2278,7 +2293,7 @@ def norm_osv_scanner(raw: str, base: str) -> List[Finding]:
                      "reference": "https://osv.dev/vulnerability/%s" % ids[0],
                      "aliases": sorted(set(aliases + ids)),
                      "cvss": str(g.get("max_severity") or ""),
-                     "rule": vid}))
+                     "rule": vid, FOUND_IN: files[ident]}))
     return out
 
 
@@ -2492,6 +2507,20 @@ def _trivy_fix(v: dict) -> str:
     return _TRIVY_STATUS.get(str(v.get("Status") or ""), "")
 
 
+def _with_every_file(found: List[Finding]) -> List[Finding]:
+    """The findings, each about a package with all the files that name it. Two lock files
+    with one bad version are one finding, and either may be the file a later scan could not
+    read."""
+    files: Dict[str, Set[str]] = {}
+    for f in found:
+        if f.detail and "package" in f.detail:
+            files.setdefault(f.identity, set()).update(f.detail.get(FOUND_IN, [f.path]))
+    for f in found:
+        if f.detail and f.identity in files:
+            f.detail[FOUND_IN] = sorted(files[f.identity])
+    return found
+
+
 def _trivy_findings(raw: str, base: str) -> List[Finding]:
     out: List[Finding] = []
     names = _names("trivy", raw, base)
@@ -2534,7 +2563,7 @@ def _trivy_findings(raw: str, base: str) -> List[Finding]:
 
 
 def norm_trivy(raw: str, base: str) -> List[Finding]:
-    return _trivy_findings(raw, base)
+    return _with_every_file(_trivy_findings(raw, base))
 
 
 def norm_syft(raw: str, base: str) -> List[Finding]:
@@ -2564,8 +2593,11 @@ def norm_grype(raw: str, base: str) -> List[Finding]:
                                             "No fixed version published yet"),
                             "reference": " ".join((vuln.get("urls") or [])[:3]),
                             "package": pkg, "installed": ver,
-                            "fixed_in": fixed_in, "state": fix.get("state", "")}))
-    return out
+                            "fixed_in": fixed_in, "state": fix.get("state", ""),
+                            FOUND_IN: sorted({str(at["path"]).lstrip("/")
+                                              for at in _rows(art.get("locations"))
+                                              if at.get("path")}) or [""]}))
+    return _with_every_file(out)
 
 
 def norm_recon(raw: str, base: str) -> List[Finding]:
@@ -3165,6 +3197,7 @@ __all__ = [
     'IGNORED_NOTE',
     'IGNORE_COMMENTS',
     'JSON_LINES',
+    'KIND_BY_KIND',
     'NORMALIZERS',
     'ONE_ROW_PER_STAGE',
     'REPORT_SHAPES',

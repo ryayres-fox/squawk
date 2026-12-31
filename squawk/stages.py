@@ -1,5 +1,6 @@
 """How each scanner is invoked, the stage and service registries, and the safety rails."""
 
+import hashlib
 import ipaddress
 import json
 import os
@@ -1495,10 +1496,15 @@ def container_name(stage: str, ctx: RunContext) -> str:
     can stop it by name. Killing the `docker run` client after its grace
     period does not stop the container — it detaches it — and a ZAP scan that
     was "stopped" that way kept attacking the target. Measured, not assumed:
-    the client died, `docker ps` still listed the container."""
-    run_id = os.path.basename(str(getattr(ctx, "run_dir", "") or "").rstrip("/")) or "run"
-    safe = "".join(c if c.isalnum() or c in "_.-" else "-" for c in run_id)
-    return "squawk-%s-%s" % (stage, safe)
+    the client died, `docker ps` still listed the container.
+
+    A run id is a time in seconds, and two evidence folders can hold the same
+    one. So the end of the name is a short mark of the folder: without it, the
+    second of two such runs could not start its container."""
+    run_dir = os.path.abspath(str(getattr(ctx, "run_dir", "") or "run"))
+    safe = "".join(c if c.isalnum() or c in "_.-" else "-" for c in os.path.basename(run_dir))
+    mark = hashlib.sha256(os.path.realpath(run_dir).encode("utf-8", "surrogateescape")).hexdigest()
+    return "squawk-%s-%s-%s" % (stage, safe, mark[:8])
 
 
 #: FastAPI, and most OpenAPI frameworks, serve the schema at this path. A

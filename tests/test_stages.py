@@ -152,6 +152,19 @@ class TestAMemoryBudgetForTheProbe:
                 assert fh.read().strip() == "-Xmx1024m", "the heap ZAP will use"
             assert path.startswith(str(raw)), "written into the run's own evidence"
 
+    def test_two_folders_with_one_run_id_get_two_container_names(self, tmp_path, monkeypatch):
+        """Two scans started in the same second, each into its own evidence folder.
+        Docker refused the second one its name."""
+        monkeypatch.setattr(squawk.stages, "tool_path", lambda name: None)
+        names = []
+        for folder in ("one", "two", "one"):
+            run = tmp_path / folder / "20260101T000000Z-url"
+            ctx = squawk.RunContext("http://127.0.0.1:3000", "url", str(run), "", "activeprobe")
+            cmd, _t = squawk.stage_zap_active(ctx)
+            names.append(squawk.container_of(cmd))
+        assert names[0] != names[1] and names[0] == names[2]
+        assert all(n.startswith("squawk-zap-active-20260101T000000Z-url-") for n in names)
+
     def test_no_heap_is_the_default_and_changes_nothing(self, tmp_path, monkeypatch):
         """Unset, ZAP takes a quarter of the machine. Setting it too small
         turns a working probe into a failed one, and only the operator knows the

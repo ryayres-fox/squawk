@@ -24,7 +24,8 @@ class TestPackageShape:
     ORDER = ("proc", "git_view", "merges", "chart_guard", "logins", "core",
              "identities", "markup",
              "relay", "api_guard", "probes", "ai_cases",
-             "scanners", "manifests", "zap_hook", "stages", "settings", "evidence",
+             "unread", "first_bytes", "scanners", "manifests", "config_files", "unlisted",
+             "zap_hook", "stages", "settings", "evidence",
              "replays", "asked", "second_look",
              "decisions", "acceptances", "narrower", "analysis", "engine", "feeds",
              "installer", "baselines", "engagements", "checklist",
@@ -548,6 +549,46 @@ class TestPackageShape:
                             "whether %s is wired" % what)
             probe = parent
 
+    def _locks(self, name: str) -> str:
+        with open(os.path.join(os.path.dirname(self._pkg()), "dev", "locks", name),
+                  encoding="utf-8") as fh:
+            return fh.read()
+
+    def _asked(self, lock: str) -> "dict[str, str]":
+        """Package to version: what the .in file of a lock asks for."""
+        import re
+        lines = [ln for ln in self._locks(lock + ".in").splitlines() if not ln.startswith("#")]
+        found = [re.fullmatch(r"([a-z0-9-]+)==(\d[\d.]*)", ln) for ln in lines]
+        assert found and all(found), lines
+        return {m.group(1): m.group(2) for m in found if m}
+
+    def test_ci_installs_only_what_a_lock_file_names(self):
+        """A version alone is not enough: the file behind it can be another one tomorrow.
+        pip checks the sha256 of each package when every line of the file has one."""
+        import re
+        ci = self._ci_text("the lock files")
+        lines = [ln.strip() for ln in ci.splitlines()
+                 if re.search(r"\bpip3?\s+install\b", ln) and not ln.lstrip().startswith("#")]
+        used = set()
+        for line in lines:
+            m = re.fullmatch(r"pip install --require-hashes --only-binary=:all: "
+                             r"-r (?:\S+/)?dev/locks/(ci-3\.\d+)\.txt", line)
+            assert m, "an install that is not held to a lock file: %s" % line
+            used.add(m.group(1))
+        assert used == {"ci-3.11", "ci-3.9"}
+
+    @pytest.mark.parametrize("lock", ["ci-3.11", "ci-3.9"])
+    def test_a_lock_file_holds_each_version_asked_for_with_its_hashes(self, lock):
+        """`dev/lock.sh` writes it. A version moved in the .in file alone fails here."""
+        import re
+        text = re.sub(r"(?m)^\s*#.*\n", "", self._locks(lock + ".txt")).replace("\\\n", " ")
+        held = {}
+        for line in text.splitlines():
+            m = re.match(r"([a-z0-9-]+)==(\S+)", line)
+            assert m and re.search(r"--hash=sha256:[0-9a-f]{64}\b", line), line
+            held[m.group(1)] = m.group(2)
+        assert self._asked(lock).items() <= held.items(), (self._asked(lock), held)
+
     def test_coverage_is_reported_per_module_and_never_gated(self):
         """Config, read as config. The 3.11 job prints each module's covered
         share and the lines no test reached (`baselines.py` sat at 18% with
@@ -555,12 +596,7 @@ class TestPackageShape:
         number someone reads into a gate nobody chose, so none may be set."""
         import re
         ci = self._ci_text("the coverage report")
-        for key in ("PYTEST_COV_VERSION", "COVERAGE_VERSION"):
-            assert re.search(r'^\s*%s: "\d+\.\d+\.\d+"$' % key, ci, re.M), \
-                "%s is not pinned in CI" % key
-        installs = [ln for ln in ci.splitlines() if re.match(r"\s*- run: pip install ", ln)]
-        assert any("pytest-cov==${PYTEST_COV_VERSION}" in ln
-                   and "coverage==${COVERAGE_VERSION}" in ln for ln in installs), \
+        assert {"pytest-cov", "coverage"} <= set(self._asked("ci-3.11")), \
             "no job installs the pinned coverage plugin"
         # Any line that runs pytest, as `- run: pytest` or inside a `run: |`
         # block as `python -m pytest` (the 3.9 job's form); comments aside.
@@ -590,9 +626,7 @@ class TestPackageShape:
         assert re.search(r'^python_version = "3\.9"$', pyproject, re.M), \
             "the checker must reason about the floor the code claims"
         ci = self._ci_text("the type gate")
-        pin = re.search(r'^\s*MYPY_VERSION: "(\d+)\.(\d+)\.\d+"$', ci, re.M)
-        assert pin, "mypy is not pinned in CI"
-        assert int(pin.group(1)) == 1, \
+        assert self._asked("ci-3.11")["mypy"].startswith("1."), \
             "mypy 2.x refuses --python-version 3.9; the pin must stay on 1.x"
         # The monorepo's step names Squawk's pyproject.toml, which it would not
         # read from the repository root; tools/test_gate_copies.py pins it.

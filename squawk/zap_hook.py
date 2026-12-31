@@ -357,7 +357,7 @@ def free_port() -> int:
     for port in random.sample(range(20000, 32000), 50):
         with socket.socket() as probe:
             try:
-                probe.bind(("0.0.0.0", port))  # noqa: S104 - tried and closed, never listened on
+                probe.bind(("127.0.0.1", port))     # where the script holds ZAP's API
             except OSError:
                 continue
             return port

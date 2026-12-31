@@ -1500,6 +1500,26 @@ class TestAFormatNewerThanThisSquawkIsNotReadAsThisOne:
         assert [m["run_id"] for m in squawk.list_runs(str(root))] == [rid]
         assert squawk.evidence.unreadable_runs(str(root)) == []
 
+    def test_an_older_verify_does_not_call_a_newer_run_altered(self, tmp_path, monkeypatch):
+        """A newer Squawk makes a run and verifies it. The older one then read the
+        digest's hash as missing, and said that the digest was removed."""
+        now = squawk.evidence.SCHEMA_VERSION
+        root, rid = self._run(tmp_path, monkeypatch)
+        newer = squawk.verify_runs(str(root))
+        assert [r["state"] for r in newer["runs"]] == ["ok"]
+        monkeypatch.setattr(squawk.evidence, "SCHEMA_VERSION", now - 1)
+        older = squawk.verify_runs(str(root), newer)
+        assert older["failed"] == 0
+        assert [(r["state"], "newer than this Squawk reads" in r["detail"])
+                for r in older["runs"]] == [("unverifiable", True)]
+        # What it can still see: the digest is not the one that was verified, or is gone.
+        self._set(root, rid, "digest.json", now + 1)
+        [row] = squawk.verify_runs(str(root), older)["runs"]
+        assert row["state"] == "altered" and "rewritten" in row["detail"]
+        (root / rid / "digest.json").unlink()
+        [row] = squawk.verify_runs(str(root), older)["runs"]
+        assert row["state"] == "altered" and "removed" in row["detail"]
+
     def test_verify_calls_a_newer_digest_unverifiable(self, tmp_path, monkeypatch):
         root, rid = self._run(tmp_path, monkeypatch)
         self._set(root, rid, "digest.json", squawk.evidence.SCHEMA_VERSION + 1)

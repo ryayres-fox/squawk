@@ -142,14 +142,23 @@ sha256 of every release download.
 Every scanner the installer fetches is pinned in one table at the top of
 `install-tools.sh`: the nine release binaries by version and by the sha256 of
 each platform's asset, the five pipx scanners by version, and the ZAP image by
-digest. A download whose sha256 is not the pinned one is refused and nothing is
+digest. Everything a pipx scanner brings along is in its lock file, in
+`squawk/locks/`, with one version and the sha256 of each package. A download whose sha256 is not the pinned one is refused and nothing is
 installed. `--install` fetches what is missing at its pin and names a tool that
 is present at another version; `--update` moves such a tool to its pin, and fails
-if an older copy comes first on PATH, because that is the one a scan runs. Nothing
-fetches "latest", and no vendor script runs as root. Two limits: the pipx pins
-fix the scanner, not its dependencies; and the vulnerability databases and
-nuclei's templates are data that every update refreshes. Moving a pin is a
-reviewed change to that table (CONTRIBUTING.md).
+if an older copy comes first on PATH, because that is the one a scan runs. The version a
+tool prints is not enough. The installer notes the sha256 of each copy it installs, and of the
+release or lock file it came from, in `~/.local/state/squawk/installed.txt`. `--update`
+installs a tool again when its copy or its pin no longer matches that note, or when there is
+none. No scanner is fetched as "latest", and no vendor script runs as root. Three limits: the
+vulnerability databases and nuclei's templates are data that every update refreshes; the pip
+that pipx keeps for itself is held to a version, not to a sha256; and `docker`, `git`, `nmap`
+and the other packages of your system are whatever its package manager has. Moving a pin
+is a reviewed change to that table (CONTRIBUTING.md).
+
+The pipx scanners need Python 3.10 or newer, and zizmor and schemathesis need 3.11.
+They install from ready-made packages only. semgrep has none for a Mac with an Intel
+processor, so it does not install there.
 
 A failed step now exits non-zero. A half-finished update that reports success is
 the same silent-clean problem the rest of the tool exists to avoid.
@@ -512,7 +521,7 @@ each imports only from the ones above it:
 | `git_view` | how a scanner's git reads the scanned repository: through a git directory Squawk writes, without the repository's own config, hooks or attributes |
 | `merges` | the lines a merge itself changed, which `git log` does not print, put where gitleaks can read them |
 | `logins` | a login in a profile, found before a scanner starts |
-| `chart_guard` | the `helm` checkov is given, which fetches nothing and writes nothing in a chart |
+| `chart_guard` | the `helm` checkov is given, which fetches nothing and writes nothing in a chart, and which charts were rendered |
 | `core` | constants, logging, the finding model, the small helpers everything uses |
 | `identities` | how a finding is named, and what a finding an older run recorded is named today |
 | `markup` | the HTML building blocks the web UI and the report share: the two escapers, the severity colours, the icons; `static_text` reads the web UI's stylesheet and scripts, which are files in `squawk/static/` |
@@ -520,8 +529,12 @@ each imports only from the ones above it:
 | `api_guard` | the hook that keeps the API scanner to its target: no local file, no other host, and a count of what each operation answered |
 | `probes` | Squawk's own in-process probes: target recon, the skill audit, the host self-audit |
 | `ai_cases` | attack cases for an AI app: what a cases file may ask for, the relay that sends each one, and the reading of promptfoo's result |
+| `unread` | which findings a file that a scanner did not read in full could have held |
 | `scanners` | reading each scanner's output: report shapes, coverage extractors, normalizers |
-| `manifests` | the Kubernetes files in a target that trivy or checkov did not read, which neither says |
+| `first_bytes` | the text files a scanner for secrets skips because of how they start |
+| `manifests` | what makes a file a Kubernetes one, and whether trivy or checkov read it |
+| `config_files` | the other kinds of configuration file, told by their text |
+| `unlisted` | the configuration files trivy or checkov did not read, which neither says |
 | `zap_hook` | the script Squawk runs inside ZAP: it writes down what ZAP asked for, and asks for the page of each open finding again |
 | `stages` | how each scanner is invoked; the stage and service registries; the safety rails |
 | `settings` | whether two runs of a scanner looked for the same things: its extra arguments, its limits and its rule files |

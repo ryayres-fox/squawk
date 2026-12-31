@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import squawk
 from squawk import evidence, replays, report, sarif, scanners
+from squawk.unread import HeldBack
 from squawk.web import compare, findings, history
 
 # A Schemathesis of a few lines. `run` reports a server error on each operation in
@@ -692,7 +693,8 @@ class TestTheReportCallsAFindingFixed:
     def test_and_not_when_the_file_was_not_read(self):
         f = {"scanner": "semgrep", "path": "a.yaml", "runs": ["1"]}
         man = {"service": "s", "target": "t", "_ok_tools": {"semgrep"}, "_unread": {}}
-        runs = [dict(man, run_id="1"), dict(man, run_id="2", _unread={"semgrep": {"a.yaml"}})]
+        runs = [dict(man, run_id="1"), dict(man, run_id="2", _unread={
+            "semgrep": HeldBack(frozenset({"a.yaml"}))})]
         assert report._rescan_of(f, runs) == ""
         assert report._rescan_of(f, [runs[0], dict(man, run_id="2")]) == "2"
         assert report._rescan_of(f, [runs[0], dict(man, run_id="2", _ok_tools=set())]) == ""

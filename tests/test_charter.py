@@ -2910,12 +2910,8 @@ class TestTheContributingGateIsCI:
                 return line[len(prefix):]
         return line
 
-    @staticmethod
-    def _pins(line):
-        return dict(re.findall(r'"?([A-Za-z0-9_.-]+)==([^\s"]+)"?', line))
-
     def _ci(self):
-        """(pins, commands) of the main job's steps on 3.11: everything after
+        """(install line, commands) of the main job's steps on 3.11: everything after
         its first setup-python and before the second."""
         wf = self._workflow()
         steps = wf["jobs"]["tests"]["steps"]
@@ -2925,12 +2921,10 @@ class TestTheContributingGateIsCI:
         runs = [s["run"].strip() for s in steps[setups[0] + 1:setups[1]] if "run" in s]
         installs = [r for r in runs if r.startswith("pip install")]
         assert len(installs) == 1, installs
-        pins = {k: re.sub(r"\$\{(\w+)\}", lambda m: str(wf["env"][m.group(1)]), v)
-                for k, v in self._pins(installs[0]).items()}
-        return pins, [self._command(r) for r in runs if r not in installs]
+        return installs[0], [self._command(r) for r in runs if r not in installs]
 
     def _contributing(self):
-        """(pins, commands) from the bash block under "## The gate"."""
+        """(install line, commands) from the bash block under "## The gate"."""
         body = self._read_contributing()
         start = body.index("## The gate")
         block = body[body.index("```bash\n", start) + 8:]
@@ -2940,20 +2934,20 @@ class TestTheContributingGateIsCI:
         assert len(installs) == 1, installs
         cmds = [self._command(ln) for ln in lines
                 if ln not in installs and not ln.startswith("python3 -m venv")]
-        return self._pins(installs[0]), cmds
+        return self._command(installs[0]), cmds
 
     def _read_contributing(self):
         with io.open(os.path.join(self.ROOT, "CONTRIBUTING.md"), encoding="utf-8") as fh:
             return fh.read()
 
-    def test_the_pins_match(self):
-        ci_pins, _cmds = self._ci()
-        doc_pins, _cmds = self._contributing()
-        assert doc_pins == ci_pins, (doc_pins, ci_pins)
+    def test_the_install_lines_match(self):
+        ci_line, _cmds = self._ci()
+        doc_line, _cmds = self._contributing()
+        assert doc_line == ci_line, (doc_line, ci_line)
 
     def test_the_commands_match_in_order(self):
-        _pins, ci_cmds = self._ci()
-        _pins, doc_cmds = self._contributing()
+        _line, ci_cmds = self._ci()
+        _line, doc_cmds = self._contributing()
         assert doc_cmds == ci_cmds, (doc_cmds, ci_cmds)
 
     def test_the_block_says_what_ci_runs_that_it_does_not(self):
@@ -2962,6 +2956,8 @@ class TestTheContributingGateIsCI:
         body = self._read_contributing()
         gate = body[body.index("## The gate"):body.index("## Habits the code keeps")]
         assert "Python 3.9" in gate and "floor" in gate
-        floor_pytest = str(self._workflow()["env"]["PYTEST_39_VERSION"])
+        with io.open(os.path.join(self.ROOT, "dev", "locks", "ci-3.9.in"),
+                     encoding="utf-8") as fh:
+            floor_pytest = re.search(r"(?m)^pytest==(\S+)$", fh.read()).group(1)
         assert "pytest %s" % floor_pytest in gate, \
-            "the floor's pytest is %s in ci.yml" % floor_pytest
+            "the floor's pytest is %s in dev/locks/ci-3.9.in" % floor_pytest

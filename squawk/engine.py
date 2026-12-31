@@ -20,7 +20,7 @@ from squawk.analysis import (
 )
 from squawk.api_guard import held_to_the_api
 from squawk.asked import on_target, settle_unlisted, write_open
-from squawk.chart_guard import charts_as_they_are
+from squawk.chart_guard import RUNS_HELM, charts_as_they_are, charts_rendered
 from squawk.core import (
     DISPOSITION_FIELDS,
     DISPOSITION_SECTIONS,
@@ -80,10 +80,11 @@ from squawk.evidence import (
     write_digest,
     write_json,
 )
+from squawk.first_bytes import text_left_out
 from squawk.git_view import history_unread, own_git, tracked_files
-from squawk.manifests import not_read
+from squawk.manifests import folders_checkov_leaves
 from squawk.merges import MergeError, merges_of, place_of
-from squawk.narrower import acceptance_of, left_out
+from squawk.narrower import PERHAPS_UNREAD, acceptance_of, left_out
 from squawk.probes import target_silent
 from squawk.proc import (
     STOP_REQUESTED,
@@ -98,6 +99,7 @@ from squawk.replays import keep_unjudged, settle_missing
 from squawk.scanners import (
     FILE_BY_FILE,
     JSON_LINES,
+    KIND_BY_KIND,
     NORMALIZERS,
     REPORT_SHAPES,
     SCRUBBERS,
@@ -115,7 +117,7 @@ from squawk.second_look import (
     state_of,
     without_target_files,
 )
-from squawk.settings import limits_now, settings_of
+from squawk.settings import SETTINGS_FILES, files_used, limits_now, settings_of
 from squawk.stages import (
     DISPOSITION_SERVICE,
     HANDED_LIMIT,
@@ -129,6 +131,8 @@ from squawk.stages import (
     config_path,
     workflow_assets,
 )
+from squawk.unlisted import not_read
+from squawk.unread import HeldBack, kinds_held
 
 # --------------------------------------------------------------------------- #
 # Run engine
@@ -379,13 +383,15 @@ def _apply_coverage(tool: str, out: str, findings: list, status: str,
     `handed` is the same idea one step earlier: the files the stage's builder
     found and put on the command line, for a scanner whose report lists only
     what it flagged (hadolint). The tool's own count still wins when it has
-    one. `target` is the run's, for a reader that names what lies outside it.
+    one, and a file it says it could not parse comes off the count. `target` is
+    the run's, for a reader that names what lies outside it.
 
     A count the tool itself calls a floor is a gap too, however many findings
     it holds: what lies past the cut was not looked at (`Coverage.floor`)."""
     cov = stage_coverage(tool, out, stdout, stderr, target)
     if cov.examined is None and handed is not None:
-        cov = handed
+        cov = handed._replace(errors=cov.errors, unparsed=cov.unparsed,
+                              examined=(handed.examined or 0) - len(cov.unparsed))
     if (cov.examined is None and inherited is not None
             and inherited.examined is not None):
         cov = inherited._replace(
@@ -485,6 +491,8 @@ def _run_and_keep(cmd: List[str], spec: "StageSpec", raw_file: str,
                 spec.tool, target, raw_file, ran) as held, charts_as_they_are(spec.tool) as helm:
             code, out, err = run_cmd(cmd, cwd=where, timeout=timeout,
                                      extra_env={**own, **held, **helm})
+        if spec.tool in RUNS_HELM:
+            ran["charts_rendered"] = charts_rendered(err, target)
         keeps = STDERR_KEEPS.get(spec.tool)
         return code, out, keeps(err) if keeps else err
     except (OSError, ValueError) as exc:
@@ -519,6 +527,13 @@ def _keep_stopped_output(exc: BaseException, spec: "StageSpec", raw_file: str) -
         except OSError:
             LOG.warning("could not keep the stopped %s's output in %s%s",
                         spec.tool, stem, suffix)
+
+
+def _without_vendored(found: List[Finding], ctx: RunContext) -> List[Finding]:
+    """The findings outside the folders a run keeps none of, such as an untracked `.venv`.
+    The others are noted: one that is open was not fixed (`narrower`)."""
+    ctx.dropped.update((f.scanner, f.identity) for f in found if is_contaminated(f.path))
+    return [f for f in found if not is_contaminated(f.path)]
 
 
 def _run_one_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
@@ -582,7 +597,7 @@ def _run_one_stage(spec: StageSpec, ctx: RunContext, raw_file: str,
         ctx.artifacts[spec.produces] = raw_file
 
     findings = mark_ignored(spec.tool, NORMALIZERS[spec.tool](out, base), base)
-    kept = [f for f in findings if not is_contaminated(f.path)]
+    kept = _without_vendored(findings, ctx)
     excluded = len(findings) - len(kept)
 
     document_ok = _is_a_document(spec.tool, out)
@@ -741,7 +756,7 @@ def _usable(res: StageResult) -> bool:
     """Whether a scan finished, but for files it named as not read in full."""
     ran = res.ran or {}
     return res.status == "ok" or (res.status == "gap" and bool(
-        ran.get("rest_read") or ran.get("gap_accepted")))
+        ran.get("rest_read") or ran.get("kinds_unread") or ran.get("gap_accepted")))
 
 
 def _with_second_look(res: StageResult, spec: StageSpec, ctx: RunContext, raw_file: str,
@@ -782,7 +797,7 @@ def _with_settings(res: StageResult, before: List[StageResult], after: Sequence[
     if res.tool not in whole or res.tool in {STAGES[k].tool for k in after if k in STAGES}:
         return res
     out = left_out(res.tool, [f for r in results if r.tool == res.tool for f in r.findings],
-                   _ledger_rows(results), unread.get(res.tool, ()), ctx)
+                   _ledger_rows(results), unread.get(res.tool, HeldBack()), ctx)
     if not out.kept:
         return res
     ran[OTHER_SETTINGS] = {
@@ -792,7 +807,7 @@ def _with_settings(res: StageResult, before: List[StageResult], after: Sequence[
     LOG.warning("%s: %d open finding(s) not looked for: %s", res.tool, len(out.kept),
                 "; ".join(sorted(set(out.not_seen.values()))[:3]))
     return _recounted(res, res.findings + out.kept, [
-        "%d of them not looked for with these settings and still open" % len(out.kept)], ran)
+        "%d of them this scan did not look for, and still open" % len(out.kept)], ran)
 
 
 def _recounted(res: StageResult, findings: List[Finding], notes: List[str],
@@ -833,7 +848,7 @@ def _asked_again(res: StageResult, spec: StageSpec, ctx: RunContext, raw_file: s
     if second is None or failed:
         LOG.warning("GAP %s was not asked again in full without %s: %s", spec.tool, named, failed)
         ran["second_look"]["failed"] = failed
-        for mark in ("rest_read", "gap_accepted"):
+        for mark in ("rest_read", "kinds_unread", "gap_accepted"):
             ran.pop(mark, None)
         notes = [*(notes if both.hidden else []), "the target's own %s can hide findings, and the "
                  "scan without it did not finish: %s" % (named, failed)]
@@ -850,13 +865,17 @@ def _joined(res: StageResult, second: StageResult, ran: dict, notes: List[str]) 
     nothing = (res.status == "gap" and res.coverage is not None
                and res.coverage.examined == 0 and not res.findings)
     also = second.ran or {}
-    for mark in ("rest_read", "gap_accepted"):
-        gaps = [r.ran or {} for r in (res, second) if r.status == "gap" and not (
-            nothing and r is res)]
+    gaps = [r.ran or {} for r in (res, second) if r.status == "gap" and not (
+        nothing and r is res)]
+    for mark in ("rest_read", "kinds_unread", "gap_accepted"):
         ran.pop(mark, None)
+    for mark in ("rest_read", "gap_accepted"):
         if gaps and all(g.get(mark) for g in gaps):
             ran[mark] = True
     ran["unparsed"] = sorted({*(ran.get("unparsed") or []), *(also.get("unparsed") or [])})
+    if gaps and "rest_read" not in ran and all(
+            g.get("rest_read") or g.get("kinds_unread") for g in gaps):
+        ran["kinds_unread"] = kinds_held(ran["unparsed"])
     if not ran["unparsed"]:
         del ran["unparsed"]
     for mark in ("accepted", "acceptance_ended"):
@@ -1087,6 +1106,9 @@ def _note_unread(spec: StageSpec, cmd: List[str], ran: dict, ctx: RunContext) ->
             ran["unread"] = paths
             LOG.warning("%s cannot read %d path(s) in the target: %s", spec.tool,
                         len(paths), ", ".join(paths[:_PATHS_NAMED]))
+        folders = folders_checkov_leaves(ctx.target) if spec.tool == "checkov" else []
+        if folders:
+            ran["folders_left_out"] = folders
     if ctx.handed is not None and ctx.handed.skipped:
         ran["left_out"] = {"files": ctx.handed.skipped, "unit": ctx.handed.unit}
 
@@ -1100,14 +1122,20 @@ def _is_empty(path: str) -> bool:
 
 
 def _manifests_missed(spec: StageSpec, ran: dict, ctx: RunContext, out: str) -> List[str]:
-    """The Kubernetes files this scanner did not read, which only its report tells."""
+    """The configuration files this scanner did not read, which only its report tells."""
     if not _is_a_document(spec.tool, out):
         return []
-    missed = not_read(spec.tool, spec.mode, out, ctx.target, ran.get("extra_args") or [])
-    if missed.not_known:
-        ran["manifests_not_known"] = missed.not_known
+    missed = not_read(spec.tool, spec.mode, out, ctx.target, ran.get("extra_args") or [],
+                      ran.get("charts_rendered") or [])
     if missed.files:
-        ran["manifests_unread"] = missed.files
+        ran["manifests_unread"] = [f for f in missed.files if f not in missed.shared]
+    if missed.option:
+        ran["not_known_with"] = {"option": missed.option, "files": sum(
+            os.path.basename(f) != "Chart.yaml" for f in missed.files)}      # its log says that
+    if missed.perhaps:
+        ran[PERHAPS_UNREAD] = list(missed.perhaps)
+    if missed.missing:
+        ran["not_installed"] = list(missed.missing)
     return missed.files
 
 
@@ -1123,6 +1151,8 @@ def _note_unparsed(spec: StageSpec, cmd: List[str], cov: Optional[Coverage], ran
     if spec.tool == "zizmor" and cov is not None and cov.errors:
         names = tuple(a for a in cmd[1:] if os.path.isabs(a) and a not in cov.paths)
     names = (*names, *_manifests_missed(spec, ran, ctx, out))
+    if spec.tool != "gitleaks" or "--no-git" in cmd:        # it reads a history as text
+        names = (*names, *text_left_out(spec.tool, ctx.target))
     rel = [_rel(n, base) if os.path.isabs(base) else n for n in names]
     lost = sorted({r for r in rel if not is_contaminated(r)
                    and not _is_empty(os.path.join(base, r))})
@@ -1173,6 +1203,9 @@ def _note_what_changes_the_scan(spec: StageSpec, cmd: List[str], ran: dict,
         ran["tool_config"] = narrows
         LOG.warning("%s reads its own configuration, which changes what it runs: %s",
                     spec.tool, "; ".join(narrows))
+    used = files_used(spec.tool, ran.get("extra_args") or [], target)
+    if used:
+        ran[SETTINGS_FILES] = used
     in_tree = [] if spec.second_look else tree_config_found(spec.tool, target, spec.mode)
     if in_tree and spec.tool == "checkov":
         ran["target_files_unused"] = in_tree
@@ -1487,17 +1520,28 @@ def _with_unread(status: str, detail: str, ran: dict, tool: str) -> Tuple[str, s
     alarming = [f for f in unparsed if writable(f) not in (ran.get("accepted") or {})]
     if unparsed and not notes and status == "ok":
         # trivy judges each manifest by itself, and a Terraform folder as one.
+        # Both marks are read by evidence.tools_and_unread.
+        kinds = kinds_held(unparsed) if tool in KIND_BY_KIND else None
         if tool in FILE_BY_FILE or (tool == "trivy" and set(unparsed)
                                     <= set(ran.get("manifests_unread") or [])):
-            ran["rest_read"] = True           # evidence.tools_and_unread
+            ran["rest_read"] = True
+        elif kinds:
+            ran["kinds_unread"] = kinds
         if not alarming:
             ran["gap_accepted"] = True        # analysis.gap_accepted
     if alarming:
         notes.append("%d file(s) were not read in full, so findings in them may be missing "
                      "from this count: %s" % (len(alarming), _name_some(alarming)))
+        hidden = ran.get("not_known_with")
+        if hidden:
+            notes.append("%d of them may have been read, which cannot be told with %s"
+                         % (hidden["files"], hidden["option"]))
     notes += _acceptance_notes(unparsed, alarming, ran)
-    if ran.get("manifests_not_known"):
-        detail += "  ·  " + ran["manifests_not_known"]
+    folders = ran.get("folders_left_out")
+    if folders:
+        detail += "  ·  checkov never enters %d folder(s) here (%s)" % (
+            len(folders), _name_some(folders))
+    detail = "  ·  ".join([detail, *(ran.get("not_installed") or [])])
     if not notes:
         return status, detail
     return ("gap" if status == "ok" else status), "  ·  ".join([detail, *notes])

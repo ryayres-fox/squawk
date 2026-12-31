@@ -32,7 +32,15 @@ from squawk.core import (
 )
 from squawk.identities import LINE_NAMED, RENAMED_AT, RENAMED_SCANNERS, findings_today
 from squawk.scanners import EVIDENCE_WITHHELD, VALUE_TAG, names_in
-from squawk.settings import Held, Settings, narrowed, run_settings, why_narrowed
+from squawk.settings import (
+    Held,
+    Settings,
+    cannot_compare,
+    narrowed,
+    run_settings,
+    why_narrowed,
+)
+from squawk.unread import HeldBack
 
 # --------------------------------------------------------------------------- #
 # Evidence reading — the run directory is the source of truth. Nothing here
@@ -102,23 +110,26 @@ def tools_all_ok(stages: Iterable[Tuple[str, str]]) -> Set[str]:
 
 
 def tools_and_unread(rows: Iterable[Tuple[str, str, Optional[dict]]]
-                     ) -> Tuple[Set[str], Dict[str, FrozenSet[str]]]:
-    """The tools whose findings can be compared, and the files each of those did
-    not read in full, from (tool, status, ran) rows. A tool that judges each file
-    on its own and read the rest is one of them. Without that, one Helm template
-    semgrep cannot parse kept every finding it has from ever reading as fixed."""
+                     ) -> Tuple[Set[str], Dict[str, HeldBack]]:
+    """The tools whose findings can be compared, and what each of those did not read
+    in full, from (tool, status, ran) rows. A tool that read the rest is one of
+    them, and so is one that says which kinds of file it did not read. Without that,
+    one Helm template semgrep cannot parse kept every finding it has from ever
+    reading as fixed."""
     stages: List[Tuple[str, str]] = []
-    unread: Dict[str, Set[str]] = {}
+    unread: Dict[str, HeldBack] = {}
     for tool, status, ran in rows:
         ran = ran or {}
-        partly = status == "gap" and bool(ran.get("rest_read"))
+        kinds = ran.get("kinds_unread") or []
+        partly = status == "gap" and bool(ran.get("rest_read") or kinds)
         if partly:
-            unread.setdefault(tool, set()).update(ran.get("unparsed") or [])
+            files, held = unread.get(tool, HeldBack())
+            unread[tool] = HeldBack(files.union(ran.get("unparsed") or []), held.union(kinds))
         stages.append((tool, "ok" if partly else status))
     ok = tools_all_ok(stages)
     if unread:
         ok.discard("correlation")
-    return ok, {t: frozenset(held) for t, held in unread.items() if t in ok}
+    return ok, {t: held for t, held in unread.items() if t in ok}
 
 
 #: The scanners that send new requests on every run, so that a finding missing from one
@@ -176,7 +187,8 @@ def _seen_with(rows: Iterable[dict]) -> Dict[Tuple[str, str], Held]:
         said = (row.get("ran") or {}).get(OTHER_SETTINGS) or {}
         for ident, held in (said.get("seen_with") or {}).items():
             out[(row["tool"], ident)] = {
-                name: Settings(tuple(s["args"]), s["limits"], s["files"], tuple(s["own"]))
+                name: Settings(tuple(s["args"]), s["limits"], s["files"], tuple(s["own"]),
+                               tuple((k, v) for k, v in s.get("given") or ()))
                 for name, s in held.items()}
     return out
 
@@ -190,6 +202,8 @@ def not_answered(was: Iterable[Held], run: dict, tool: str, ident: str) -> Tuple
     now = run.get("_settings", {}).get(tool, {})
     first: Optional[Tuple[str, bool]] = None
     for held in was:
+        if first is not None and cannot_compare(held, now):
+            continue
         stages = narrowed(held, now, ident)
         if not stages:
             return "", False
@@ -199,10 +213,9 @@ def not_answered(was: Iterable[Held], run: dict, tool: str, ident: str) -> Tuple
     return first or ("", False)
 
 
-def _paths_found(run_dir: str) -> Dict[Tuple[str, str], str]:
-    """{(scanner, identity): path} for what a run found."""
-    return {(f.get("scanner", ""), f.get("identity", "")): f.get("path", "")
-            for f in load_findings(run_dir)}
+def _by_name(run_dir: str) -> Dict[Tuple[str, str], dict]:
+    """{(scanner, identity): finding} for what a run found."""
+    return {(f.get("scanner", ""), f.get("identity", "")): f for f in load_findings(run_dir)}
 
 
 #: The two files that hold what a run found, and the shape of each.
@@ -634,10 +647,10 @@ def diff_runs(older: dict, newer: dict) -> Dict[str, dict]:
         if tool in old_ok and tool in new_ok:
             o, n = set(old_ids.get(tool, [])), set(new_ids.get(tool, []))
             held: Set[str] = set()
-            if newer.get("_unread", {}).get(tool):
-                paths = _paths_found(older["_dir"])
-                held = {i for i in o - n
-                        if paths.get((tool, i), "") in newer["_unread"][tool]}
+            unread = newer.get("_unread", {}).get(tool)
+            if unread:
+                before = _by_name(older["_dir"])
+                held = {i for i in o - n if unread.holds(before.get((tool, i), {}))}
             not_seen = set(newer.get("_not_seen", {}).get(tool, ()))
             if tool in newer.get("_untested", ()):
                 not_seen |= o - n
@@ -771,8 +784,8 @@ def _walk(root: str, man: dict) -> Tuple[Dict[Tuple[str, str], dict],
     by_id = {m["run_id"]: m for m in same}
 
     @functools.lru_cache(maxsize=None)
-    def paths(rid: str) -> Dict[Tuple[str, str], str]:
-        return _paths_found(by_id[rid]["_dir"])
+    def found_in(rid: str) -> Dict[Tuple[str, str], dict]:
+        return _by_name(by_id[rid]["_dir"])
 
     sights: Dict[Tuple[str, str], List[Held]] = {}
     for run in same:
@@ -790,11 +803,11 @@ def _walk(root: str, man: dict) -> Tuple[Dict[Tuple[str, str], dict],
                     seen.append(run["_seen_with"][name])
             if tool not in run["_ok_tools"]:        # what it did not report says nothing
                 continue
-            unread = run.get("_unread", {}).get(tool, frozenset())
+            unread = run.get("_unread", {}).get(tool)
             for (t, ident), h in state.items():
                 if t != tool or ident in present or h["status"] == "resolved":
                     continue
-                if unread and paths(h["last_seen"]).get((t, ident), "") in unread:
+                if unread and unread.holds(found_in(h["last_seen"]).get((t, ident), {})):
                     continue
                 _absent(h, run, tool, ident, sights[(t, ident)])
                 if h["status"] == "resolved" and _not_matched(
@@ -1249,14 +1262,13 @@ def verify_run(root: str, run_id: str, dropped: Dict[str, dict],
     out = {"run_id": run_id, "target": man.get("target", ""),
            "service": man.get("service", ""), "state": "ok", "detail": "",
            "altered": [], "missing": [], "pruned": [], "extra": [], "notes": [],
-           "digest_sha256": ""}
+           "digest_sha256": digest_sha256(run_dir)}
 
     doc = load_digest(run_dir)
     why = _unverifiable_why(run_dir, man, doc)
     if why or doc is None:
         out["state"], out["detail"] = "unverifiable", why
         return out
-    out["digest_sha256"] = digest_sha256(run_dir)
     files = doc.get("files")
     if not isinstance(files, dict):
         out["state"] = "unverifiable"
@@ -1317,7 +1329,9 @@ def _against_previous(row: dict, sha: Optional[str], verified_at: str) -> None:
     A recorded digest that has changed was rewritten. One that is now gone was
     removed: that is not "no digest.json", the words a run that never finished
     gets, because this run did finish and a verify saw its digest. Until
-    2026-12-18 it read "unverifiable" and exit 3, not "altered" and exit 1."""
+    2026-12-18 it read "unverifiable" and exit 3, not "altered" and exit 1.
+    A digest in a newer format is there and has its hash, so a run of a newer
+    Squawk stays "unverifiable" here; until 0.22.0 it was called altered."""
     if not sha:
         return
     if row["digest_sha256"] and row["digest_sha256"] != sha:

@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import sys
 
 import pytest
@@ -21,7 +22,8 @@ if "--version" in args:
     print("bandit 1.8.0"); sys.exit()
 tree = args[args.index("-r") + 1]
 rows, files = [], {}
-for name in sorted(os.listdir(tree)):
+names = [os.path.relpath(os.path.join(d, f), tree) for d, _, fs in os.walk(tree) for f in fs]
+for name in sorted(n for n in names if n.endswith(".py") and ".git" not in n):
     files[name] = {}
     for n, line in enumerate(open(os.path.join(tree, name)), 1):
         kind, what, level = (line.strip() + "::").split(":")[:3]
@@ -29,6 +31,9 @@ for name in sorted(os.listdir(tree)):
             rows.append({"test_id": what, "filename": os.path.join(tree, name), "line_number": n,
                          "line_range": [n], "code": "%%d %%s" %% (n, line),
                          "issue_severity": level, "issue_text": "T " + what})
+if "-c" in args:
+    skips = open(args[args.index("-c") + 1]).read().split()
+    rows = [r for r in rows if r["test_id"] not in skips]
 print(json.dumps({"results": rows, "metrics": dict(files, _totals={}), "errors": []}))
 sys.exit(int(bool(rows)))
 """ % sys.executable
@@ -107,7 +112,7 @@ class TestANarrowerScan:
         assert tree.scan() == OPEN
         tree.args("-lll")
         assert tree.scan() == OPEN
-        assert "1 of them not looked for with these settings" in tree.row["detail"]
+        assert "1 of them this scan did not look for" in tree.row["detail"]
         small = tree.found()["SMALL"]
         assert small["detail"]["not_seen"] == (
             "bandit ran with other settings: `-lll` was added")
@@ -182,6 +187,167 @@ class TestANarrowerScan:
         assert tree.states() == OPEN
         page = compare.view_compare(tree.root, None)
         assert "0 remediated" in page and "still open (bandit ran with other settings" in page
+
+
+class TestAFileOfSettings:
+    """The command stays the same, and a file it names does not."""
+
+    @pytest.fixture
+    def conf(self, tree, tmp_path):
+        path = tmp_path / "bandit.txt"
+        path.write_text("")
+        tree.args("-c", str(path))
+        return path
+
+    def test_a_line_added_to_it_closes_nothing(self, tree, conf):
+        assert tree.scan() == OPEN
+        conf.write_text("SMALL")
+        assert tree.scan() == OPEN and tree.scan() == OPEN
+        assert tree.found()["SMALL"]["detail"]["not_seen"] == (
+            "bandit ran with other settings: what is in %s changed" % conf)
+
+    def test_the_same_file_closes_what_is_fixed(self, tree, conf):
+        tree.scan()
+        tree.code("bug:SMALL:LOW")
+        assert tree.scan() == {"BIG": "resolved", "SMALL": "open"}
+
+    def test_a_run_from_before_this_was_kept(self, tree, conf, monkeypatch):
+        """It cannot say what was in the file. Alone it is taken to be the same file, and
+        next to a run that can say, it does not count."""
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "files_used", lambda *_a: {})
+            tree.scan()
+        tree.code("bug:SMALL:LOW")
+        assert tree.scan() == {"BIG": "resolved", "SMALL": "open"}
+        conf.write_text("SMALL")
+        assert tree.scan()["SMALL"] == "open"
+
+    def test_the_change_can_be_accepted_and_the_next_one_cannot(self, tree, conf):
+        tree.scan()
+        conf.write_text("SMALL")
+        tree.scan()
+        assert tree.accept(*tree.MEANT)[0] == 0
+        assert tree.scan() == {"BIG": "open", "SMALL": "unchecked"}
+        conf.write_text("SMALL BIG")
+        assert tree.scan()["BIG"] == "open"
+
+    def test_what_was_accepted_before_the_files_were_kept_holds(self):
+        """The hash of settings without one is the one 0.21.0 made of them."""
+        held = settings.Settings(("-lll",), {}, {}, ())
+        assert narrower.settings_digest(held) == (
+            "29e62e51604830ca182798ef927a6a92c953af6d304bf78d37d5cd06e15b733b")
+
+    def test_which_files_count(self, tmp_path):
+        """Not a cache, an output or a list of what to leave out, and no folder scanned."""
+        tree, rules, conf = tmp_path / "tree", tmp_path / "rules", tmp_path / "tree" / "x.toml"
+        for folder in (tree, rules):
+            folder.mkdir()
+            (folder / "a.yml").write_text("a")
+        conf.write_text("x")
+        other = tmp_path / "other.yaml"
+        other.write_text("x")
+        args = ["--config", str(rules), "--conf=%s,%s" % (conf, tmp_path / "none"), "relative",
+                "--cache-dir", str(other), "--skip-dirs=%s" % other, "-o", str(other),
+                "--tree", str(tree), "--severity", "HIGH"]
+        got = settings.files_used("trivy", args, str(tree))
+        assert set(got) == {str(rules), str(conf)}
+        (rules / "b.yml").write_text("b")
+        assert settings.files_used("trivy", args, str(tree))[str(rules)] != got[str(rules)]
+
+    def test_the_scanners_own_file_at_home(self, tmp_path, monkeypatch):
+        """nuclei writes its ignore file again with every update, and a comment is no change."""
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+        conf = tmp_path / ".checkov.yaml"
+        conf.write_text("skip-check:\n- A\n")
+        one = settings.files_used("checkov", [], "/x")
+        assert set(one) == {"~/.checkov.yaml"}
+        conf.write_text("# mine\n\nskip-check: # these\n- A\n")
+        assert settings.files_used("checkov", [], "/x") == one
+        conf.write_text("skip-check:\n- A\n- B\n")
+        assert settings.files_used("checkov", [], "/x") != one
+        assert settings.files_used("bandit", [], "/x") == {}
+        ignore = tmp_path / ".config" / "nuclei" / ".nuclei-ignore"
+        ignore.parent.mkdir(parents=True)
+        ignore.write_text("tags: [a]\n")
+        assert set(settings.files_used("nuclei", [], "/x")) == {"~/.config/nuclei/.nuclei-ignore"}
+
+
+class TestAFolderGitStoppedTracking:
+    """A `.venv` git tracks is scanned as the project's own code, and an untracked one is
+    left out."""
+
+    def git(self, tree, *args):
+        subprocess.run(["git", "-C", tree.path, *args], check=True, capture_output=True)
+
+    @pytest.fixture
+    def tracked(self, tree):
+        folder = os.path.join(tree.path, ".venv-tools")
+        os.mkdir(folder)
+        with open(os.path.join(folder, "b.py"), "w") as fh:
+            fh.write("bug:DEEP:HIGH\n")
+        self.git(tree, "init", "-q")
+        self.git(tree, "add", "-f", ".")
+        assert tree.scan() == dict(OPEN, DEEP="open")
+        return os.path.join(folder, "b.py")
+
+    def test_its_findings_stay_open_and_say_why(self, tree, tracked):
+        self.git(tree, "rm", "-rq", "--cached", ".venv-tools")
+        for _ in range(2):
+            assert tree.scan() == dict(OPEN, DEEP="open")
+            assert tree.found()["DEEP"]["detail"]["not_seen"] == (
+                "no finding is kept in .venv-tools, which git no longer tracks")
+
+    def test_one_whose_file_is_gone_is_fixed(self, tree, tracked):
+        self.git(tree, "rm", "-rqf", ".venv-tools")
+        assert not os.path.exists(tracked)
+        assert tree.scan() == dict(OPEN, DEEP="resolved")
+
+    def test_one_that_was_fixed_while_tracked_is_fixed(self, tree, tracked):
+        with open(tracked, "w") as fh:
+            fh.write("\n")
+        assert tree.scan() == dict(OPEN, DEEP="resolved")
+
+    def test_one_a_scan_of_the_history_still_reports_is_open(self, tree, tracked, tmp_path):
+        """Its file is gone, and the scanner found it in a commit."""
+        ctx = squawk.RunContext(str(tmp_path / "none"), "repo", str(tmp_path / "r"),
+                                str(tmp_path / "none"))
+        row = {"scanner": "gitleaks", "identity": "a", "path": ".venv-old/b.py"}
+        assert narrower._out_of_sight(row, [], ctx) == ""
+        ctx.dropped.add(("gitleaks", "a"))
+        assert "no longer tracks" in narrower._out_of_sight(row, [], ctx)
+
+    def test_what_a_run_drops_is_noted(self, tmp_path):
+        """In an image there is no file on this machine to tell it by."""
+        ctx = squawk.RunContext("x:1", "image", str(tmp_path / "r"), str(tmp_path))
+        found = [squawk.Finding("trivy", i, "high", "t", p)
+                 for i, p in (("a", ".venv-old/b.py"), ("b", "b.py"))]
+        assert [f.identity for f in engine._without_vendored(found, ctx)] == ["b"]
+        assert ctx.dropped == {("trivy", "a")}
+
+    def test_one_the_scanner_did_not_report_is_known_by_its_file(self, tmp_path):
+        (tmp_path / ".venv-old").mkdir()
+        (tmp_path / ".venv-old" / "b.py").write_text("x")
+        ctx = squawk.RunContext(str(tmp_path), "repo", str(tmp_path / "r"), str(tmp_path))
+        row = {"scanner": "semgrep", "identity": "a", "path": ".venv-old/b.py"}
+        assert "no longer tracks" in narrower._out_of_sight(row, [], ctx)
+
+
+class TestAFileAScannerListsOnlyAtTimes:
+    ROWS = ({"tool": "checkov", "ran": {"perhaps_unread": ["play.yml"]}},
+            {"tool": "trivy", "ran": {"perhaps_unread": ["play.yml"]}})
+
+    @pytest.mark.parametrize("finding, held", [
+        ({"scanner": "checkov", "identity": "CKV_ANSIBLE_1:play.yml:a"}, True),
+        ({"scanner": "checkov", "identity": "CKV_SECRET_6:play.yml:a"}, False),
+        ({"scanner": "trivy", "identity": "AWS-0086:play.yml", "title": "No block"}, True),
+        ({"scanner": "trivy", "identity": "x:play.yml:1", "title": "secret: x"}, False),
+        ({"scanner": "bandit", "identity": "B1:play.yml"}, False),
+        ({"scanner": "checkov", "identity": "CKV_A:b.yml:a", "path": "b.yml"}, False)])
+    def test_its_configuration_findings_stay_open(self, tmp_path, finding, held):
+        ctx = squawk.RunContext(str(tmp_path), "repo", str(tmp_path / "r"), str(tmp_path))
+        why = narrower._out_of_sight(dict({"path": "play.yml"}, **finding), list(self.ROWS), ctx)
+        assert ("did not say whether it read play.yml" in why) is held
 
 
 class TestAnAcceptedChange:
@@ -505,6 +671,12 @@ class TestTheStageThatHoldsThem:
             return after("config", status="gap", rest_read=True, unparsed=[name],
                          extra_args=["-x"]).findings
         assert left("a.tf") == [] and len(left("b.tf")) == 1
+
+    def test_nor_is_one_of_the_kind_it_did_not_read(self, after):
+        def left(kind):
+            return after("config", status="gap", kinds_unread=[kind], unparsed=["b"],
+                         extra_args=["-x"]).findings
+        assert left("terraform") == [] and len(left("rust")) == 1
 
 
 class TestAnOlderRun:

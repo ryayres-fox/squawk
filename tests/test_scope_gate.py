@@ -450,13 +450,15 @@ class TestEachScannerIsHeld:
             assert zap_hook.free_port() == 0
 
     @pytest.mark.skipif(sys.platform == "darwin", reason="macOS has 127.0.0.1 alone")
-    def test_a_port_held_on_one_address_is_taken(self, monkeypatch):
-        """ZAP listens on every address, so it cannot have that port either."""
-        with socket.socket() as taken:
-            taken.bind(("127.0.0.2", 0))
-            held = taken.getsockname()[1]
-            monkeypatch.setattr(zap_hook.random, "sample", lambda _ports, _n: [held])
-            assert zap_hook.free_port() == 0
+    def test_a_port_is_looked_for_where_zap_listens(self, monkeypatch):
+        """The script holds ZAP's API to 127.0.0.1. A program on another address is not in
+        its way, and to try them all is what a scanner of this code warns of."""
+        with socket.socket() as other, socket.socket() as same:
+            other.bind(("127.0.0.2", 0))
+            same.bind(("127.0.0.1", 0))
+            free, held = other.getsockname()[1], same.getsockname()[1]
+            monkeypatch.setattr(zap_hook.random, "sample", lambda _ports, _n: [held, free])
+            assert zap_hook.free_port() == free
 
     def test_a_hook_of_your_own_would_replace_it(self, tmp_path):
         with pytest.raises(ValueError, match="--hook"):
